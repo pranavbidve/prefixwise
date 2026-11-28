@@ -654,8 +654,12 @@ class PrefixwiseCallback(_Base):
                 if split:
                     shaped["cache_creation"] = {k: _int(split.get(k)) for k in
                                                 ("ephemeral_5m_input_tokens", "ephemeral_1h_input_tokens")}
-                self.recorder.record("anthropic", body, {"id": response.get("id"), "model": returned, "usage": shaped},
-                                     **common)
+                if isinstance(usage.get("iterations"), list):  # a server-side fallback's fallback_message entry
+                    shaped["iterations"] = usage["iterations"]
+                payload = {"id": response.get("id"), "model": returned, "usage": shaped}
+                if isinstance(response.get("content"), list):  # a message thread's reply joins its conversation
+                    payload["content"] = response["content"]
+                self.recorder.record("anthropic", body, payload, **common)
             elif responses:  # OpenAI's Responses API, as LiteLLM sent it
                 body = dict(sent)
                 body.setdefault("model", model)

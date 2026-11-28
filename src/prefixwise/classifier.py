@@ -235,6 +235,11 @@ CACHE_NOT_REPORTED = ("the prompt's reusable part did not change, but the server
 # A Responses turn continuing a response this proxy never saw: nothing to compare, hit or miss.
 UNSEEN_PARENT = ("previous_response_id points to a response this proxy never saw;"
                  " the cached prefix cannot be reconstructed")
+# An Anthropic message thread's continue request whose previous response this edge never saw: the
+# request carries only its new messages, and the conversation the API rebuilt is not known.
+UNSEEN_THREAD = ("a message thread's continue request: the start of its thread was not seen here (another "
+                 "process, a restart, or a thread evicted from memory), so the conversation it continues is "
+                 "not known and nothing about its history is judged")
 
 
 def _min_prefix(curr: RequestSnapshot) -> int | None:

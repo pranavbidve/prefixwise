@@ -217,13 +217,18 @@ class _Tap:
 
     _EVENTS = {"anthropic": ("message_start", "message_delta", "message_stop"),
                "responses": ("response.created", "response.completed", "response.incomplete", "response.failed")}
+    _CONTENT = ("content_block_start", "content_block_delta", "content_block_stop")
 
     def __init__(self, call: "_Call", injected: bool):
         from .proxy import StreamAccumulator
 
         self.call = call
         self.kind = "anthropic" if call.provider == "anthropic" else call.api
-        self.acc = StreamAccumulator(call.provider, suppress_usage_chunk=injected, api=call.api)
+        # A message thread's reply is part of the thread's conversation (prefixwise.threads): its
+        # content events are read too, for that call only.
+        thread = call.provider == "anthropic" and isinstance(call.request.get("thread"), dict)
+        self.events = self._EVENTS.get(self.kind, ()) + (self._CONTENT if thread else ())
+        self.acc = StreamAccumulator(call.provider, suppress_usage_chunk=injected, api=call.api, keep_content=thread)
         self.finished = False
         self.broken = False
 
@@ -243,7 +248,7 @@ class _Tap:
                     if isinstance(extra, dict):
                         event[key] = extra
                 return self.acc.feed_event(event)
-            if getattr(item, "type", None) in self._EVENTS[self.kind]:
+            if getattr(item, "type", None) in self.events:
                 self.acc.feed_event(_as_dict(item))
         except Exception:  # noqa: BLE001 - an event we cannot read: this call goes unrecorded
             self.broken = True

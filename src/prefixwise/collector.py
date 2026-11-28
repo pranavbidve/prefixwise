@@ -19,7 +19,7 @@ import threading
 import time
 from collections import OrderedDict
 
-from .classifier import (UNSEEN_PARENT, Classification, MissCause, RequestSnapshot, classify, first_divergence,
+from .classifier import (UNSEEN_PARENT, UNSEEN_THREAD, Classification, MissCause, RequestSnapshot, classify, first_divergence,
                          served_all)
 from .details import Facts, detail_for, last_block_marked, last_marker_shared, marked_tokens, shared_breakpoint
 from .diagnostics import AgreementScorer
@@ -357,6 +357,9 @@ class Collector:
             concurrent = late = False
             earlier, parent_sent = None, None
         unknown_parent = concurrent_verdict = False
+        # An Anthropic thread's continue request whose thread this edge never saw start: its blocks are
+        # only its new messages. Nothing about its history is judged, and it leaves no state behind.
+        unseen_thread = bool(rec.thread_start_unseen)
         lifetime_evidence = None  # set below when this turn shows how long the cache held (prefixwise.lifetime)
         if stitched:
             stitched_fps, prior = self._stitch(str(rec.previous_response_id), fps)
@@ -401,7 +404,7 @@ class Collector:
         # element): a miss's removed blocks on a turn the classifier calls a hit were never restored.
         restored = bool(rec.engine_verdict and len(rec.engine_verdict) > 3 and rec.engine_verdict[3] is True)
         early = None
-        if earlier is not None and not rec.compaction_event and not unknown_parent:
+        if earlier is not None and not rec.compaction_event and not unknown_parent and not unseen_thread:
             # (With a compaction event it is compared as always: a compaction is what it is.)
             # Its predecessor is the turn before this point, not the one at hand, which is a later
             # turn of the conversation: nothing in its conversation changed, and no change is
@@ -422,6 +425,10 @@ class Collector:
             early = classify(prev, curr, native_reason=native_reason, earlier_point=why)
         if unknown_parent:
             result = Classification(MissCause.UNKNOWN, None, UNSEEN_PARENT, native_reason=native_reason)
+        elif unseen_thread:
+            result = Classification(MissCause.UNKNOWN, None, UNSEEN_THREAD, native_reason=native_reason)
+            # (compared with nothing: no gap, no age, no previous turn's figures)
+            prev, parent_facts, gap_seconds, cache_age = None, None, None, None
         elif early is not None and early.own_read:
             # Tools and system as they were: judged by its own read. (Nothing was compared, so the
             # row says nothing of how long the cache lasts: no lifetime evidence.)
@@ -449,6 +456,22 @@ class Collector:
             if interleaved:
                 result.evidence = (f"{result.evidence}; compared with this conversation's last turn "
                                    "(another conversation in this session came between)")
+        if rec.fallback_from and not unseen_thread:
+            # Server-side fallback: the provider had another model write this response. Its turn is that
+            # model's (rec.model), compared with that model's previous turn: a hit there (sticky routing
+            # to the fallback model) is judged as any hit. A miss for the change of model is the
+            # provider's doing, not the client's: expected.
+            if result.cause is MissCause.MODEL_SWITCH:
+                result.legit = True
+                result.evidence = (f"the provider fell back from {rec.fallback_from} to {rec.model} (server-side "
+                                   f"fallback), and each model has its own cache ({result.evidence})")
+            elif rec.model == rec.fallback_from and result.cause is not MissCause.NONE:
+                # (the response names no model: the turn stayed in the requested model's lane)
+                result = Classification(MissCause.MODEL_SWITCH, True,
+                                        "a fallback model wrote this response (server-side fallback; the response "
+                                        "does not name it), and its cache is its own "
+                                        f"(classifier: {result.cause.value}, {result.evidence})",
+                                        result.secondary + [result.cause], native_reason)
         # The why behind the cause, where the evidence allows (prefixwise.details).
         prev_facts = parent_facts if state is not None else self.session_facts.get(session_id)
         if prev is None or stitched:
@@ -460,7 +483,7 @@ class Collector:
         # No detail on a turn left unjudged (in flight with its previous turn, or continuing one never
         # seen) or judged by its own read: its timing is not a gap, the facts at hand are another
         # turn's, and a detail could promote it to a cause.
-        undetailed = concurrent_verdict or unknown_parent or result.own_read
+        undetailed = concurrent_verdict or unknown_parent or unseen_thread or result.own_read
         new_cause, detail, why = (None, None, "") if undetailed else detail_for(result.cause.value, prev_facts, facts,
                                             prompt_tokens=prompt_tokens, cached_tokens=cached,
                                             evicted_blocks=curr.evicted_blocks if rec.engine_caches == 1 and restored else None,
@@ -563,6 +586,8 @@ class Collector:
         if late:
             if response_id and rec.api == "responses":
                 self.snapshot_by_response[response_id] = curr
+        elif unseen_thread:
+            pass  # its blocks are a fragment of a conversation not known here: no turn to compare the next with
         else:
             self.last_seen[session_id] = now
             self.session_facts[session_id] = facts

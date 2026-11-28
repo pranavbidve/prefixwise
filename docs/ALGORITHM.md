@@ -84,7 +84,8 @@ carries a breakpoint at all and which lifetime its markers ask for. (A tool call
 another field name, such as Bedrock's `toolUse.input`, is not recognised as data: a `cache_control`
 object inside it still counts as a marker.)
 
-No prompt text is kept. The hashes live in memory for the lane's next turn; when a remote collector
+No prompt text is kept (except an Anthropic message thread's conversation, held in memory on the edge
+for its next turn, 1.1). The hashes live in memory for the lane's next turn; when a remote collector
 (`--collector`) or a record log (Redis) is configured, they travel with the turn's record to it,
 so set `PREFIXWISE_HMAC_KEY` on every edge (the same key, since hashes made with different keys never match) if blocks must not be guessable.
 
@@ -103,6 +104,45 @@ where reported, tokens `written` to it. From these:
   `cached_curr >= min(prompt_prev, prompt_curr) / 2` (half of this prompt when the previous turn has
   no usage), without the cap on `R`. The engine join's own hit test uses half of this prompt
   (section 3).
+
+### 1.1 Message threads and server-side fallback (Anthropic)
+
+**A message thread** (beta `message-threads-2026-08-12`) sends the whole conversation once, in a
+request with `"thread": {"type": "create"}`. Each later request carries only the messages since the
+previous response, with `"thread": {"type": "continue", "previous_message_id": ...}`, and leaves the
+system prompt and tools out: the API keeps them, and the other fixed fields (model, `tool_choice`,
+`thinking`, `mcp_servers`, `context_management`, `output_config`, the skills in `container`, the
+top-level `cache_control`), from the create request, and rebuilds the conversation before it calls the
+model. The prompt the cache sees is that conversation, so that is the request compared:
+
+- The edge keeps, per response of a thread, its parent response, the messages its request added and
+  the assistant's reply (rebuilt from the events of a stream); the create keeps the system prompt, the
+  tools and the fixed fields. A continue request is judged as that conversation plus its own messages,
+  under the thread's fields (a fixed field the request sends itself is its own: the API refuses one that
+  differs). Blocks, facts, parameters, the conversation it belongs to and its lane are all taken from
+  it, so a thread gets the verdicts the same conversation sent in full would get.
+- This is prompt text, kept in memory on the edge only and never in a record or the ledger. It is
+  bounded: the least recently used threads are dropped past 256 threads (`PREFIXWISE_THREADS`) or
+  256 MB of conversation between them (`PREFIXWISE_THREAD_BYTES`), never the thread just used.
+- A continue request whose previous response this edge never saw (another process saw it, a restart,
+  a dropped thread) cannot be rebuilt. It is `unknown`, with nothing else: no change is claimed, no
+  detail, no figure from another turn, and it leaves no state behind (2.4). Neither is its own response
+  known, so the thread's later turns are `unknown` too, until the client starts a new thread.
+- The request goes upstream exactly as the client sent it, create and continue alike: Prefixwise never
+  rewrites a thread request into a full one, adds no field (so the provider's own miss reason is not
+  asked for) and applies no fix. A create request's fields and markers are kept by the thread for every
+  later turn, and a continue request carries no system prompt or tools to fix.
+- A thread is append-only, so a change takes a new thread: a create request with the full conversation
+  and the new value, compared with the previous turn like any request.
+
+**A response a fallback model wrote** (beta `server-side-fallback-2026-07-01`) carries a
+`fallback_message` entry in `usage.iterations` (on a stream, in the final `message_delta`). The turn is
+that model's: recorded under the model the entry names (else the response's `model`), priced at its
+rates, and compared with that model's previous turn in the session, since each model has its own
+cache. With no such turn it is a `model_switch`, expected, its evidence saying the provider fell back.
+After sticky routing, a turn the same fallback model answers again is judged against its previous
+turn like any other; a turn the requested model answers again is compared with that model's own
+previous turn. The API does not keep a fallback model's turn in a thread, and neither does the edge.
 
 ## 2. The decision procedure
 
@@ -252,14 +292,15 @@ and nothing is cached until the markers are there too.
 
 ### 2.4 Facts outside the two requests
 
-Three facts about the turn at hand are checked before the comparison, in this order. The first and
-the third replace 2.1 to 2.3 altogether. The second replaces only what 2.2 and 2.3 say about the
+Four facts about the turn at hand are checked before the comparison, in this order. The first two and
+the fourth replace 2.1 to 2.3 altogether. The third replaces only what 2.2 and 2.3 say about the
 conversation: 2.1 and the comparison of tools and system prompt (2.2) come first. No detail is
 attached to their verdicts:
 
 | Fact | Verdict |
 |---|---|
 | `previous_response_id` names a response this proxy never saw | `unknown`: the prefix cannot be reconstructed |
+| A message thread's continue request names a response this edge never saw (1.1) | `unknown`: the thread's start was not seen. No gap, age, detail or first changed block, and no state for the next turn |
 | **An earlier point of its own conversation.** The request's conversation blocks (messages and tool results, in order) are a proper prefix of the compared turn's: every block it carries opens that turn, which goes on after them. It carries no compaction event, and is not a stitched Responses turn | 2.1 still applies (a compared turn below the minimum is `below_min_prefix`), and so does the comparison of tools and system prompt: a change there is named and weighed as in 2.2, and the request is then subject to the in-flight rule below like any other. With tools and system unchanged, nothing it sent changed, and its predecessor is the turn before that point, not the one at hand: it is judged by its own read (section 1), and is also `none` when the cache served all of `R`, since the turn at hand is its own conversation's and what that turn left is what it could read |
 | The request was sent more than the clock skew (1 s, `PREFIXWISE_CLOCK_SKEW`) before the turn it is compared with finished, it is not a new conversation in the lane (2.1) or a stitched Responses turn, and it read less than half of the shorter of the two prompts | `unknown`: it could not have read that turn's write |
 

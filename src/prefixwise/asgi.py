@@ -280,7 +280,8 @@ class PrefixwiseMiddleware:
                     opts["include_usage"] = True
                     fwd["stream_options"] = opts
                     injected = True
-            acc = StreamAccumulator(provider, suppress_usage_chunk=injected, api=api)
+            acc = StreamAccumulator(provider, suppress_usage_chunk=injected, api=api,
+                                    keep_content=ctx.get("thread") is not None)  # a thread's reply joins it
         new_body = json.dumps(fwd).encode()
         new_scope = dict(scope)
         new_scope["headers"] = [(k, v) for k, v in (scope.get("headers") or [])
