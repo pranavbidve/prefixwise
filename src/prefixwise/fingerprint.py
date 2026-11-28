@@ -298,6 +298,10 @@ class BlockFingerprint:
     # First-divergence position in tokens is filled by the caller when a
     # tokenizer is available; None means "not measured", never a guess.
     token_estimate: int | None = None
+    # Rebuilt by the edge from a provider's response (a message thread's reply, prefixwise.threads), not
+    # sent by the client: its bytes are the API's JSON, and the client's own copy of it has the same
+    # content in its own key order. Such a block is compared by content (canonical and masked), not bytes.
+    rebuilt: bool = False
 
 
 @dataclass

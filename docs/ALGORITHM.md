@@ -85,7 +85,7 @@ another field name, such as Bedrock's `toolUse.input`, is not recognised as data
 object inside it still counts as a marker.)
 
 No prompt text is kept (except an Anthropic message thread's conversation, held in memory on the edge
-for its next turn, 1.1). The hashes live in memory for the lane's next turn; when a remote collector
+for at most an hour after the thread's last use, 1.1). The hashes live in memory for the lane's next turn; when a remote collector
 (`--collector`) or a record log (Redis) is configured, they travel with the turn's record to it,
 so set `PREFIXWISE_HMAC_KEY` on every edge (the same key, since hashes made with different keys never match) if blocks must not be guessable.
 
@@ -117,32 +117,54 @@ model. The prompt the cache sees is that conversation, so that is the request co
 
 - The edge keeps, per response of a thread, its parent response, the messages its request added and
   the assistant's reply (rebuilt from the events of a stream); the create keeps the system prompt, the
-  tools and the fixed fields. A continue request is judged as that conversation plus its own messages,
-  under the thread's fields (a fixed field the request sends itself is its own: the API refuses one that
+  tools and the fixed fields judged (not `mcp_servers`, whose authorization tokens it never keeps, nor
+  `container`). A continue request is judged as that conversation plus its own messages, under the
+  thread's fields (a fixed field the request sends itself is its own: the API refuses one that
   differs). Blocks, facts, parameters, the conversation it belongs to and its lane are all taken from
   it, so a thread gets the verdicts the same conversation sent in full would get.
-- This is prompt text, kept in memory on the edge only and never in a record or the ledger. It is
-  bounded: the least recently used threads are dropped past 256 threads (`PREFIXWISE_THREADS`) or
-  256 MB of conversation between them (`PREFIXWISE_THREAD_BYTES`), never the thread just used.
+- **A reply the edge rebuilt is compared by its content.** Its bytes are the API's JSON; a client
+  sends its own copy back (in a replay create after a 404, a fallback or a refusal, which the SDK's
+  thread helper sends by itself) in its own key order. Such a block is marked rebuilt in the record and
+  is the same block as another when their canonical and masked hashes are equal (2.2), whatever the
+  raw ones say; the message digests the details compare are made with sorted keys for the same
+  reason.
+- This is prompt text and completions, kept in memory on the edge only, as compact JSON, and never in
+  a record, the ledger, a sink, a span or a log. A thread is dropped one hour after its last use
+  (`PREFIXWISE_THREAD_SECONDS`; the API deletes a thread at most an hour after its last use, and it
+  expires 5 minutes after its last request), by a background sweep when no request comes. The least
+  recently used threads are dropped past 256 threads (`PREFIXWISE_THREADS`) or 256 MB of that JSON
+  between them (`PREFIXWISE_THREAD_BYTES`; the memory it takes is about that, plus some 200 bytes a
+  turn). A thread that alone grows past the budget is dropped. One dropped while a continue request of
+  it was in flight starts again from the conversation that request was judged as.
 - A continue request whose previous response this edge never saw (another process saw it, a restart,
   a dropped thread) cannot be rebuilt. It is `unknown`, with nothing else: no change is claimed, no
-  detail, no figure from another turn, and it leaves no state behind (2.4). Neither is its own response
-  known, so the thread's later turns are `unknown` too, until the client starts a new thread.
-- The request goes upstream exactly as the client sent it, create and continue alike: Prefixwise never
-  rewrites a thread request into a full one, adds no field (so the provider's own miss reason is not
-  asked for) and applies no fix. A create request's fields and markers are kept by the thread for every
-  later turn, and a continue request carries no system prompt or tools to fix.
+  detail, no figure from another turn, and it leaves no lane state behind (2.4). Its own response is
+  kept aside for a while (an orphan): if the response it continues is recorded later (an edge that
+  records calls out of order), it is joined to its thread and the next turn is judged; otherwise the
+  thread's later turns are `unknown` too, until the client starts a new thread. A continue request
+  waits for its previous response only when that response's stream has ended for the client and is
+  still being recorded, never for another conversation.
+- The request goes upstream unchanged, create and continue alike: Prefixwise never rewrites a thread
+  request into a full one, adds no field (so the provider's own miss reason is not asked for) and
+  applies no fix. A create request's fields and markers are kept by the thread for every later turn,
+  and a continue request carries no system prompt or tools to fix. (The proxy forwards the JSON it
+  parsed, serialized again, as it does every request: the same content, not always the same bytes.)
 - A thread is append-only, so a change takes a new thread: a create request with the full conversation
   and the new value, compared with the previous turn like any request.
 
 **A response a fallback model wrote** (beta `server-side-fallback-2026-07-01`) carries a
 `fallback_message` entry in `usage.iterations` (on a stream, in the final `message_delta`). The turn is
-that model's: recorded under the model the entry names (else the response's `model`), priced at its
-rates, and compared with that model's previous turn in the session, since each model has its own
-cache. With no such turn it is a `model_switch`, expected, its evidence saying the provider fell back.
-After sticky routing, a turn the same fallback model answers again is judged against its previous
-turn like any other; a turn the requested model answers again is compared with that model's own
-previous turn. The API does not keep a fallback model's turn in a thread, and neither does the edge.
+that model's: recorded under the model the entry names (else the response's `model`), counted from
+that entry's token counts (after a decline mid-stream, `message_start` carries the declined attempt's),
+priced at its rates, and compared with that model's previous turn in the session, since each model has
+its own cache. With no such turn it is a `model_switch`, expected, its evidence saying the provider fell
+back (and, when part of the prompt was billed as cache reads, that fallback credit or the fallback
+model's own cache did so). A declined attempt that produced output is billed too, and is priced at its
+own model's rates from its `message` entry; one that declined before any output is billed only in some
+refusal categories, which the usage does not carry, and is not priced. After sticky routing, a turn the
+same fallback model answers again is judged against its previous turn like any other; a turn the
+requested model answers again is compared with that model's own previous turn. The API does not keep a
+fallback model's turn in a thread, and neither does the edge.
 
 ## 2. The decision procedure
 
@@ -163,7 +185,8 @@ Walk the blocks in prefix order: the tools and system section first (in the orde
 renders them), then the conversation in the order it was sent. The previous turn's conversation
 must be an unchanged prefix of this one's: blocks appended after it are new content, never a change.
 **The first block that differs is where the cache stopped matching, and which hash differs names
-the cause:**
+the cause** (a message thread's reply that the edge rebuilt from a response differs only when its
+canonical or masked hash does, 1.1):
 
 | First difference | Cause | Waste? | Why it is proof |
 |---|---|---|---|

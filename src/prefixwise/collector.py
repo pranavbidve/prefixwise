@@ -19,7 +19,7 @@ import threading
 import time
 from collections import OrderedDict
 
-from .classifier import (UNSEEN_PARENT, UNSEEN_THREAD, Classification, MissCause, RequestSnapshot, classify, first_divergence,
+from .classifier import (UNSEEN_PARENT, UNSEEN_THREAD, same_block, Classification, MissCause, RequestSnapshot, classify, first_divergence,
                          served_all)
 from .details import Facts, detail_for, last_block_marked, last_marker_shared, marked_tokens, shared_breakpoint
 from .diagnostics import AgreementScorer
@@ -119,6 +119,13 @@ def _age(started: float, parent, parent_done: float | None) -> float | None:
 _WALKED = ("messages", "tool_results")  # the conversation, in the order it was sent
 
 
+def _declined_attempts(usage: dict) -> list[tuple[str, dict]]:
+    """(model, its counts) for each attempt in `usage.iterations` that declined after producing output."""
+    iterations = usage.get("iterations") if isinstance(usage, dict) else None
+    return [(str(e["model"]), e) for e in iterations or [] if isinstance(e, dict) and e.get("type") == "message"
+            and e.get("model") and isinstance(e.get("output_tokens"), int) and e["output_tokens"] > 0]
+
+
 def _earlier_point(parent_blocks, blocks) -> tuple[int, int] | None:
     """(blocks here, blocks in the compared turn) when this request's conversation (messages and
     tool results, in order) is a proper prefix of the compared turn's: an earlier point of the same
@@ -127,7 +134,8 @@ def _earlier_point(parent_blocks, blocks) -> tuple[int, int] | None:
     theirs = [b for b in parent_blocks if b.role in _WALKED]
     if not mine or len(mine) >= len(theirs):
         return None
-    if any(a.role != b.role or a.raw != b.raw for a, b in zip(mine, theirs)):
+    if any(a.role != b.role or not (a.raw == b.raw or ((a.rebuilt or b.rebuilt) and same_block(a, b)))
+           for a, b in zip(mine, theirs)):
         return None
     return len(mine), len(theirs)
 
@@ -404,7 +412,7 @@ class Collector:
         # element): a miss's removed blocks on a turn the classifier calls a hit were never restored.
         restored = bool(rec.engine_verdict and len(rec.engine_verdict) > 3 and rec.engine_verdict[3] is True)
         early = None
-        if earlier is not None and not rec.compaction_event and not unknown_parent and not unseen_thread:
+        if earlier is not None and not rec.compaction_event and not unknown_parent:
             # (With a compaction event it is compared as always: a compaction is what it is.)
             # Its predecessor is the turn before this point, not the one at hand, which is a later
             # turn of the conversation: nothing in its conversation changed, and no change is
@@ -463,8 +471,11 @@ class Collector:
             # provider's doing, not the client's: expected.
             if result.cause is MissCause.MODEL_SWITCH:
                 result.legit = True
+                why = ("and each model has its own cache" if not cached else
+                       f"and {cached} of its prompt tokens were billed as cache reads (fallback credit, or a "
+                       "cache that model already held)")
                 result.evidence = (f"the provider fell back from {rec.fallback_from} to {rec.model} (server-side "
-                                   f"fallback), and each model has its own cache ({result.evidence})")
+                                   f"fallback), {why} ({result.evidence})")
             elif rec.model == rec.fallback_from and result.cause is not MissCause.NONE:
                 # (the response names no model: the turn stayed in the requested model's lane)
                 result = Classification(MissCause.MODEL_SWITCH, True,
@@ -533,6 +544,19 @@ class Collector:
             detail=detail, cache_ttl_seconds=rec.ttl_seconds, overhead_ms=rec.overhead_ms,
             cache_age_seconds=cache_age,
         )
+        if rec.fallback_from and entry.cost is not None:
+            # A server-side fallback's declined attempts that produced output are billed too, each at its
+            # own model's rates (usage.iterations is the per-attempt record; the top-level usage is the
+            # answering attempt's alone). One declined before any output is billed only in some refusal
+            # categories, which the usage does not carry: not priced (the cost is then understated).
+            for declined_model, attempt in _declined_attempts(usage):
+                extra = self.prices.cost_fields(declined_model, provider, attempt)
+                if extra["cost"] is None:  # a rate not known: the request's cost is not known
+                    entry.cost = entry.cost_cache_read = entry.cost_input = None
+                    entry.cost_cache_write = entry.cost_output = None
+                    break
+                for name in ("cost", "cost_cache_read", "cost_input", "cost_cache_write", "cost_output"):
+                    setattr(entry, name, round((getattr(entry, name) or 0.0) + extra[name], 8))
         entry.avoidable_cost = self.prices.avoidable_cost(priced_model, entry.avoidable_tokens, prompt_tokens,
                                                           provider, usage)
         # What an expiry sent again: only for a prompt the classifier judged unchanged, a previous

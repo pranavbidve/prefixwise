@@ -181,6 +181,12 @@ def _conversation(model, messages, kwargs) -> tuple | None:
     session = _session_of(kwargs)
     if not session:
         return None
+    sent = _sent_body((kwargs.get("additional_args") or {}).get("complete_input_dict"))
+    if isinstance(sent, dict) and isinstance(sent.get("thread"), dict):
+        # An Anthropic message thread: a continue request carries only its new messages, so its
+        # opening is not the thread's. Its turns are ordered with every thread turn of the session
+        # and model (a continue is judged only once the response it continues is recorded).
+        return session, str(model), "message-thread"
     opening = next((m.get("content") for m in messages or [] if isinstance(m, dict)
                     and m.get("role") not in ("system", "developer")), None)
     digest = hashlib.sha256(_text(opening).encode("utf-8", "surrogatepass")).hexdigest()

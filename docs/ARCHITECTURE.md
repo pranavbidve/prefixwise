@@ -14,7 +14,8 @@ cache missed (19 causes, plus a sub-reason where the evidence allows), says whet
 was waste or expected, prices it, and records it in a local SQLite ledger. `prefixwise report`,
 the HTTP API and `prefixwise export` read that ledger; Prometheus counters and OpenTelemetry
 spans are emitted live, as each request is recorded. It stores hashes and counts, never prompt
-text. It is an edge (where the request is) and a collector (where the ledger is), one process
+text (the edge holds one thing in memory: an Anthropic message thread's conversation, for at most an
+hour after its last use, never in the ledger or a record; see "No prompt text" below). It is an edge (where the request is) and a collector (where the ledger is), one process
 or many.
 
 ## The shape of it
@@ -181,7 +182,7 @@ sequenceDiagram
 | `log.py` | the record log: `RedisBackend` (an edge appends each record to its session's partition of a Redis Stream) and `LogConsumer` (a collector reads its partitions in order through a consumer group, acknowledges after the row is written, replays at start to rebuild its state) |
 | `sinks.py` | ledger sinks: a copy of every committed row to a JSONL file or ClickHouse (`INSERT ... FORMAT JSONEachRow` on the bounded sender), never on the ledger's critical path |
 | `collector.py` | the control plane: per-conversation state (lanes, bounded by `PREFIXWISE_MAX_SESSIONS`, default 10,000), classification, sub-reasons, pricing, the ledger write; `ingest(record)` and `ingest_failure(record)` take records in (serialized by one lock); `chain_parent` and `stitched_opening` answer the edge's two request-time questions |
-| `threads.py` | Anthropic message threads: each thread's conversation by response id, held in memory on the edge (LRU, `PREFIXWISE_THREADS`, `PREFIXWISE_THREAD_BYTES`), so a continue request is judged as the conversation it stands for; reads a server-side fallback's `fallback_message` entry |
+| `threads.py` | Anthropic message threads: each thread's conversation by response id, held in memory on the edge as compact JSON (an hour after its last use at most, LRU: `PREFIXWISE_THREAD_SECONDS`, `PREFIXWISE_THREADS`, `PREFIXWISE_THREAD_BYTES`), so a continue request is judged as the conversation it stands for; reads a server-side fallback's `fallback_message` entry |
 | `fingerprint.py` | splits a request into blocks in the provider's prefix order; `raw` (exact bytes), `canonical` (sorted keys, NFC, fixed separators) and `masked` (dates, ids, numbers masked) hashes; HMAC for all of them when a key is set |
 | `classifier.py` | `RequestSnapshot` → one `MissCause`, `legit` (waste or expected), evidence text, secondary causes |
 | `details.py` | sub-reasons (`ttl_shortened`, `lookback_exceeded`, `markers_ignored`, `sent_before_cache_written`, `shared_prefix_not_reused`, `thinking_stripped`, `cache_key_changed`, `host_restored`), each with strict preconditions |
@@ -336,7 +337,13 @@ design and limits: [ENGINES.md](ENGINES.md).
 - **The client's request is the client's.** Prefixwise adds only tracked diagnostic fields and
   removes them if an upstream refuses them; rewrites happen only with an explicit opt-in fix.
   It never changes routing (it sends no session-affinity header).
-- **No prompt text.** Hashes (HMAC when a key is set), counts and Prefixwise's own words.
+- **No prompt text.** Hashes (HMAC when a key is set), counts and Prefixwise's own words. One
+  exception, in memory on the edge only: an Anthropic message thread's conversation (system prompt,
+  tools, messages, replies; not `mcp_servers` or `container`), held as compact JSON so a continue
+  request can be judged as the conversation it stands for. Dropped an hour after the thread's last use
+  (a background sweep), and bounded at 256 threads and 256 MB (`PREFIXWISE_THREAD_SECONDS`,
+  `PREFIXWISE_THREADS`, `PREFIXWISE_THREAD_BYTES`). Never in the ledger, a record, a sink, a span or
+  a log.
 - **Bounded memory.** Per-session state, block indexes and in-flight checks all have caps.
 - **Stdlib core.** The proxy, classifier and ledger need only Python 3.10+. Extras are opt-in:
   `[engines]` (pyzmq, msgspec), `[otel]` (OpenTelemetry SDK and OTLP exporter); the SDK

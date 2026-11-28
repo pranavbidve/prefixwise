@@ -2,7 +2,7 @@
 
 A thread's continue request carries only the messages since the previous response, and leaves the
 system prompt and tools out: the API rebuilds the conversation from the thread. Prefixwise judges
-that conversation, and forwards the request exactly as the client sent it. The requests and
+that conversation, and forwards the request unchanged. The requests and
 responses here follow the shapes of Anthropic's message-threads, refusals-and-fallback and
 inline-tools pages (read 2026-11-28); the upstream is a scripted server on localhost."""
 
@@ -64,9 +64,10 @@ def sse(message: dict) -> list[dict]:
     pieces, and usage.iterations (a fallback's entry among them) in the final message_delta."""
     usage = dict(message["usage"])
     iterations = usage.pop("iterations", None)
-    out = [{"type": "message_start", "message": {**{k: v for k, v in message.items() if k != "content"},
+    start = message.get("_start_usage") or usage  # (after a mid-output decline: the declined attempt's)
+    out = [{"type": "message_start", "message": {**{k: v for k, v in message.items() if k not in ("content", "_start_usage")},
                                                   "content": [], "stop_reason": None,
-                                                  "usage": {**usage, "output_tokens": 1}}}]
+                                                  "usage": {**start, "output_tokens": 1}}}]
     for i, block in enumerate(message["content"]):
         if block["type"] == "tool_use":
             out.append({"type": "content_block_start", "index": i, "content_block": {**block, "input": {}}})
@@ -101,6 +102,14 @@ class Upstream:
                 data = self.rfile.read(int(self.headers["Content-Length"]))
                 up.sent.append(data)
                 answer = up.answers.pop(0)
+                if "_status" in answer:  # an error, as the API sends it (a 404 thread_not_found)
+                    raw = json.dumps({k: v for k, v in answer.items() if k != "_status"}).encode()
+                    self.send_response(answer["_status"])
+                    self.send_header("Content-Type", "application/json")
+                    self.send_header("Content-Length", str(len(raw)))
+                    self.end_headers()
+                    self.wfile.write(raw)
+                    return
                 if json.loads(data).get("stream"):
                     self.send_response(200)
                     self.send_header("Content-Type", "text/event-stream")
@@ -234,7 +243,8 @@ def test_a_continue_request_is_judged_as_the_conversation_it_stands_for(upstream
     up.script(REPLIES, MARKED)
     proxy = proxy_for(up)
     thread_requests(proxy, REPLIES[:3])
-    full = proxy.threads.expand("msg_t3", {"model": OPUS, "messages": [U4]})
+    full, rebuilt = proxy.threads.expand("msg_t3", {"model": OPUS, "messages": [U4]})
+    assert rebuilt == {1, 3, 5}  # the replies, rebuilt from the responses: compared by content
     assert full["system"] == head()["system"] and full["tools"] == TOOLS and full["cache_control"] == TOP
     assert full["messages"] == [U1, {"role": "assistant", "content": REPLIES[0]["content"]}, TR,
                                 {"role": "assistant", "content": REPLIES[1]["content"]}, U3,
@@ -334,14 +344,14 @@ def test_the_thread_store_is_an_lru_with_a_byte_budget():
     assert len(store) == 2 and "msg_c0" not in store and store.expand("msg_c0", {"messages": [U3]}) is None
     store.remember("msg_c1b", "msg_c1", {"messages": [U3]}, None)  # continuing c1 makes it the most recent
     store.remember("msg_c3", None, {**head(), "messages": [U1]}, None)
-    assert "msg_c1b" in store and "msg_c2" not in store and store.expand("msg_c1b", {"messages": []})["messages"][-1] == U3
-    small = ThreadStore(limit=100, max_bytes=len(json.dumps(head())) * 3)
+    assert "msg_c1b" in store and "msg_c2" not in store and store.expand("msg_c1b", {"messages": []})[0]["messages"][-1] == U3
+    small = ThreadStore(limit=100, max_bytes=len(json.dumps(head(), separators=(",", ":"))) * 3)
     for n in range(5):
         small.remember(f"msg_b{n}", None, {**head(), "messages": [U1]}, None)
     assert 1 <= len(small) < 5 and "msg_b4" in small and small.bytes <= small.max_bytes
     huge = ThreadStore(limit=100, max_bytes=10)
     huge.remember("msg_h", None, {**head(), "messages": [U1]}, None)
-    assert "msg_h" in huge  # never the thread just used, whatever its size
+    assert "msg_h" not in huge and huge.bytes == 0  # larger than the whole budget by itself: not kept
     for rid in list(store.root_of):
         assert store.root_of[rid] in store.threads  # nothing left pointing at a dropped thread
 
@@ -349,15 +359,17 @@ def test_the_thread_store_is_an_lru_with_a_byte_budget():
 def test_the_cap_comes_from_the_environment(monkeypatch):
     monkeypatch.setenv("PREFIXWISE_THREADS", "3")
     monkeypatch.setenv("PREFIXWISE_THREAD_BYTES", "1000000")
+    monkeypatch.setenv("PREFIXWISE_THREAD_SECONDS", "120")
     try:
         importlib.reload(threads_mod)
-        assert (threads_mod.THREADS, threads_mod.THREAD_BYTES) == (3, 1_000_000)
-        assert (PrefixwiseProxy(mock=True).threads.limit, PrefixwiseProxy(mock=True).threads.max_bytes) == (3, 1_000_000)
+        assert (threads_mod.THREADS, threads_mod.THREAD_BYTES, threads_mod.THREAD_SECONDS) == (3, 1_000_000, 120)
+        store = PrefixwiseProxy(mock=True).threads
+        assert (store.limit, store.max_bytes, store.ttl) == (3, 1_000_000, 120)
     finally:
-        monkeypatch.delenv("PREFIXWISE_THREADS")
-        monkeypatch.delenv("PREFIXWISE_THREAD_BYTES")
+        for name in ("PREFIXWISE_THREADS", "PREFIXWISE_THREAD_BYTES", "PREFIXWISE_THREAD_SECONDS"):
+            monkeypatch.delenv(name)
         importlib.reload(threads_mod)
-    assert threads_mod.THREADS == 256
+    assert (threads_mod.THREADS, threads_mod.THREAD_BYTES, threads_mod.THREAD_SECONDS) == (256, 256 * 1024 * 1024, 3600)
 
 
 def test_an_evicted_thread_is_unknown_on_its_next_turn(upstream):
@@ -467,7 +479,7 @@ def test_a_streamed_thread_and_a_streamed_fallback(served):
     _, data = post(base, {**head(), "messages": [U1], "thread": {"type": "create"}, "stream": True})
     assert events(data)[0]["message"]["id"] == "msg_t1"
     wait_rows(proxy, 1)
-    full = proxy.threads.expand("msg_t1", {"messages": [TR]})
+    full, _ = proxy.threads.expand("msg_t1", {"messages": [TR]})
     assert full["messages"][1] == {"role": "assistant", "content": REPLIES[0]["content"]}  # rebuilt as sent whole
     post(base, {"model": OPUS, "max_tokens": 1024, "cache_control": TOP, "messages": [TR], "stream": True,
                 "thread": {"type": "continue", "previous_message_id": "msg_t1"}})
@@ -479,26 +491,29 @@ def test_a_streamed_thread_and_a_streamed_fallback(served):
     assert "fell back" in got[2][-1] and "msg_fb" not in proxy.threads
 
 
-def test_the_forwarded_body_is_byte_for_byte_what_the_client_sent(served):
-    """With every fix on, a thread request still goes upstream as the client sent it: no fix, no
-    diagnostics field, never rewritten into a full request. (An ordinary request on the same proxy
-    gets both: the comparison would see them.)"""
+def test_the_forwarded_body_is_the_clients_unchanged(served):
+    """With every fix on, a thread request goes upstream unchanged: no fix (canonical_tools,
+    auto_breakpoints), no diagnostics field, never rewritten into a full request. The proxy sends the
+    JSON it parsed again, as it does every request: the same content, and here, from a client that
+    serializes as Python does, the same bytes. Ordinary requests on the same proxy get the fixes and
+    the field, so the comparison would see them."""
     up, _, base = served(fixes="optimize")
     unsorted = [{"name": "write_file", "input_schema": {"type": "object"}, "description": "Write a file"}, *TOOLS]
-    up.script([text("msg_a", "ok"), text("msg_b", "ok"), text("msg_c", "ok"), text("msg_d", "ok")],
-              [claude(write=2400, fresh=10), claude(read=2400, fresh=10), claude(read=2400, fresh=10),
-               claude(read=2400, fresh=10)])
-    create = {"model": OPUS, "max_tokens": 64, "system": SYS, "tools": unsorted, "messages": [U1],
-              "thread": {"type": "create"}}
-    sent = [post(base, create)[0]]
+    up.script([text(f"msg_{c}", "ok") for c in "abcdefg"], [claude(write=2400, fresh=10)] + [claude(read=2400, fresh=10)] * 6)
+    plain = {"model": OPUS, "max_tokens": 64, "system": SYS, "tools": TOOLS, "messages": [U1]}
+    post(base, plain)  # the same tools and system prompt seen once: auto_breakpoints marks the next one
+    sent = [post(base, {**plain, "thread": {"type": "create"}})[0]]
     cont = {"model": OPUS, "max_tokens": 64, "messages": [U3],
-            "thread": {"type": "continue", "previous_message_id": "msg_a"}}
+            "thread": {"type": "continue", "previous_message_id": "msg_b"}}
     sent.append(post(base, cont)[0])
-    sent.append(post(base, {**cont, "stream": True, "thread": {"type": "continue", "previous_message_id": "msg_b"}})[0])
-    assert up.sent == sent
-    post(base, {"model": OPUS, "max_tokens": 64, "system": SYS, "tools": unsorted, "messages": [U1]})
-    ordinary = json.loads(up.sent[-1])
-    assert "diagnostics" in ordinary and ordinary["tools"] != unsorted
+    sent.append(post(base, {**cont, "stream": True, "thread": {"type": "continue", "previous_message_id": "msg_c"}})[0])
+    sent.append(post(base, {**plain, "tools": unsorted, "thread": {"type": "create"}})[0])
+    assert up.sent[1:5] == sent and [json.loads(b) for b in up.sent[1:5]] == [json.loads(b) for b in sent]
+    post(base, plain)
+    marked_again = json.loads(up.sent[-1])
+    assert "diagnostics" in marked_again and "cache_control" in json.dumps(marked_again)  # auto_breakpoints
+    post(base, {**plain, "tools": unsorted})
+    assert json.loads(up.sent[-1])["tools"] != unsorted  # canonical_tools
 
 
 # -- inline tools ----------------------------------------------------------------------------------
@@ -569,7 +584,7 @@ def test_through_wrap_a_thread_is_judged_as_its_conversation():
             got = c.execute("SELECT cause, cached_tokens, evidence FROM entries ORDER BY id").fetchall()
         assert [tuple(r[:2]) for r in got] == [("first_write", 0), ("none", 2000), ("none", 2000), ("unknown", 0)]
         assert got[3][2] == UNSEEN_THREAD
-        assert rec.proxy.threads.expand(r3_id, {"messages": []})["messages"][-1]["role"] == "assistant"
+        assert rec.proxy.threads.expand(r3_id, {"messages": []})[0]["messages"][-1]["role"] == "assistant"
     finally:
         srv.shutdown()
 
@@ -595,3 +610,500 @@ def test_through_the_litellm_callback_a_thread_and_a_fallback():
         got = conn.execute("SELECT cause, cached_tokens, model, legit FROM entries ORDER BY id").fetchall()
     assert [tuple(r) for r in got] == [("first_write", 0, OPUS, 1), ("none", 2400, OPUS, None),
                                        ("model_switch", 0, FALLBACK, 1)]
+    # the replies LiteLLM handed over are part of the thread's conversation
+    full, _ = c.recorder.proxy.threads.expand("msg_t2", {"messages": []})
+    assert full["messages"][-1] == {"role": "assistant", "content": REPLIES[1]["content"]}
+
+
+# -- a replay create: the client's own copy of the replies ---------------------------------------
+
+THINKING = {"id": "msg_t1", "type": "message", "role": "assistant", "model": OPUS, "stop_reason": "tool_use",
+            "content": [{"type": "thinking", "thinking": "Read it first.", "signature": "sig-abc"},
+                        {"type": "text", "text": "Reading it."},
+                        {"type": "tool_use", "id": "toolu_1", "name": "read_file", "input": {"path": "setup.py"}}]}
+NOT_FOUND = {"_status": 404, "type": "error", "error": {"type": "not_found_error", "message": "thread not found",
+                                                         "details": {"error_code": "thread_not_found"}}}
+
+
+def reordered(content):
+    """A client's own copy of a reply: the same blocks, each with its keys in another order (an SDK
+    serializes a block its own way, never as the API's JSON came)."""
+    return [dict(reversed(list(b.items()))) if isinstance(b, dict) else b for b in content]
+
+
+@pytest.mark.parametrize("gap, cause", [(0, "routing_miss"), (400, "ttl_expired")])
+def test_a_replay_create_after_a_404_gets_what_the_full_conversation_gets(upstream, gap, cause):
+    """After a 404 (thread_not_found: a thread idle past 5 minutes, a fallback), the client sends the
+    whole conversation from its own copy in a new create request. The replies in it are the client's
+    serialization, in another key order than the API's JSON the edge rebuilt them from: the same
+    content, so the same prompt, never an edit of history."""
+    replies = [THINKING] + REPLIES[1:]
+    usages = MARKED
+    up = upstream()
+    up.script(replies, usages)
+    full_proxy = proxy_for(up)
+    msgs = []
+    for i, added in enumerate(TURNS):
+        if i == 3 and gap:
+            idle(full_proxy, gap, session="s")
+        msgs = msgs + added
+        result, _ = full_proxy.handle("anthropic", {**head(), "messages": msgs}, S)
+        msgs = msgs + [{"role": "assistant", "content": reordered(result["response"]["content"])}]
+    up = upstream()
+    up.script(replies[:3], usages[:3])
+    up.answers.append(NOT_FOUND)
+    up.script(replies[3:], usages[3:])
+    proxy = proxy_for(up)
+    history, previous = [], None
+    for i, added in enumerate(TURNS):
+        if i == 3 and gap:
+            idle(proxy, gap, session="s")
+        if previous is None:
+            body = {**head(), "messages": added, "thread": {"type": "create"}}
+        else:
+            body = {"model": OPUS, "max_tokens": 1024, "cache_control": TOP, "messages": added,
+                    "thread": {"type": "continue", "previous_message_id": previous}}
+        result, _ = proxy.handle("anthropic", body, S)
+        if result["status"] == 404:  # replay: the whole conversation, from the client's own copy
+            result, _ = proxy.handle("anthropic", {**head(), "messages": history + added,
+                                                   "thread": {"type": "create"}}, S)
+        history = history + added + [{"role": "assistant", "content": reordered(result["response"]["content"])}]
+        previous = result["response"]["id"]
+    got = [r for r in figures(proxy) if r[0] is not None]  # (the 404 is a failure row)
+    assert got == figures(full_proxy)
+    assert (got[3][0], got[3][4], got[3][9]) == (cause, 0, None)  # no waste, no history_edit beside it
+    if cause == "ttl_expired":
+        assert got[3][6] == 2550
+
+
+@pytest.mark.parametrize("mode", ["404", "fallback"])
+def test_the_sdk_thread_helpers_replay_is_judged_as_the_same_conversation_sent_in_full(served, mode):
+    """The real Anthropic SDK's thread helper (client.beta.messages.thread): after a 404 it replays the
+    conversation once in a new create request; after a fallback model's answer it sends the next turn
+    as a create request. Against the SDK sending the whole conversation every turn: the same rows."""
+    anthropic = pytest.importorskip("anthropic")
+    if not hasattr(anthropic.Anthropic(api_key="x").beta.messages, "thread"):
+        pytest.skip("this anthropic SDK has no thread helper")
+    replies = [THINKING] + REPLIES[1:]
+    usages = list(MARKED)
+    if mode == "fallback":
+        replies[2] = text("msg_t3", "From the fallback.", model=FALLBACK)
+        usages[2] = {**claude(write=2550, fresh=10), "iterations": [
+            {"type": "message", "model": OPUS, "input_tokens": 2500, "output_tokens": 0},
+            {"type": "fallback_message", "model": FALLBACK, "input_tokens": 10, "output_tokens": 5,
+             "cache_creation_input_tokens": 2550}]}
+    params = dict(model=OPUS, max_tokens=1024, system=[{"type": "text", "text": SYS, "cache_control": TOP}],
+                  tools=TOOLS, cache_control=TOP, thinking={"type": "adaptive"})
+    hdrs = {"x-prefixwise-session-id": "s"}
+    adds = [U1, TR, U3, U4]
+
+    up, thread_proxy, base = served()
+    client = anthropic.Anthropic(base_url=base, api_key="sk-ant-test", max_retries=0)
+    helper = client.beta.messages.thread(**params, extra_headers=hdrs)
+    for i, m in enumerate(adds):
+        if i == 3 and mode == "404":
+            up.answers.append(NOT_FOUND)
+        up.script([replies[i]], [usages[i]])
+        helper.send(m)
+    kinds = [json.loads(d).get("thread", {}).get("type") for d in up.sent]
+    assert kinds == ["create", "continue", "continue", "continue", "create"] if mode == "404" else \
+        kinds == ["create", "continue", "continue", "create"]
+    up, full_proxy, base = served()
+    client = anthropic.Anthropic(base_url=base, api_key="sk-ant-test", max_retries=0)
+    msgs = []
+    for i, m in enumerate(adds):
+        up.script([replies[i]], [usages[i]])
+        msgs = msgs + [m]
+        r = client.beta.messages.create(**params, messages=msgs, extra_headers=hdrs)
+        msgs = msgs + [{"role": "assistant", "content": r.content}]
+    thread_rows = [r for r in figures(thread_proxy) if r[0] is not None]
+    assert thread_rows == figures(full_proxy)
+    assert thread_rows[3][0] == "routing_miss" and thread_rows[3][4] == 0
+
+
+def test_a_rebuilt_block_is_compared_by_content_and_carried_by_the_record():
+    from prefixwise.classifier import first_divergence, same_block
+    from prefixwise.fingerprint import Fingerprinter
+    from prefixwise.records import TurnRecord
+    fp = Fingerprinter()
+    api = fp.fingerprint_block("messages", 0, {"role": "assistant", "content": THINKING["content"]})
+    client = fp.fingerprint_block("messages", 0, {"role": "assistant", "content": reordered(THINKING["content"])})
+    edited = fp.fingerprint_block("messages", 0, {"role": "assistant", "content": [{"type": "text", "text": "No."}]})
+    assert api.raw != client.raw and api.canonical == client.canonical and not same_block(api, client)
+    api.rebuilt = True
+    assert same_block(api, client) and same_block(client, api) and not same_block(api, edited)
+    assert first_divergence([api], [client, edited])["kind"].startswith("appended")
+    rec = TurnRecord(provider="anthropic", api="chat", model=OPUS, session_id="s", agent_id="a", request_id="r",
+                     blocks=[api, client])
+    d = rec.to_dict()
+    assert d["blocks"][0]["rebuilt"] is True and "rebuilt" not in d["blocks"][1]
+    assert "thread_start_unseen" not in d and "fallback_from" not in d  # what an older collector reads
+    back = TurnRecord.from_dict(d)
+    assert [b.rebuilt for b in back.blocks] == [True, False]
+    unseen = TurnRecord(provider="anthropic", api="chat", model=OPUS, session_id="s", agent_id="a", request_id="r",
+                        thread_start_unseen=True, fallback_from=OPUS)
+    assert TurnRecord.from_dict(unseen.to_dict()).thread_start_unseen is True
+
+
+# -- what is kept, and for how long ----------------------------------------------------------------
+
+def held(store) -> str:
+    """Everything a store holds, as text."""
+    return json.dumps([[t.fixed, list(t.turns.values())] for t in store.threads.values()]
+                      + [list(store.orphans.values())])
+
+
+def test_mcp_tokens_and_the_container_are_not_kept(upstream):
+    up = upstream()
+    up.script([text("msg_m", "ok")], [claude(write=2400, fresh=10)])
+    proxy = proxy_for(up)
+    mcp = [{"type": "url", "url": "https://mcp.example.invalid/sse", "name": "docs",
+            "authorization_token": "token-that-must-not-stay"}]
+    proxy.handle("anthropic", {**head(), "mcp_servers": mcp, "container": {"id": "container-xyz"},
+                               "messages": [U1], "thread": {"type": "create"}}, S)
+    assert "msg_m" in proxy.threads
+    text_held = held(proxy.threads)
+    assert "token-that-must-not-stay" not in text_held and "container-xyz" not in text_held
+    assert SYS[:40] in text_held  # (what is kept is the conversation itself)
+
+
+def test_a_thread_is_dropped_an_hour_after_its_last_use():
+    now = [1000.0]
+    store = ThreadStore(ttl=3600, clock=lambda: now[0])
+    store.remember("msg_1", None, {**head(), "messages": [U1]}, {"role": "assistant", "content": "ok"})
+    now[0] += 3500
+    assert store.expand("msg_1", {"messages": [U3]}) is not None  # used: its hour starts again
+    store.remember("msg_2", "msg_1", {"messages": [U3]}, None)
+    now[0] += 3599
+    assert "msg_2" in store
+    now[0] += 2
+    store.prune()
+    assert "msg_2" not in store and len(store) == 0 and store.bytes == 0
+    store.close()
+
+
+def test_a_quiet_edge_drops_its_threads_on_time():
+    """No request needs to come: a background sweep drops what is past its time."""
+    store = ThreadStore(ttl=0.2)
+    store.remember("msg_q", None, {**head(), "messages": [U1]}, None)
+    store.remember("msg_o", "msg_unknown", {"messages": [U3]}, None)  # an orphan, too
+    deadline = time.monotonic() + 5
+    while (len(store) or store.orphans) and time.monotonic() < deadline:
+        time.sleep(0.05)
+    assert len(store) == 0 and not store.orphans and store.bytes == 0
+    store.close()
+
+
+def test_the_budget_counts_what_is_held():
+    """Held as compact JSON: the bytes counted are the text kept (plus a few objects per turn), and a
+    thread is never allowed past the budget by being the one just used."""
+    store = ThreadStore(limit=100, max_bytes=1_000_000)
+    store.remember("msg_1", None, {**head(), "messages": [U1]}, None)
+    store.remember("msg_2", "msg_1", {"messages": [U3]}, {"role": "assistant", "content": "ok"})
+    thread = store.threads["msg_1"]
+    assert isinstance(thread.fixed, str) and all(isinstance(t[1], str) for t in thread.turns.values())
+    assert store.bytes == len(thread.fixed) + sum(len(t[1]) + len(t[2] or "") for t in thread.turns.values())
+    big = ThreadStore(limit=100, max_bytes=len(SYS) * 3)
+    big.remember("msg_a", None, {**head(), "messages": [U1]}, None)
+    previous = "msg_a"
+    for n in range(10):  # one thread grows past the budget: it is dropped, not kept past it
+        big.remember(f"msg_a{n}", previous, {"messages": [{"role": "user", "content": SYS}]}, None)
+        previous = f"msg_a{n}"
+        assert big.bytes <= big.max_bytes
+    assert len(big) == 0
+
+
+def test_expanding_a_thread_makes_it_the_most_recent():
+    store = ThreadStore(limit=2)
+    store.remember("msg_a", None, {**head(), "messages": [U1]}, None)
+    store.remember("msg_b", None, {**head(), "messages": [U1]}, None)
+    assert store.expand("msg_a", {"messages": [U3]}) is not None  # A's continue is in flight
+    store.remember("msg_c", None, {**head(), "messages": [U1]}, None)
+    assert "msg_a" in store and "msg_b" not in store
+
+
+def test_a_thread_dropped_while_its_continue_was_in_flight_starts_again_from_it(upstream):
+    """More threads at once than the store keeps: A's continue was judged, then B's create dropped A
+    before A's answer came. The conversation A's continue was judged as is in hand: A starts again
+    from it, and its next turn is judged."""
+    up = upstream()
+    up.script([text("msg_a1", "ok"), text("msg_b1", "ok"), text("msg_a3", "ok")],
+              [claude(write=2400, fresh=10), claude(write=2400, fresh=10), claude(read=2490, write=40, fresh=10)])
+    proxy = proxy_for(up)
+    proxy.threads = ThreadStore(limit=1)
+    proxy.handle("anthropic", {**head(), "messages": [U1], "thread": {"type": "create"}}, S)
+    ctx = proxy.prepare("anthropic", {"model": OPUS, "max_tokens": 1024, "cache_control": TOP, "messages": [U3],
+                                      "thread": {"type": "continue", "previous_message_id": "msg_a1"}}, S)
+    proxy.handle("anthropic", {**head(), "messages": [U4], "thread": {"type": "create"}}, {"x-prefixwise-session-id": "b"})
+    assert "msg_a1" not in proxy.threads
+    proxy.finalize(ctx, 200, {**text("msg_a2", "ok"), "usage": claude(read=2400, write=90, fresh=10)})
+    assert "msg_a2" in proxy.threads
+    _, entry = proxy.handle("anthropic", {"model": OPUS, "max_tokens": 1024, "cache_control": TOP, "messages": [U4],
+                                          "thread": {"type": "continue", "previous_message_id": "msg_a2"}}, S)
+    assert entry.cause == "none" and entry.cached_tokens == 2490
+    full, rebuilt = proxy.threads.expand("msg_a3", {"messages": []})
+    assert rebuilt == {1, 3, 5} and [m["role"] for m in full["messages"]] == ["user", "assistant"] * 3
+
+
+# -- waiting for the previous response, and only for it ------------------------------------------
+
+def test_a_continue_waits_for_its_previous_streamed_response_to_be_recorded(served):
+    """The client has the whole stream (message_stop) and sends the continue at once, while the
+    streamed turn is still being recorded: the continue waits for that record, so it is judged."""
+    up, proxy, base = served()
+    up.script(REPLIES[:2], MARKED[:2])
+    slow = proxy.collector.ingest
+
+    def ingest(rec):
+        if rec.response_id == "msg_t1":
+            time.sleep(0.6)
+        return slow(rec)
+    proxy.collector.ingest = ingest
+    post(base, {**head(), "messages": [U1], "thread": {"type": "create"}, "stream": True})
+    post(base, {"model": OPUS, "max_tokens": 1024, "cache_control": TOP, "messages": [TR],
+                "thread": {"type": "continue", "previous_message_id": "msg_t1"}})
+    assert [r[0] for r in wait_rows(proxy, 2)] == ["first_write", "none"]
+
+
+def test_an_unseen_continue_does_not_wait_for_other_conversations(upstream):
+    up = upstream()
+    up.script([text("msg_x", "x")], [claude(fresh=30)])
+    proxy = proxy_for(up)
+    lane = ("s", OPUS)
+    proxy._recording[(lane, "another conversation")] = threading.Event()  # never set
+    proxy._announced["msg_another_thread"] = threading.Event()  # never set
+    t0 = time.perf_counter()
+    _, entry = proxy.handle("anthropic", {"model": OPUS, "max_tokens": 9, "messages": [U4],
+                                          "thread": {"type": "continue", "previous_message_id": "msg_unknown"}}, S)
+    assert time.perf_counter() - t0 < 2 and entry.cause == "unknown"
+
+
+def test_an_unseen_continue_gets_no_detail(upstream):
+    """A detail (here `markers_ignored`: a long prompt, its last block marked, nothing read or written)
+    would explain a cause; an unjudged turn has none to explain."""
+    up = upstream()
+    up.script([text("msg_x", "x")], [claude(fresh=9000)])
+    proxy = proxy_for(up)
+    _, entry = proxy.handle("anthropic", {"model": OPUS, "max_tokens": 9, "cache_control": TOP, "messages": [U4],
+                                          "thread": {"type": "continue", "previous_message_id": "msg_unknown"}}, S)
+    assert (entry.cause, entry.detail, entry.evidence) == ("unknown", None, UNSEEN_THREAD)
+
+
+def test_the_cache_lifetime_is_the_threads(upstream):
+    """A 1-hour marker on the create request's system prompt applies to every continue request, which
+    carries no marker of its own: a miss 10 minutes later is not an expiry."""
+    write_1h = {"input_tokens": 10, "output_tokens": 5, "cache_read_input_tokens": 0, "cache_creation_input_tokens": 2400,
+                "cache_creation": {"ephemeral_5m_input_tokens": 0, "ephemeral_1h_input_tokens": 2400}}
+    up = upstream()
+    up.script(REPLIES[:2], [write_1h, {**write_1h, "cache_creation_input_tokens": 2490,
+                                       "cache_creation": {"ephemeral_5m_input_tokens": 0, "ephemeral_1h_input_tokens": 2490}}])
+    proxy = proxy_for(up)
+    create = {"model": OPUS, "max_tokens": 1024, "tools": TOOLS, "messages": [U1], "thread": {"type": "create"},
+              "system": [{"type": "text", "text": SYS, "cache_control": {"type": "ephemeral", "ttl": "1h"}}]}
+    proxy.handle("anthropic", create, S)
+    idle(proxy, 600, session="s")
+    _, entry = proxy.handle("anthropic", {"model": OPUS, "max_tokens": 1024, "messages": [TR],
+                                          "thread": {"type": "continue", "previous_message_id": "msg_t1"}}, S)
+    assert entry.cache_ttl_seconds == 3600 and entry.cause != "ttl_expired", entry.evidence
+
+
+# -- the fallback attempt that declined, and the one that answered -------------------------------
+
+def test_a_declined_attempt_that_produced_output_is_priced_too(upstream):
+    """refusals-and-fallback: every attempt that produced output is billed, each at its model's rates;
+    usage.iterations is the record of them. One that declined before any output adds nothing here."""
+    prices = PriceTable.load()
+    declined = {"type": "message", "model": OPUS, "input_tokens": 2450, "output_tokens": 300}
+    answered = {"type": "fallback_message", "model": FALLBACK, "input_tokens": 10, "output_tokens": 5,
+                "cache_creation_input_tokens": 2440}
+    costs = []
+    for first in (declined, {**declined, "output_tokens": 0}):
+        up = upstream()
+        usage = {**claude(write=2440, fresh=10), "iterations": [first, answered]}
+        up.script([text("msg_1", "ok"), text("msg_2", "fb", model=FALLBACK)], [claude(write=2400, fresh=10), usage])
+        proxy = proxy_for(up)
+        proxy.handle("anthropic", {**head(), "messages": [U1]}, S)
+        _, entry = proxy.handle("anthropic", {**head(), "messages": [U1, {"role": "assistant", "content": "ok"}, U3]}, S)
+        costs.append((entry.cost, prices.cost_fields(FALLBACK, "anthropic", {**usage, **answered})["cost"],
+                      prices.cost_fields(OPUS, "anthropic", first)["cost"]))
+    (billed, fb, attempt), (unbilled, fb2, _) = costs
+    assert billed == pytest.approx(fb + attempt) and attempt > 0
+    assert unbilled == pytest.approx(fb2)
+
+
+def test_a_streamed_fallback_is_counted_from_the_answering_attempt(served):
+    """After a decline mid-output, message_start carries the declined attempt's counts; the answering
+    attempt's are in its fallback_message entry, in the final message_delta."""
+    up, proxy, base = served()
+    entry = {"type": "fallback_message", "model": FALLBACK, "input_tokens": 10, "output_tokens": 5,
+             "cache_read_input_tokens": 0, "cache_creation_input_tokens": 2550}
+    fb = {**text("msg_fb", "Fallback.", model=FALLBACK),
+          "_start_usage": claude(read=2400, write=90, fresh=10)}  # what the declined attempt had read
+    up.script([REPLIES[0], fb], [claude(write=2400, fresh=10),
+                                 {"output_tokens": 5, "iterations": [
+                                     {"type": "message", "model": OPUS, "input_tokens": 10, "output_tokens": 0,
+                                      "cache_read_input_tokens": 2400}, entry]}])
+    post(base, {**head(), "messages": [U1], "thread": {"type": "create"}, "stream": True})
+    wait_rows(proxy, 1)
+    post(base, {"model": OPUS, "max_tokens": 1024, "cache_control": TOP, "messages": [TR], "stream": True,
+                "thread": {"type": "continue", "previous_message_id": "msg_t1"}})
+    got = wait_rows(proxy, 2)
+    assert (got[1][0], got[1][2], got[1][3], got[1][12]) == ("model_switch", 2560, 0, FALLBACK)
+
+
+def test_the_answering_model_is_the_one_its_entry_names(upstream):
+    """A gateway may echo the requested model at the top level: the fallback_message entry names the
+    model that answered."""
+    up = upstream()
+    up.script([text("msg_1", "ok"), text("msg_2", "fb", model=OPUS)],
+              [claude(write=2400, fresh=10), {**claude(write=2450, fresh=10), "iterations": fallback_iterations()}])
+    proxy = proxy_for(up)
+    proxy.handle("anthropic", {**head(), "messages": [U1]}, S)
+    _, entry = proxy.handle("anthropic", {**head(), "messages": [U1, {"role": "assistant", "content": "ok"}, U3]}, S)
+    assert (entry.model, entry.cause) == (FALLBACK, "model_switch")
+
+
+def test_a_fallback_billed_as_cache_reads_says_so(upstream):
+    up = upstream()
+    up.script([text("msg_1", "ok"), text("msg_2", "fb", model=FALLBACK)],
+              [claude(write=2400, fresh=10), {**claude(read=2400, write=40, fresh=10), "iterations": fallback_iterations()}])
+    proxy = proxy_for(up)
+    proxy.handle("anthropic", {**head(), "messages": [U1]}, S)
+    _, entry = proxy.handle("anthropic", {**head(), "messages": [U1, {"role": "assistant", "content": "ok"}, U3]}, S)
+    assert entry.cause == "model_switch" and "billed as cache reads" in entry.evidence
+    assert "its own cache" not in entry.evidence
+
+
+# -- the LiteLLM callback, out of order; the vLLM middleware ---------------------------------------
+
+LITELLM_SENT = [{**head(), "messages": [U1], "thread": {"type": "create"}}] + [
+    {"model": OPUS, "max_tokens": 1024, "cache_control": TOP, "messages": added,
+     "thread": {"type": "continue", "previous_message_id": f"msg_t{n}"}} for n, added in ((1, [TR]), (2, [U3]), (3, [U4]))]
+LITELLM_USAGES = [claude(write=2400, fresh=10), claude(read=2400, write=90, fresh=10),
+                  claude(read=2490, write=60, fresh=10), claude(read=2550, write=40, fresh=10)]
+
+
+def litellm_kw(i):
+    return {"litellm_call_id": f"c{i}", "call_type": "anthropic_messages", "model": OPUS,
+            "messages": LITELLM_SENT[i]["messages"],
+            "litellm_params": {"custom_llm_provider": "anthropic", "metadata": {}, "litellm_session_id": "lt"},
+            "additional_args": {"complete_input_dict": LITELLM_SENT[i]}}
+
+
+def litellm_rows(c):
+    with c.recorder.ledger.reader() as conn:
+        return [r[0] for r in conn.execute("SELECT cause FROM entries ORDER BY id").fetchall()]
+
+
+def test_litellm_recording_a_thread_out_of_order_loses_one_turn_at_most():
+    """A turn recorded before the one it continues is unjudged, but the thread goes on: it is joined
+    to its thread when that turn is recorded, and the next turn is judged."""
+    c = PrefixwiseCallback(recorder=Recorder(":memory:"))
+    for i in (0, 2, 1, 3):
+        c._record(litellm_kw(i), {**REPLIES[i], "usage": LITELLM_USAGES[i]}, None, None)
+    assert litellm_rows(c) == ["first_write", "unknown", "none", "none"]
+
+
+def test_litellm_orders_a_threads_callbacks_as_it_orders_a_conversations():
+    """LiteLLM runs success callbacks on a pool: turn 3's may come first. It waits for turn 2's, as
+    the turns of an ordinary conversation do."""
+    c = PrefixwiseCallback(recorder=Recorder(":memory:"))
+    c.log_pre_api_call(OPUS, LITELLM_SENT[0]["messages"], litellm_kw(0))
+    c.log_success_event(litellm_kw(0), {**REPLIES[0], "usage": LITELLM_USAGES[0]}, None, None)
+    c.log_pre_api_call(OPUS, LITELLM_SENT[1]["messages"], litellm_kw(1))
+    c.log_pre_api_call(OPUS, LITELLM_SENT[2]["messages"], litellm_kw(2))
+    late = threading.Thread(target=c.log_success_event,
+                            args=(litellm_kw(2), {**REPLIES[2], "usage": LITELLM_USAGES[2]}, None, None))
+    late.start()
+    time.sleep(0.2)
+    c.log_success_event(litellm_kw(1), {**REPLIES[1], "usage": LITELLM_USAGES[1]}, None, None)
+    late.join(5)
+    assert litellm_rows(c) == ["first_write", "none", "none"]
+
+
+def test_the_vllm_middleware_keeps_a_streamed_threads_reply():
+    from test_asgi import FakeEngine, call, middleware
+
+    def ev(obj):
+        return f"event: {obj['type']}\ndata: {json.dumps(obj)}\n\n".encode()
+    stream = b"".join(ev(e) for e in sse({**REPLIES[0], "usage": claude(write=2400, fresh=10)}))
+    eng = FakeEngine([("sse", [stream[:50], stream[50:]])])
+    mw = middleware(eng)
+    call(mw, "POST", "/v1/messages", {**head(), "messages": [U1], "thread": {"type": "create"}, "stream": True},
+         {"x-prefixwise-session-id": "m"})
+    full, _ = mw.proxy.threads.expand("msg_t1", {"messages": [TR]})
+    assert full["messages"][1] == {"role": "assistant", "content": REPLIES[0]["content"]}
+
+
+def stripped(content):
+    """The client's copy with its thinking blocks left out (and in its own key order)."""
+    return reordered([b for b in content if b.get("type") not in ("thinking", "redacted_thinking")])
+
+
+def test_a_replay_create_that_drops_thinking_is_named_as_in_full(upstream):
+    """A replay create whose copy of a reply leaves its thinking out: on a model that keeps thinking in
+    context that is an edit, and its detail is `thinking_stripped`, as for the conversation sent in full.
+    The details compare message digests made by content, whatever the key order."""
+    replies = [THINKING, REPLIES[1], text("msg_t3", "ok")]
+    usages = [MARKED[0], MARKED[1], claude(read=0, write=2600, fresh=10)]
+    up = upstream()
+    up.script(replies, usages)
+    full_proxy = proxy_for(up)
+    turn1 = full_proxy.handle("anthropic", {**head(), "messages": [U1]}, S)[0]["response"]
+    msgs = [U1, {"role": "assistant", "content": reordered(turn1["content"])}, TR]
+    turn2 = full_proxy.handle("anthropic", {**head(), "messages": msgs}, S)[0]["response"]
+    full_proxy.handle("anthropic", {**head(), "messages": [
+        U1, {"role": "assistant", "content": stripped(turn1["content"])}, TR,
+        {"role": "assistant", "content": reordered(turn2["content"])}, U3]}, S)
+    up = upstream()
+    up.script(replies, usages)
+    proxy = proxy_for(up)
+    first = proxy.handle("anthropic", {**head(), "messages": [U1], "thread": {"type": "create"}}, S)[0]["response"]
+    second = proxy.handle("anthropic", {"model": OPUS, "max_tokens": 1024, "cache_control": TOP, "messages": [TR],
+                                        "thread": {"type": "continue", "previous_message_id": first["id"]}},
+                          S)[0]["response"]
+    proxy.handle("anthropic", {**head(), "thread": {"type": "create"}, "messages": [
+        U1, {"role": "assistant", "content": stripped(first["content"])}, TR,
+        {"role": "assistant", "content": reordered(second["content"])}, U3]}, S)
+    assert figures(proxy) == figures(full_proxy)
+    assert (rows(proxy)[2][0], rows(proxy)[2][8]) == ("history_edit", "thinking_stripped")
+
+
+def test_a_replay_of_an_earlier_point_is_judged_by_its_own_read(upstream):
+    """A create request with the conversation up to an earlier turn (a client that rewinds), its reply in
+    the client's own key order: an earlier point of the thread, not a rewritten history."""
+    up = upstream()
+    up.script(REPLIES[:3] + [text("msg_r", "again")], MARKED[:3] + [claude(read=2400, write=0, fresh=10)])
+    proxy = proxy_for(up)
+    replies = thread_requests(proxy, REPLIES[:3])
+    _, entry = proxy.handle("anthropic", {**head(), "thread": {"type": "create"}, "messages": [
+        U1, {"role": "assistant", "content": reordered(replies[0]["content"])}, TR]}, S)
+    assert entry.cause == "none" and "an earlier point of this conversation" in entry.evidence
+
+
+def test_a_replay_create_past_the_lookback_is_named_as_in_full(upstream):
+    """`lookback_exceeded` asks whether the conversation was only appended to, by the message digests
+    the facts carry: made by content, they see the client's copy of a rebuilt reply as the same."""
+    many = {"role": "user", "content": [{"type": "text", "text": f"note {n}"} for n in range(30)]}
+    replies = [REPLIES[0], REPLIES[1], text("msg_t3", "ok")]
+    usages = [MARKED[0], MARKED[1], claude(read=0, write=2700, fresh=10)]
+    up = upstream()
+    up.script(replies, usages)
+    full_proxy = proxy_for(up)
+    turn1 = full_proxy.handle("anthropic", {**head(), "messages": [U1]}, S)[0]["response"]
+    msgs = [U1, {"role": "assistant", "content": reordered(turn1["content"])}, TR]
+    turn2 = full_proxy.handle("anthropic", {**head(), "messages": msgs}, S)[0]["response"]
+    full_proxy.handle("anthropic", {**head(), "messages": msgs + [
+        {"role": "assistant", "content": reordered(turn2["content"])}, many]}, S)
+    up = upstream()
+    up.script(replies, usages)
+    proxy = proxy_for(up)
+    first = proxy.handle("anthropic", {**head(), "messages": [U1], "thread": {"type": "create"}}, S)[0]["response"]
+    second = proxy.handle("anthropic", {"model": OPUS, "max_tokens": 1024, "cache_control": TOP, "messages": [TR],
+                                        "thread": {"type": "continue", "previous_message_id": first["id"]}},
+                          S)[0]["response"]
+    proxy.handle("anthropic", {**head(), "thread": {"type": "create"}, "messages": [
+        U1, {"role": "assistant", "content": reordered(first["content"])}, TR,
+        {"role": "assistant", "content": reordered(second["content"])}, many]}, S)
+    assert figures(proxy) == figures(full_proxy)
+    assert (rows(proxy)[2][0], rows(proxy)[2][8]) == ("breakpoint_misplaced", "lookback_exceeded")

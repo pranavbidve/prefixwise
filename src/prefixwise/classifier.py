@@ -214,7 +214,12 @@ _WALKED = ("messages", "tool_results")  # the conversation, walked in the order 
 
 
 def _same(a: BlockFingerprint, b: BlockFingerprint) -> bool:
+    if a.rebuilt or b.rebuilt:  # one side's bytes are the edge's rebuilding of a response: content only
+        return a.canonical == b.canonical and a.masked == b.masked
     return a.raw == b.raw and a.canonical == b.canonical and a.masked == b.masked
+
+
+same_block = _same  # (the collector compares conversations the same way)
 
 
 # Roles that grow by appending turn over turn. For these, the previous
@@ -934,7 +939,7 @@ def first_divergence(prev: list, curr: list, engine: bool = False) -> dict | Non
         i = getattr(a, "index", i)
         if a.role != b.role:
             return {"index": i, "role": f"{a.role} -> {b.role}", "kind": "block order changed"}
-        if a.raw == b.raw:
+        if a.raw == b.raw or ((a.rebuilt or b.rebuilt) and _same(a, b)):
             continue
         if a.canonical == b.canonical:
             kind = "same content, different bytes (key order / whitespace / serialization)"

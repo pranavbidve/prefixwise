@@ -7,38 +7,55 @@ fields, from the create request, and rebuilds the conversation before it calls t
 prompt the cache sees is that rebuilt conversation, so that is what Prefixwise judges.
 
 The edge keeps, per response of a thread, its parent response, the messages its request added and
-the assistant's reply; the create keeps the system prompt, the tools and the fixed fields. A
-continue request is judged as the stored conversation plus its own messages. The request itself
-goes upstream exactly as the client sent it: Prefixwise never rewrites a thread request into a
-full one.
+the assistant's reply; the create keeps the system prompt, the tools and the fixed fields that are
+judged. A continue request is judged as the stored conversation plus its own messages. The request
+itself goes upstream unchanged: Prefixwise never rewrites a thread request into a full one.
 
-This is prompt text, held in memory on the edge only, for as long as the thread may be continued:
-it is never written to the ledger and never sent to a collector (a record holds only hashes). It
-is bounded: the least recently used threads are dropped past ``THREADS`` threads or ``THREAD_BYTES``
-bytes of conversation. A continue request whose previous response is not here (another process
-saw it, a restart, an evicted thread) cannot be expanded: it is judged as having no known history.
+What is kept is prompt text and completions: the system prompt, the tools, every message and every
+reply of the thread. It is held in this process's memory only, as compact JSON, and is never
+written to the ledger or to disk, never put in a record (a record carries only hashes, so nothing of
+it reaches a collector, a sink or a span), and never logged. Not kept: `mcp_servers` (their
+authorization tokens) and `container`, which nothing judged reads. It is bounded three ways:
+
+- a thread is dropped ``THREAD_SECONDS`` after its last use (one hour, the longest the API keeps a
+  thread after its last use; a background sweep drops it even when no request comes);
+- at most ``THREADS`` threads, the least recently used dropped first;
+- at most ``THREAD_BYTES`` bytes of JSON between them, the least recently used dropped first; a
+  thread larger than that alone is not kept.
+
+A continue request whose previous response is not here (another process saw it, a restart, a
+dropped thread) cannot be expanded: it is judged as having no known history. Its own turn is kept
+aside (an orphan) for a while, and joined to its thread if the previous response is recorded after
+it, as when an edge records calls out of order.
 """
 
 from __future__ import annotations
 
 import json
 import os
+import threading
+import time
 from collections import OrderedDict
 
-# Threads remembered at once by an edge; the least recently used is dropped first. A thread is
-# remembered from its create request and for as long as it is continued.
+# Threads remembered at once by an edge; the least recently used is dropped first.
 THREADS = max(1, int(os.environ.get("PREFIXWISE_THREADS", "256")))
-# ... and the conversations they hold, in bytes of JSON between them (the prompt text itself: the
-# create request's system prompt, tools and messages, then each turn's new messages and reply).
-# Past the budget the least recently used threads go, but never the one just used.
+# ... the conversations they hold, in bytes of compact JSON between them (the text itself: the create
+# request's system prompt, tools and messages, then each turn's new messages and reply). Held as
+# that JSON, so the memory it takes is about this, plus some 200 bytes per turn. Past the budget the
+# least recently used threads go; a thread that alone is larger than the budget is not kept.
 THREAD_BYTES = max(0, int(os.environ.get("PREFIXWISE_THREAD_BYTES", str(256 * 1024 * 1024))))
+# ... and for at most this long after a thread's last use (the API deletes a thread at most an hour
+# after its last use, and it expires 5 minutes after its last request: nothing older can be continued).
+THREAD_SECONDS = max(1.0, float(os.environ.get("PREFIXWISE_THREAD_SECONDS", "3600")))
+# Continue requests whose previous response is not known yet, kept to be joined to it.
+ORPHANS = 64
 
 # Sent on the create request only, kept by the thread (a continue request that sends them is refused).
 CREATE_ONLY = ("system", "tools")
-# Sent on every request with the create request's values (a different value is refused with
-# thread_fingerprint_mismatch). The thread's values stand in where a continue request leaves one out.
-FIXED = ("model", "tool_choice", "thinking", "mcp_servers", "context_management", "output_config",
-         "container", "cache_control")
+# Fixed fields kept from the create request where a continue request leaves one out (the API refuses
+# one that differs). Only those the judging reads: not `mcp_servers` (it carries authorization
+# tokens) or `container`.
+FIXED = ("model", "tool_choice", "thinking", "context_management", "output_config", "cache_control")
 
 
 def thread_of(provider: str, body: dict) -> dict | None:
@@ -49,122 +66,194 @@ def thread_of(provider: str, body: dict) -> dict | None:
     return None
 
 
-def fallback_of(payload: dict) -> tuple[bool, str | None]:
+def fallback_entry(payload: dict) -> dict | None:
     """Server-side fallback (beta `server-side-fallback-2026-07-01`): a response written by a fallback
     model carries a `fallback_message` entry in `usage.iterations` (on a stream, in the final
-    message_delta). Returns (fell back, the model that answered: the entry's own `model`, else the
-    response's top-level `model`, which names the model that produced the message)."""
+    message_delta). The last one is the attempt that answered; None when there is none."""
     usage = payload.get("usage") if isinstance(payload, dict) else None
     iterations = usage.get("iterations") if isinstance(usage, dict) else None
     if not isinstance(iterations, list):
-        return False, None
+        return None
     served = [e for e in iterations if isinstance(e, dict) and e.get("type") == "fallback_message"]
-    if not served:
+    return served[-1] if served else None
+
+
+def fallback_of(payload: dict) -> tuple[bool, str | None]:
+    """(fell back, the model that answered: the entry's own `model`, else the response's top-level
+    `model`, which names the model that produced the message)."""
+    entry = fallback_entry(payload)
+    if entry is None:
         return False, None
-    model = served[-1].get("model") or payload.get("model")  # the last one is the attempt that answered
+    model = entry.get("model") or payload.get("model")
     return True, (str(model) if model else None)
 
 
 def reply_of(payload: dict) -> dict | None:
-    """The assistant message a response adds to its thread's conversation, as a client would send it
-    back; None when the response carries no content (a usage-only record)."""
+    """The assistant message a response adds to its thread's conversation; None when the response
+    carries no content (a usage-only record)."""
     content = payload.get("content") if isinstance(payload, dict) else None
     if isinstance(content, (list, str)):
         return {"role": "assistant", "content": content}
     return None
 
 
-def _size(value) -> int:
-    try:
-        return len(json.dumps(value, default=str))
-    except (TypeError, ValueError):
-        return 0
+def _dumps(value) -> str:
+    return json.dumps(value, separators=(",", ":"), default=str)
 
 
 class _Thread:
-    __slots__ = ("fixed", "turns", "size")
+    __slots__ = ("fixed", "last_used", "size", "turns")
 
-    def __init__(self, fixed: dict):
-        self.fixed = fixed
-        self.turns: dict[str, tuple] = {}  # response id -> (parent response id or None, new messages, reply)
-        self.size = _size(fixed)
+    def __init__(self, fixed: str, now: float):
+        self.fixed = fixed  # JSON of the kept fields
+        self.turns: dict[str, tuple] = {}  # response id -> (parent id or None, added JSON, reply JSON or None, rebuilt)
+        self.size = len(fixed)
+        self.last_used = now
 
 
 class ThreadStore:
-    """Each thread's conversation, by response id, bounded by LRU. Not thread-safe: the proxy holds
-    its lock around every call."""
+    """Each thread's conversation, by response id. Thread-safe (its own lock); JSON is made and read
+    outside it, so a large conversation does not hold up other requests."""
 
-    def __init__(self, limit: int | None = None, max_bytes: int | None = None):
+    def __init__(self, limit: int | None = None, max_bytes: int | None = None, ttl: float | None = None,
+                 clock=time.monotonic):
         self.limit = THREADS if limit is None else max(1, limit)
         self.max_bytes = THREAD_BYTES if max_bytes is None else max(0, max_bytes)
-        self.threads: OrderedDict[str, _Thread] = OrderedDict()  # by the create response's id
+        self.ttl = THREAD_SECONDS if ttl is None else ttl
+        self.clock = clock
+        self.threads: OrderedDict[str, _Thread] = OrderedDict()  # by the create response's id, least recent first
         self.root_of: dict[str, str] = {}  # response id -> its thread's create response id
+        self.orphans: OrderedDict[str, tuple] = OrderedDict()  # previous id -> (id, added, reply, size, when)
         self.bytes = 0
+        self._lock = threading.RLock()
+        self._sweeping = False
+        self._stop = threading.Event()
 
     def __len__(self) -> int:
         return len(self.threads)
 
     def __contains__(self, response_id) -> bool:
-        return str(response_id) in self.root_of
+        with self._lock:
+            return str(response_id) in self.root_of
 
-    def expand(self, previous_id: str, body: dict) -> dict | None:
-        """The full request a continue request stands for: the thread's system prompt, tools and fixed
+    # -- reading -----------------------------------------------------------------------------
+
+    def expand(self, previous_id: str, body: dict) -> tuple[dict, set] | None:
+        """The full request a continue request stands for, and the positions in its messages of the
+        replies the edge rebuilt from responses (compared by content, not bytes: a client sends its
+        own copy back in its own key order). The thread's system prompt, tools and kept fixed
         fields, its conversation up to and including `previous_id`'s reply, then this request's own
-        messages. Fields this request sends itself are its own (the API refuses a fixed field that
-        differs, so they agree when it answers). None when `previous_id` is not known here."""
-        root = self.root_of.get(str(previous_id))
-        thread = self.threads.get(root) if root is not None else None
-        if thread is None:
-            return None
-        chain, rid = [], str(previous_id)
-        while rid is not None:
-            turn = thread.turns.get(rid)
-            if turn is None:  # (never: a thread is dropped whole)
-                return None
-            chain.append(turn)
-            rid = turn[0]
-        messages: list = []
-        for _, added, reply in reversed(chain):
-            messages.extend(added)
-            if reply is not None:
-                messages.append(reply)
-        self.threads.move_to_end(root)
-        full = dict(thread.fixed)
-        full.update({k: v for k, v in body.items() if k not in ("thread", "messages", *CREATE_ONLY)})
-        new = body.get("messages")
-        full["messages"] = messages + (list(new) if isinstance(new, list) else [])
-        return full
-
-    def remember(self, response_id: str, previous_id: str | None, body: dict, reply: dict | None) -> None:
-        """Keep a thread response: a create's (`previous_id` None; `body` is the full request) or a
-        continue's (`body` is the request as sent: only its messages are new). A continue whose
-        previous response is not known here is not kept: its conversation is not known either."""
-        response_id = str(response_id)
-        added = list(body.get("messages") or []) if isinstance(body.get("messages"), list) else []
-        if previous_id is None:
-            fixed = {k: body[k] for k in (*CREATE_ONLY, *FIXED) if k in body}
-            self.drop(response_id)
-            thread, root = _Thread(fixed), response_id
-            self.threads[root] = thread
-            self.bytes += thread.size
-        else:
+        messages; fields this request sends itself are its own. None when `previous_id` is unknown."""
+        with self._lock:
+            self._prune()
             root = self.root_of.get(str(previous_id))
             thread = self.threads.get(root) if root is not None else None
             if thread is None:
-                return
-            if response_id in thread.turns:  # the same response recorded twice: nothing new
-                return
-        size = _size(added) + (_size(reply) if reply is not None else 0)
-        thread.turns[response_id] = (None if previous_id is None else str(previous_id), added, reply)
+                return None
+            chain, rid = [], str(previous_id)
+            while rid is not None:
+                turn = thread.turns.get(rid)
+                if turn is None:  # (never: a thread is dropped whole)
+                    return None
+                chain.append(turn)
+                rid = turn[0]
+            thread.last_used = self.clock()
+            self.threads.move_to_end(root)  # in use: the least recently used go first
+            fixed = thread.fixed
+        messages: list = []
+        rebuilt: set = set()
+        for _, added, reply, marked in reversed(chain):
+            start = len(messages)
+            messages.extend(json.loads(added))
+            rebuilt.update(start + i for i in marked)
+            if reply is not None:
+                rebuilt.add(len(messages))
+                messages.append(json.loads(reply))
+        full = json.loads(fixed)
+        full.update({k: v for k, v in body.items() if k not in ("thread", "messages", *CREATE_ONLY)})
+        new = body.get("messages")
+        full["messages"] = messages + (list(new) if isinstance(new, list) else [])
+        return full, rebuilt
+
+    # -- writing -----------------------------------------------------------------------------
+
+    def remember(self, response_id: str, previous_id: str | None, body: dict, reply: dict | None,
+                 rebuilt=()) -> None:
+        """Keep a thread response: a create's (`previous_id` None; `body` is the full request, and
+        `rebuilt` the positions of its messages that were rebuilt from responses, when the edge
+        starts a thread again from a continue it expanded) or a continue's (`body` is the request
+        as sent: only its messages are new). A continue whose previous response is not known here is
+        kept aside, and joined to its thread if that response is recorded later."""
+        response_id = str(response_id)
+        msgs = body.get("messages") if isinstance(body.get("messages"), list) else []
+        added, answer = _dumps(msgs), (_dumps(reply) if reply is not None else None)
+        fixed = _dumps({k: body[k] for k in (*CREATE_ONLY, *FIXED) if k in body}) if previous_id is None else None
+        marks = tuple(sorted(i for i in rebuilt if 0 <= i < len(msgs)))
+        size = len(added) + (len(answer) if answer is not None else 0)
+        with self._lock:
+            self._prune()
+            now = self.clock()
+            if previous_id is None:
+                self._drop(response_id)
+                thread, root = _Thread(fixed, now), response_id
+                self.threads[root] = thread
+                self.bytes += thread.size
+            else:
+                root = self.root_of.get(str(previous_id))
+                thread = self.threads.get(root) if root is not None else None
+                if thread is None:
+                    self._orphan(str(previous_id), response_id, added, answer, size, now)
+                    return
+                if response_id in thread.turns:  # the same response recorded twice: nothing new
+                    return
+            self._add(thread, root, response_id, None if previous_id is None else str(previous_id),
+                      added, answer, marks, size, now)
+            self._start_sweep()
+
+    def _add(self, thread: _Thread, root: str, rid: str, parent: str | None, added: str, answer: str | None,
+             marks: tuple, size: int, now: float) -> None:
+        thread.turns[rid] = (parent, added, answer, marks)
         thread.size += size
+        thread.last_used = now
         self.bytes += size
-        self.root_of[response_id] = root
+        self.root_of[rid] = root
         self.threads.move_to_end(root)
-        while len(self.threads) > self.limit or (self.bytes > self.max_bytes and len(self.threads) > 1):
-            oldest = next(iter(self.threads))
-            self.drop(oldest)
+        # A continue recorded before the response it continues (an edge's callbacks out of order).
+        orphan = self.orphans.pop(rid, None)
+        if orphan is not None:
+            child, o_added, o_answer, o_size, _ = orphan
+            self.bytes -= o_size
+            if child not in thread.turns:
+                self._add(thread, root, child, rid, o_added, o_answer, (), o_size, now)
+            return  # (the recursion has evicted for the whole chain)
+        if thread.size > self.max_bytes:  # larger than the whole budget by itself: not kept
+            self._drop(root)
+        while len(self.threads) > self.limit or self.bytes > self.max_bytes:
+            oldest = next(iter(self.threads), None)
+            if oldest is not None and oldest != root:  # (this thread is the most recent: it goes last)
+                self._drop(oldest)
+            elif self.orphans:
+                self.bytes -= self.orphans.popitem(last=False)[1][3]
+            else:
+                break
+
+    def _orphan(self, parent: str, rid: str, added: str, answer: str | None, size: int, now: float) -> None:
+        old = self.orphans.pop(parent, None)
+        if old is not None:
+            self.bytes -= old[3]
+        if size > self.max_bytes:
+            return
+        self.orphans[parent] = (rid, added, answer, size, now)
+        self.bytes += size
+        while len(self.orphans) > ORPHANS or (self.bytes > self.max_bytes and self.orphans):
+            self.bytes -= self.orphans.popitem(last=False)[1][3]
+        self._start_sweep()
 
     def drop(self, root: str) -> None:
+        with self._lock:
+            self._drop(root)
+
+    def _drop(self, root: str) -> None:
         thread = self.threads.pop(root, None)
         if thread is None:
             return
@@ -172,3 +261,47 @@ class ThreadStore:
         for rid in thread.turns:
             if self.root_of.get(rid) == root:
                 del self.root_of[rid]
+
+    # -- the time limit ------------------------------------------------------------------------
+
+    def prune(self) -> None:
+        """Drop the threads (and orphans) last used more than `ttl` seconds ago."""
+        with self._lock:
+            self._prune()
+
+    def _prune(self) -> None:
+        stale = self.clock() - self.ttl
+        while self.threads:
+            root, thread = next(iter(self.threads.items()))
+            if thread.last_used > stale:
+                break
+            self._drop(root)
+        for parent in [p for p, o in self.orphans.items() if o[4] <= stale]:
+            self.bytes -= self.orphans.pop(parent)[3]
+
+    def _start_sweep(self) -> None:
+        """A background sweep, while anything is held: a quiet edge drops its threads on time too."""
+        if self._sweeping:
+            return
+        self._sweeping = True
+        interval = min(60.0, max(0.05, self.ttl / 4))
+
+        def sweep():
+            while not self._stop.wait(interval):
+                with self._lock:
+                    self._prune()
+                    if not self.threads and not self.orphans:
+                        self._sweeping = False
+                        return
+            with self._lock:
+                self._sweeping = False
+        threading.Thread(target=sweep, name="prefixwise-threads", daemon=True).start()
+
+    def close(self) -> None:
+        """Stop the sweep and let go of everything held."""
+        self._stop.set()
+        with self._lock:
+            self.threads.clear()
+            self.root_of.clear()
+            self.orphans.clear()
+            self.bytes = 0

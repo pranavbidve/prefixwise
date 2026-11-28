@@ -364,7 +364,7 @@ class _Relay:
                 full = line + b"\n"
                 keep = self.acc.feed(full)
                 if self.acc.done and self.recording is None:
-                    self.recording = self.mw.proxy.begin_recording(self.ctx)
+                    self.recording = self.mw.proxy.begin_recording(self.ctx, self.acc.payload.get("id"))
                 if keep:
                     out += full
             if not more and self.tail:
@@ -425,7 +425,7 @@ class _Relay:
         self.done = True
         self.ctx["upstream_ms"] = (time.perf_counter() - self.sent_at) * 1000
         if self.recording is None:
-            self.recording = self.mw.proxy.begin_recording(self.ctx)
+            self.recording = self.mw.proxy.begin_recording(self.ctx, self.acc.payload.get("id"))
         rec = self.recording
         try:
             await self.run(lambda: self.mw.proxy.finalize_safely(self.ctx, self.status, self.acc.payload))

@@ -173,6 +173,10 @@ def _h(obj, key: bytes | None = None) -> str:
     return _digest(json.dumps(obj, sort_keys=False, default=str).encode("utf-8", "surrogatepass"), key, 16)
 
 
+def _h_content(obj, key: bytes | None = None) -> str:
+    return _digest(json.dumps(obj, sort_keys=True, default=str).encode("utf-8", "surrogatepass"), key, 16)
+
+
 def _strip_markers(value):
     """Without its cache markers; a `cache_control` inside a tool's schema or a tool call's input is
     content and stays (fingerprint.without_cache_markers)."""
@@ -272,8 +276,10 @@ def body_facts(provider: str, body: dict, model: str = "", credential: str = "",
             last_type = btype
             if isinstance(b, dict) and "cache_control" in b:
                 f.breakpoints.append(pos - 1)
-        f.msgs.append(_h(_strip_markers(m), hmac_key))
-        f.nothink.append(_h([m.get("role"), m.get("type"), kept], hmac_key))
+        # (by content, whatever the key order: a client sends a reply back in its own order, and the
+        # edge rebuilds a message thread's replies in the API's)
+        f.msgs.append(_h_content(_strip_markers(m), hmac_key))
+        f.nothink.append(_h_content([m.get("role"), m.get("type"), kept], hmac_key))
     f.n_pos = pos
     if body.get("cache_control") and pos:  # automatic caching: the breakpoint is the last block
         f.breakpoints.append(pos - 1)
