@@ -41,7 +41,7 @@ from collections import OrderedDict
 THREADS = max(1, int(os.environ.get("PREFIXWISE_THREADS", "256")))
 # ... the conversations they hold, in bytes of compact JSON between them (the text itself: the create
 # request's system prompt, tools and messages, then each turn's new messages and reply). Held as
-# that JSON, so the memory it takes is about this, plus some 200 bytes per turn. Past the budget the
+# that JSON, so the memory it takes is about this, plus about 300 bytes per turn. Past the budget the
 # least recently used threads go; a thread that alone is larger than the budget is not kept.
 THREAD_BYTES = max(0, int(os.environ.get("PREFIXWISE_THREAD_BYTES", str(256 * 1024 * 1024))))
 # ... and for at most this long after a thread's last use (the API deletes a thread at most an hour

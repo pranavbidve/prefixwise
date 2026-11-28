@@ -133,7 +133,7 @@ model. The prompt the cache sees is that conversation, so that is the request co
   (`PREFIXWISE_THREAD_SECONDS`; the API deletes a thread at most an hour after its last use, and it
   expires 5 minutes after its last request), by a background sweep when no request comes. The least
   recently used threads are dropped past 256 threads (`PREFIXWISE_THREADS`) or 256 MB of that JSON
-  between them (`PREFIXWISE_THREAD_BYTES`; the memory it takes is about that, plus some 200 bytes a
+  between them (`PREFIXWISE_THREAD_BYTES`; the memory it takes is about that, plus about 300 bytes a
   turn). A thread that alone grows past the budget is dropped. One dropped while a continue request of
   it was in flight starts again from the conversation that request was judged as.
 - A continue request whose previous response this edge never saw (another process saw it, a restart,

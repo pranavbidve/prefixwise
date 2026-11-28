@@ -359,9 +359,11 @@ def test_with_a_key_set_the_digests_in_a_record_are_keyed_too():
     or a tool name in tool_choice could be guessed from the record a collector receives."""
     body = {"model": OPUS, "max_tokens": 9, "system": "You are a bot.", "prompt_cache_key": "tenant-7",
             "tool_choice": {"type": "tool", "name": "lookup"}, "messages": [{"role": "user", "content": "yes"}]}
-    bare = hashlib.sha256(json.dumps({"role": "user", "content": "yes"}).encode()).hexdigest()[:16]
+    # (a message's digest is of its content with sorted keys: a client may send a reply back in another
+    # key order than the API's JSON)
+    bare = hashlib.sha256(json.dumps({"role": "user", "content": "yes"}, sort_keys=True).encode()).hexdigest()[:16]
     plain, keyed = details.body_facts("anthropic", body), details.body_facts("anthropic", body, hmac_key=b"k")
-    assert plain.msgs == [bare] and keyed.msgs != [bare]                     # without a key: as before
+    assert plain.msgs == [bare] and keyed.msgs != [bare]                     # without a key: a bare digest
     for name in ("msgs", "nothink", "prefix_key", "prefix_key_canonical", "prefix_key_masked", "cache_key"):
         assert getattr(plain, name) != getattr(keyed, name), name
     choice = body["tool_choice"]
