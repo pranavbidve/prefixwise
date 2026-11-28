@@ -243,9 +243,10 @@ class PriceTable:
         return best[1] if best else None
 
     def rates_for(self, model: str, today: date | None = None) -> dict | None:
-        """Rates for a model id (see `resolve`); None when unknown. On Amazon Bedrock, a row's
-        `regional_premium` applies to every rate when the id is not Bedrock's global endpoint (see
-        `bedrock_regional`)."""
+        """Rates for a model id (see `resolve`); None when unknown. On an Amazon Bedrock Claude id, a
+        row's `regional_premium` (a regional or geographic endpoint) or `govcloud_premium` (GovCloud)
+        multiplies every rate, unless the id is an older version priced at a newer row (see
+        `bedrock_endpoint`)."""
         key, rates, _ = self.resolve(model, today)
         if not rates:
             return rates
