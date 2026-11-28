@@ -25,9 +25,9 @@ def test_a_claude_point_release_is_priced_at_the_nearest_known_version():
     assert t.resolve("us.anthropic.claude-opus-4-8-v1:0") == ("claude-opus-4-8", t.models["claude-opus-4-8"], False)
     assert t.resolve("gpt-5.6") == (None, None, False)  # no family rule for OpenAI ids: unpriced, said so
     assert t.resolve("some-llama")[1] is None
-    # a dated snapshot on a major-only id is not a minor version: Opus 4 (20250514) is the $15 generation
+    # a dated snapshot on a major-only id is not a minor version: Opus 4 (20250514) is its own row now
     key, rates, approx = t.resolve("claude-opus-4-20250514")
-    assert (key, approx) == ("claude-opus-4-1", True) and rates["input"] == 15.0
+    assert (key, approx) == ("claude-opus-4", False) and rates["input"] == 15.0
     assert t.resolve("claude-opus-4-9-fast")[1] is None
     # every current Claude model on the pricing page is in the table
     for m in ("claude-opus-5", "claude-opus-4-8", "claude-opus-4-7", "claude-opus-4-6", "claude-opus-4-5",

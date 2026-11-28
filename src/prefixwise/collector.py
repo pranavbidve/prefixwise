@@ -25,7 +25,8 @@ from .details import Facts, detail_for, last_block_marked, last_marker_shared, m
 from .diagnostics import AgreementScorer
 from .ledger import Ledger, LedgerEntry, avoidable_for_turn, held_for_turn, missed_for_turn, unread_write
 from .lifetime import LEDGER_SQL, LifetimeTracker
-from .pricing import PriceTable, breakdown, cache_reported, completion_tokens_of, normalize_usage, write_reported
+from .pricing import (PriceTable, breakdown, cache_reported, completion_tokens_of, normalize_usage, priced_as,
+                      write_reported)
 from .prom import Metrics
 from .records import RecordError, TurnRecord
 
@@ -521,7 +522,8 @@ class Collector:
                if prev is not None and not result.own_read else None)
         # Priced as the model that answered, never as the one that was asked for: behind a gateway's
         # fallback routing they can be different models at different prices.
-        priced_model = str(rec.response_model or rec.model)
+        # (On Bedrock the answer names the model only; the endpoint that was called sets the price.)
+        priced_model = str(priced_as(rec.model, rec.response_model) or rec.model)
         held = held_for_turn(prev, result.cause.value, cached)
         entry = LedgerEntry(
             session_id=session_id, agent_id=rec.agent_id,
