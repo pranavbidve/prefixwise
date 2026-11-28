@@ -39,7 +39,8 @@ def test_one_hour_writes_and_long_prompt_tier():
 
 def test_model_ids_match_snapshots_and_cloud_prefixes_but_not_other_models():
     assert T.rates_for("claude-haiku-5-5-20261007") is T.models["claude-haiku-5-5"]
-    assert T.rates_for("us.anthropic.claude-sonnet-5-5-v1:0") is T.models["claude-sonnet-5-5"]
+    assert T.rates_for("global.anthropic.claude-sonnet-5-5-v1:0") is T.models["claude-sonnet-5-5"]
+    assert T.rates_for("claude-sonnet-4-5@20250929") is T.models["claude-sonnet-4-5"]  # Google Cloud's id
     # a Claude id the table does not list is priced at the nearest version of its family, and said so
     assert T.resolve("claude-haiku-5")[0] == "claude-haiku-4-5" and T.resolve("claude-haiku-5")[2] is True
     assert T.rates_for("gpt-5.6") is None  # no family rule for OpenAI ids
@@ -123,7 +124,7 @@ def test_matching_does_not_borrow_another_models_price():
     assert T.rates_for("gpt-5.6-sol-pro") is None
     assert T.rates_for("claude-sonnet-5-5-fast") is None
     assert T.rates_for("claude-sonnet-5-5-20261001") is T.models["claude-sonnet-5-5"]
-    assert T.rates_for("anthropic.claude-sonnet-4-6-v1:0") is T.models["claude-sonnet-4-6"]
+    assert T.resolve("anthropic.claude-sonnet-4-6-v1:0")[0] == "claude-sonnet-4-6"  # (in-region on Bedrock: +10%)
 
 
 def test_dated_snapshots_are_priced_as_their_model():
@@ -231,3 +232,52 @@ def test_fable_and_mythos_5_2_have_their_own_rows():
              "cache_creation_input_tokens": 2000, "cache_creation": {"ephemeral_1h_input_tokens": 2000}}
     assert T.request_cost("claude-fable-5-2", "anthropic", usage) == pytest.approx(
         (1000 * 8 + 100_000 * 0.2 + 2000 * 16 + 100 * 40) / 1e6)
+
+
+def test_google_cloud_ids_are_priced():
+    """Google Cloud names Claude claude-sonnet-4-5@20250929 (or @default): the date after an @."""
+    for model, row in (("claude-sonnet-4-5@20250929", "claude-sonnet-4-5"), ("claude-opus-4-1@20250805", "claude-opus-4-1"),
+                       ("claude-haiku-5-5@default", "claude-haiku-5-5"),
+                       ("publishers/anthropic/models/claude-opus-5-5@default", "claude-opus-5-5")):
+        assert T.resolve(model)[:2] == (row, T.models[row]) and T.resolve(model)[2] is False, model
+    assert T.resolve("claude-sonnet-4-9@20270101")[0] == "claude-sonnet-4-6"  # an unlisted version: nearest in family
+    assert T.rates_for("claude-sonnet-4-5@beta") is None  # not a date: not matched
+
+
+def test_bedrock_regional_endpoints_cost_ten_percent_more_from_claude_4_5():
+    """AWS price list (2026-11-23): a geographic profile or an in-region call is 1.1x the global
+    endpoint for Claude 4.5 and later, on every rate; older models have one price."""
+    from prefixwise.pricing import bedrock_regional
+    base = T.models["claude-sonnet-4-5"]
+    for model in ("us.anthropic.claude-sonnet-4-5-20250929-v1:0", "eu.anthropic.claude-sonnet-4-5-20250929-v1:0",
+                  "jp.anthropic.claude-sonnet-4-5-20250929-v1:0", "anthropic.claude-sonnet-4-5-20250929-v1:0",
+                  "arn:aws:bedrock:us-east-1::foundation-model/anthropic.claude-sonnet-4-5-20250929-v1:0",
+                  "arn:aws:bedrock:us-east-1:111122223333:inference-profile/us.anthropic.claude-sonnet-4-5-20250929-v1:0",
+                  "bedrock/us.anthropic.claude-sonnet-4-5-20250929-v1:0"):
+        r = T.rates_for(model)
+        assert bedrock_regional(model), model
+        for k in ("input", "output", "cache_read", "cache_write_5m", "cache_write_1h"):
+            assert r[k] == pytest.approx(base[k] * 1.1), (model, k)
+    for model in ("global.anthropic.claude-sonnet-4-5-20250929-v1:0", "claude-sonnet-4-5", "claude-sonnet-4-5@20250929",
+                  "arn:aws:bedrock:us-east-1:111122223333:inference-profile/global.anthropic.claude-sonnet-4-5-20250929-v1:0"):
+        assert T.rates_for(model) is base, model
+    # no premium before 4.5
+    assert T.rates_for("us.anthropic.claude-opus-4-1-20250805-v1:0") is T.models["claude-opus-4-1"]
+    # the long-prompt tier is scaled too, and the table's own row is untouched
+    haiku = T.rates_for("us.anthropic.claude-haiku-5-5")
+    assert haiku["long_prompt"]["input"] == pytest.approx(T.models["claude-haiku-5-5"]["long_prompt"]["input"] * 1.1)
+    assert T.models["claude-haiku-5-5"]["input"] == 0.1
+    # and the cost of a request
+    usage = {"input_tokens": 1000, "output_tokens": 100, "cache_read_input_tokens": 0, "cache_creation_input_tokens": 0}
+    assert T.request_cost("us.anthropic.claude-sonnet-4-5-20250929-v1:0", "anthropic", usage) == pytest.approx(
+        T.request_cost("claude-sonnet-4-5", "anthropic", usage) * 1.1)
+
+
+def test_a_price_file_can_set_or_clear_the_premium_and_a_bad_one_is_refused(tmp_path):
+    path = tmp_path / "p.json"
+    path.write_text(json.dumps({"models": {"claude-sonnet-4-5": {**T.models["claude-sonnet-4-5"], "regional_premium": None}}}))
+    t = PriceTable.load(str(path))
+    assert t.rates_for("us.anthropic.claude-sonnet-4-5-20250929-v1:0")["input"] == T.models["claude-sonnet-4-5"]["input"]
+    path.write_text(json.dumps({"models": {"m": {"input": 1, "output": 2, "regional_premium": 0.5}}}))
+    with pytest.raises(ValueError, match="regional_premium"):
+        PriceTable.load(str(path))

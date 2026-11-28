@@ -206,7 +206,7 @@ class PriceTable:
                 # A dated snapshot: Anthropic's -20261007 is the model itself. OpenAI's -2026-10-07 is one
                 # snapshot of the alias, and snapshots of one alias have had different prices: it is
                 # priced at the alias's rate and reported as approximate.
-                m = re.search(rf"(^|[./:]){re.escape(k)}(-\d{{8}}|(?P<dashed>-20\d\d-(0[1-9]|1[0-2])-"
+                m = re.search(rf"(^|[./:]){re.escape(k)}(-\d{{8}}|@\d{{8}}|@default|(?P<dashed>-20\d\d-(0[1-9]|1[0-2])-"
                               rf"(0[1-9]|[12]\d|3[01])))?(-v\d+(:\d+)?)?$", model)
                 if m and (key is None or len(k) > len(key)):
                     key, approx = k, bool(m.group("dashed"))
@@ -224,7 +224,7 @@ class PriceTable:
         # A bare family id only (a cloud prefix, a dated snapshot or a version suffix allowed): a variant
         # such as -fast or -pro is another product at another price, and stays unpriced.
         # The minor is at most three digits: a dated snapshot (claude-opus-4-20250514) is not a minor.
-        m = re.fullmatch(r"(?:.*[./:])?claude-(opus|sonnet|haiku|fable|mythos)-(\d+)(?:-(\d{1,3}))?(?:-\d{8})?"
+        m = re.fullmatch(r"(?:.*[./:])?claude-(opus|sonnet|haiku|fable|mythos)-(\d+)(?:-(\d{1,3}))?(?:-\d{8}|@\d{8}|@default)?"
                          r"(?:-v\d+(?::\d+)?)?", model)
         if not m:
             return None
@@ -242,8 +242,14 @@ class PriceTable:
         return best[1] if best else None
 
     def rates_for(self, model: str, today: date | None = None) -> dict | None:
-        """Rates for a model id (see `resolve`); None when unknown."""
-        return self.resolve(model, today)[1]
+        """Rates for a model id (see `resolve`); None when unknown. On Amazon Bedrock, a row's
+        `regional_premium` applies to every rate when the id is not Bedrock's global endpoint (see
+        `bedrock_regional`)."""
+        rates = self.resolve(model, today)[1]
+        premium = rates.get("regional_premium") if rates else None
+        if premium and bedrock_regional(model):
+            return _scaled(rates, float(premium))
+        return rates
 
     @staticmethod
     def _tier(rates: dict, prompt_tokens: int) -> dict:
@@ -400,6 +406,31 @@ class PriceTable:
         return cost / tokens if tokens else None
 
 
+# A Bedrock id for Claude: `anthropic.claude-...`, with a cross-region prefix (us., eu., jp., au.,
+# apac., global., ...) or inside an ARN (foundation-model/..., inference-profile/...).
+_BEDROCK_CLAUDE = re.compile(r"(?:^|[:/])(?:(?P<prefix>[a-z][a-z-]*)\.)?anthropic\.claude", re.I)
+
+
+def bedrock_regional(model: str) -> bool:
+    """A Bedrock Claude id that is not the global endpoint: a geographic profile (us., eu., jp., au.,
+    apac.) or a model called in its own region (no prefix). Bedrock prices these above the global
+    endpoint for Claude 4.5 and later (AWS price list, read 2026-11-28); Anthropic's own API ids
+    (claude-...) and Google Cloud's (claude-...@date) are not Bedrock ids, and not matched."""
+    m = _BEDROCK_CLAUDE.search(model or "")
+    return bool(m) and (m.group("prefix") or "").lower() != "global"
+
+
+def _scaled(rates: dict, factor: float) -> dict:
+    """The rates multiplied by `factor`, the long-prompt tier too; a string rate ("input") kept."""
+    out = {k: (round(v * factor, 6) if k in RATE_FIELDS and isinstance(v, (int, float)) else v)
+           for k, v in rates.items()}
+    lp = rates.get("long_prompt")
+    if isinstance(lp, dict):
+        out["long_prompt"] = {k: (round(v * factor, 6) if k in RATE_FIELDS and isinstance(v, (int, float)) else v)
+                              for k, v in lp.items()}
+    return out
+
+
 def _validate(name: str, rates: object, path: str) -> None:
     if not isinstance(rates, dict):
         raise ValueError(f"{path}: rates for {name!r} must be an object")
@@ -407,6 +438,9 @@ def _validate(name: str, rates: object, path: str) -> None:
         v = rates.get(k)
         if v is not None and not (isinstance(v, (int, float)) and v >= 0) and not (k == "cache_write" and v == "input"):
             raise ValueError(f"{path}: {name}.{k} must be a non-negative number")
+    premium = rates.get("regional_premium")
+    if premium is not None and not (isinstance(premium, (int, float)) and premium >= 1):
+        raise ValueError(f"{path}: {name}.regional_premium must be a number of at least 1")
     since = rates.get("priced_since")
     if since is not None:
         try:

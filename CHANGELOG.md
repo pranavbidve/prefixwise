@@ -2,6 +2,12 @@
 
 ## Unreleased
 
+- **Claude on Google Cloud is priced, and Bedrock's regional endpoints at their own price.**
+  - Google Cloud names Claude `claude-sonnet-4-5@20250929` (or `@default`). Those ids matched no row, so every Claude call on Google Cloud had no cost. They are priced as their model now.
+  - On Amazon Bedrock, a geographic cross-region profile (`us.`, `eu.`, `jp.`, `au.`, `apac.`) or an in-region call (no prefix) costs 1.1x the global endpoint (`global.`) on every rate, for Claude 4.5 and later (AWS price list, published 2026-11-23). They were priced at the global rate, about 9% low. Claude Opus 4.1 and older have one price everywhere and are unchanged.
+  - A price-file row can set its own `regional_premium`, or clear it with `null`.
+  - Not modelled yet: GovCloud (1.2x); Google Cloud's regional endpoints (1.1x), because the model id does not say which endpoint was used; and `inference_geo` on Anthropic's API (1.1x on Claude 4.6 and later).
+
 - **The report says what a successful task cost.** When requests carry a task id and tasks have a recorded outcome (`X-Prefixwise-Task-Id`, then `prefixwise task ID --success` or `--failure`), the report ends with the unit a person decides by: how many tasks have an outcome and how many succeeded, what each success cost in dollars and tokens with the failed tasks included (they were paid for too), how much of the money went to the failed ones, how much of it was avoidable, and the cause that wasted most. It replaces the line "Tokens per successful task", which gave the tokens alone.
   - Dollars are given only when every request of those tasks is priced; otherwise the lines give tokens and say why. The avoidable part is given in tokens when a request is priced and its avoidable part is not (a price file with no cache-read rate).
   - Tasks that have requests and no outcome yet are counted, and are in none of the sums.
