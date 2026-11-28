@@ -1,8 +1,8 @@
 {
-  "as_of": "2026-11-26",
+  "as_of": "2026-11-28",
   "currency": "USD",
   "unit": "per 1M tokens",
-  "note": "Only rates read from a provider's own pricing page (OpenAI's read by Muse in a browser, since Claude's environment cannot reach it). Each row's source says whether its API model id was confirmed. Anthropic's rows were checked against its page again on 2026-11-26; OpenAI's are as read on 2026-11-07. priced_since: the date a model got its own row; before it, the model was priced at a related model's rate. Batch, fast mode and data-residency multipliers are not modelled. Override or extend with your own file: PREFIXWISE_PRICES=/path/prices.json or --prices.",
+  "note": "Only rates read from a provider's own pricing page (OpenAI's read by Muse in a browser, since Claude's environment cannot reach it). Each row's source says whether its API model id was confirmed. Anthropic's rows were checked against its page again on 2026-11-26; OpenAI's are as read on 2026-11-07. priced_since: the date a model got its own row; before it, the model was priced at a related model's rate. Batch and fast-mode multipliers are not modelled; Bedrock's regional and GovCloud prices are (regional_premium_note). Override or extend with your own file: PREFIXWISE_PRICES=/path/prices.json or --prices.",
   "models": {
     "claude-haiku-5-5": {
       "provider": "anthropic",
@@ -20,7 +20,8 @@
         "cache_read": 0.05,
         "output": 2.5
       },
-      "regional_premium": 1.1
+      "regional_premium": 1.1,
+      "govcloud_premium": 1.2
     },
     "claude-sonnet-5-5": {
       "provider": "anthropic",
@@ -30,7 +31,8 @@
       "cache_write_1h": 4.0,
       "cache_read": 0.1,
       "output": 10.0,
-      "regional_premium": 1.1
+      "regional_premium": 1.1,
+      "govcloud_premium": 1.2
     },
     "claude-opus-5-5": {
       "provider": "anthropic",
@@ -40,7 +42,8 @@
       "cache_write_1h": 8.0,
       "cache_read": 0.2,
       "output": 20.0,
-      "regional_premium": 1.1
+      "regional_premium": 1.1,
+      "govcloud_premium": 1.2
     },
     "claude-fable-5-2": {
       "provider": "anthropic",
@@ -51,7 +54,8 @@
       "cache_read": 0.2,
       "output": 40.0,
       "priced_since": "2026-11-26",
-      "regional_premium": 1.1
+      "regional_premium": 1.1,
+      "govcloud_premium": 1.2
     },
     "claude-fable-5-1": {
       "provider": "anthropic",
@@ -61,7 +65,8 @@
       "cache_write_1h": 20.0,
       "cache_read": 0.25,
       "output": 50.0,
-      "regional_premium": 1.1
+      "regional_premium": 1.1,
+      "govcloud_premium": 1.2
     },
     "claude-sonnet-4-6": {
       "provider": "anthropic",
@@ -71,7 +76,8 @@
       "cache_write_1h": 6.0,
       "cache_read": 0.3,
       "output": 15.0,
-      "regional_premium": 1.1
+      "regional_premium": 1.1,
+      "govcloud_premium": 1.2
     },
     "gpt-5.6-sol": {
       "provider": "openai",
@@ -114,7 +120,8 @@
       "output": 40.0,
       "note": "limited availability",
       "priced_since": "2026-11-26",
-      "regional_premium": 1.1
+      "regional_premium": 1.1,
+      "govcloud_premium": 1.2
     },
     "claude-mythos-5-1": {
       "provider": "anthropic",
@@ -125,7 +132,8 @@
       "cache_read": 0.25,
       "output": 50.0,
       "note": "limited availability",
-      "regional_premium": 1.1
+      "regional_premium": 1.1,
+      "govcloud_premium": 1.2
     },
     "claude-fable-5": {
       "provider": "anthropic",
@@ -135,7 +143,8 @@
       "cache_write_1h": 20.0,
       "cache_read": 1.0,
       "output": 50.0,
-      "regional_premium": 1.1
+      "regional_premium": 1.1,
+      "govcloud_premium": 1.2
     },
     "claude-mythos-5": {
       "provider": "anthropic",
@@ -146,7 +155,8 @@
       "cache_read": 1.0,
       "output": 50.0,
       "note": "limited availability",
-      "regional_premium": 1.1
+      "regional_premium": 1.1,
+      "govcloud_premium": 1.2
     },
     "claude-opus-5": {
       "provider": "anthropic",
@@ -156,7 +166,8 @@
       "cache_write_1h": 10.0,
       "cache_read": 0.5,
       "output": 25.0,
-      "regional_premium": 1.1
+      "regional_premium": 1.1,
+      "govcloud_premium": 1.2
     },
     "claude-opus-4-8": {
       "provider": "anthropic",
@@ -166,7 +177,8 @@
       "cache_write_1h": 10.0,
       "cache_read": 0.5,
       "output": 25.0,
-      "regional_premium": 1.1
+      "regional_premium": 1.1,
+      "govcloud_premium": 1.2
     },
     "claude-opus-4-7": {
       "provider": "anthropic",
@@ -176,7 +188,8 @@
       "cache_write_1h": 10.0,
       "cache_read": 0.5,
       "output": 25.0,
-      "regional_premium": 1.1
+      "regional_premium": 1.1,
+      "govcloud_premium": 1.2
     },
     "claude-opus-4-6": {
       "provider": "anthropic",
@@ -186,7 +199,8 @@
       "cache_write_1h": 10.0,
       "cache_read": 0.5,
       "output": 25.0,
-      "regional_premium": 1.1
+      "regional_premium": 1.1,
+      "govcloud_premium": 1.2
     },
     "claude-opus-4-5": {
       "provider": "anthropic",
@@ -196,7 +210,8 @@
       "cache_write_1h": 10.0,
       "cache_read": 0.5,
       "output": 25.0,
-      "regional_premium": 1.1
+      "regional_premium": 1.1,
+      "govcloud_premium": 1.2
     },
     "claude-opus-4-1": {
       "provider": "anthropic",
@@ -216,7 +231,8 @@
       "cache_write_1h": 4.0,
       "cache_read": 0.2,
       "output": 10.0,
-      "regional_premium": 1.1
+      "regional_premium": 1.1,
+      "govcloud_premium": 1.2
     },
     "claude-sonnet-4-5": {
       "provider": "anthropic",
@@ -227,7 +243,8 @@
       "cache_read": 0.3,
       "output": 15.0,
       "note": "deprecated per the page's regional note",
-      "regional_premium": 1.1
+      "regional_premium": 1.1,
+      "govcloud_premium": 1.2
     },
     "claude-haiku-4-5": {
       "provider": "anthropic",
@@ -237,8 +254,31 @@
       "cache_write_1h": 2.0,
       "cache_read": 0.1,
       "output": 5.0,
-      "regional_premium": 1.1
+      "regional_premium": 1.1,
+      "govcloud_premium": 1.2
+    },
+    "claude-sonnet-4": {
+      "provider": "anthropic",
+      "source": "https://platform.claude.com/docs/en/about-claude/pricing (read 2026-11-28); retired on the Claude API, still served on Google Cloud and Bedrock (https://platform.claude.com/docs/en/about-claude/model-deprecations)",
+      "input": 3.0,
+      "cache_write_5m": 3.75,
+      "cache_write_1h": 6.0,
+      "cache_read": 0.3,
+      "output": 15.0,
+      "priced_since": "2026-11-28",
+      "note": "one price on every Bedrock endpoint (AWS price list, 2026-11-23)"
+    },
+    "claude-opus-4": {
+      "provider": "anthropic",
+      "source": "https://platform.claude.com/docs/en/about-claude/pricing (read 2026-11-28); retired on the Claude API, still served on Google Cloud and Bedrock (https://platform.claude.com/docs/en/about-claude/model-deprecations)",
+      "input": 15.0,
+      "cache_write_5m": 18.75,
+      "cache_write_1h": 30.0,
+      "cache_read": 1.5,
+      "output": 75.0,
+      "priced_since": "2026-11-28",
+      "note": "one price on every Bedrock endpoint (AWS price list, 2026-11-23)"
     }
   },
-  "regional_premium_note": "regional_premium: on Amazon Bedrock, a geographic cross-region profile (us., eu., jp., au., apac.) or an in-region call (no prefix) costs this multiple of the global endpoint (global.), on every rate. Read from the AWS price list (https://pricing.us-east-1.amazonaws.com/offers/v1.0/aws/AmazonBedrockFoundationModels/current/index.json, published 2026-11-23, read 2026-11-28): 1.1x for Claude 4.5 and later; Claude Opus 4.1 and older have none. Not modelled: GovCloud (1.2x), Google Cloud's regional endpoints (1.1x; the model id does not say which endpoint was used), and inference_geo on Anthropic's API."
+  "regional_premium_note": "regional_premium and govcloud_premium: on Amazon Bedrock, a geographic cross-region profile (us., eu., jp., au., apac.) or an in-region call (no prefix) costs regional_premium times the global endpoint (global.), and GovCloud (us-gov., or the aws-us-gov partition) govcloud_premium times, on every rate. Read from the AWS price list (https://pricing.us-east-1.amazonaws.com/offers/v1.0/aws/AmazonBedrockFoundationModels/current/index.json, published 2026-11-23, read 2026-11-28): 1.1x and 1.2x for Claude 4.5 and later; Claude Opus 4.1 and older have one price everywhere. Applied to Bedrock Claude ids only. Not modelled: Google Cloud's regional endpoints (1.1x; the model id does not say which endpoint was used), inference_geo on Anthropic's API, and Bedrock's regional prices for OpenAI models."
 }

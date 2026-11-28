@@ -206,7 +206,8 @@ class PriceTable:
                 # A dated snapshot: Anthropic's -20261007 is the model itself. OpenAI's -2026-10-07 is one
                 # snapshot of the alias, and snapshots of one alias have had different prices: it is
                 # priced at the alias's rate and reported as approximate.
-                m = re.search(rf"(^|[./:]){re.escape(k)}(-\d{{8}}|@\d{{8}}|@default|(?P<dashed>-20\d\d-(0[1-9]|1[0-2])-"
+                at = r"|@\d{8}|@default" if k.startswith("claude-") else ""  # Google Cloud's ids, for Claude
+                m = re.search(rf"(^|[./:]){re.escape(k)}(-\d{{8}}{at}|(?P<dashed>-20\d\d-(0[1-9]|1[0-2])-"
                               rf"(0[1-9]|[12]\d|3[01])))?(-v\d+(:\d+)?)?$", model)
                 if m and (key is None or len(k) > len(key)):
                     key, approx = k, bool(m.group("dashed"))
@@ -245,9 +246,13 @@ class PriceTable:
         """Rates for a model id (see `resolve`); None when unknown. On Amazon Bedrock, a row's
         `regional_premium` applies to every rate when the id is not Bedrock's global endpoint (see
         `bedrock_regional`)."""
-        rates = self.resolve(model, today)[1]
-        premium = rates.get("regional_premium") if rates else None
-        if premium and bedrock_regional(model):
+        key, rates, _ = self.resolve(model, today)
+        if not rates:
+            return rates
+        where = bedrock_endpoint(model)
+        premium = (rates.get("govcloud_premium") if where == "govcloud" else
+                   rates.get("regional_premium") if where == "regional" else None)
+        if premium and not _older_than_row(model, key):
             return _scaled(rates, float(premium))
         return rates
 
@@ -406,18 +411,62 @@ class PriceTable:
         return cost / tokens if tokens else None
 
 
-# A Bedrock id for Claude: `anthropic.claude-...`, with a cross-region prefix (us., eu., jp., au.,
-# apac., global., ...) or inside an ARN (foundation-model/..., inference-profile/...).
+# A Bedrock id for Claude: `anthropic.claude-...`, with one of Bedrock's cross-region prefixes or
+# none, alone or inside an ARN (foundation-model/..., inference-profile/...).
+_BEDROCK_PREFIXES = ("us", "eu", "apac", "ap", "jp", "au", "ca", "us-gov", "global")
 _BEDROCK_CLAUDE = re.compile(r"(?:^|[:/])(?:(?P<prefix>[a-z][a-z-]*)\.)?anthropic\.claude", re.I)
 
 
-def bedrock_regional(model: str) -> bool:
-    """A Bedrock Claude id that is not the global endpoint: a geographic profile (us., eu., jp., au.,
-    apac.) or a model called in its own region (no prefix). Bedrock prices these above the global
-    endpoint for Claude 4.5 and later (AWS price list, read 2026-11-28); Anthropic's own API ids
-    (claude-...) and Google Cloud's (claude-...@date) are not Bedrock ids, and not matched."""
+def bedrock_endpoint(model: str) -> str | None:
+    """Which Bedrock price applies to a Claude id: "global" (the global. profile), "govcloud" (the
+    us-gov. profile, or an ARN in the aws-us-gov partition), "regional" (a geographic profile, or a
+    model called in its own region with no prefix), or None for an id that is not Bedrock's
+    (Anthropic's own claude-..., Google Cloud's claude-...@date, an unknown prefix)."""
     m = _BEDROCK_CLAUDE.search(model or "")
-    return bool(m) and (m.group("prefix") or "").lower() != "global"
+    if not m:
+        return None
+    prefix = (m.group("prefix") or "").lower()
+    if prefix and prefix not in _BEDROCK_PREFIXES:
+        return None
+    if prefix == "us-gov" or (model or "").lower().startswith("arn:aws-us-gov:"):
+        return "govcloud"
+    return "global" if prefix == "global" else "regional"
+
+
+def bedrock_regional(model: str) -> bool:
+    """A Bedrock Claude id that is not the global endpoint (GovCloud included). Bedrock prices
+    these above the global endpoint for Claude 4.5 and later (AWS price list, read 2026-11-28)."""
+    return bedrock_endpoint(model) in ("regional", "govcloud")
+
+
+def priced_as(asked: str | None, answered: str | None) -> str | None:
+    """The id to price a request by. The model that answered, as the provider names it, since a
+    gateway's fallback can answer with another model; but on Bedrock the answer names the model
+    only (claude-sonnet-4-5-20250929), and the price depends on the endpoint that was called. So a
+    Bedrock request is priced as the answering model on the requested endpoint."""
+    if not answered:
+        return asked
+    if not asked:
+        return answered
+    m = _BEDROCK_CLAUDE.search(asked)
+    if m is None or bedrock_endpoint(asked) is None or not str(answered).startswith("claude-"):
+        return answered
+    prefix = (m.group("prefix") + ".") if m.group("prefix") else ""
+    if bedrock_endpoint(asked) == "govcloud" and not prefix:
+        return f"arn:aws-us-gov:bedrock:::foundation-model/anthropic.{answered}"
+    return f"{prefix}anthropic.{answered}"
+
+
+_CLAUDE_VERSION = re.compile(r"claude-(opus|sonnet|haiku|fable|mythos)-(\d+)(?:-(\d{1,3}))?(?![\d])")
+
+
+def _older_than_row(model: str, key: str | None) -> bool:
+    """A Claude id priced at a newer version's row (no row of its own): that row's endpoint premium
+    is the newer model's, not necessarily this one's."""
+    a, b = _CLAUDE_VERSION.search(model or ""), _CLAUDE_VERSION.search(key or "")
+    if not a or not b or a.group(1) != b.group(1):
+        return False
+    return (int(a.group(2)), int(a.group(3) or 0)) < (int(b.group(2)), int(b.group(3) or 0))
 
 
 def _scaled(rates: dict, factor: float) -> dict:
@@ -438,9 +487,10 @@ def _validate(name: str, rates: object, path: str) -> None:
         v = rates.get(k)
         if v is not None and not (isinstance(v, (int, float)) and v >= 0) and not (k == "cache_write" and v == "input"):
             raise ValueError(f"{path}: {name}.{k} must be a non-negative number")
-    premium = rates.get("regional_premium")
-    if premium is not None and not (isinstance(premium, (int, float)) and premium >= 1):
-        raise ValueError(f"{path}: {name}.regional_premium must be a number of at least 1")
+    for field_name in ("regional_premium", "govcloud_premium"):
+        premium = rates.get(field_name)
+        if premium is not None and (isinstance(premium, bool) or not isinstance(premium, (int, float)) or premium < 1):
+            raise ValueError(f"{path}: {name}.{field_name} must be a number of at least 1")
     since = rates.get("priced_since")
     if since is not None:
         try:
