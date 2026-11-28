@@ -620,7 +620,7 @@ def test_through_the_litellm_callback_a_thread_and_a_fallback():
 THINKING = {"id": "msg_t1", "type": "message", "role": "assistant", "model": OPUS, "stop_reason": "tool_use",
             "content": [{"type": "thinking", "thinking": "Read it first.", "signature": "sig-abc"},
                         {"type": "text", "text": "Reading it."},
-                        {"type": "tool_use", "id": "toolu_1", "name": "read_file", "input": {"path": "setup.py"}}]}
+                        {"type": "tool_use", "id": "toolu_1", "name": "read_file", "input": {"path": "setup.py", "mode": "r"}}]}
 NOT_FOUND = {"_status": 404, "type": "error", "error": {"type": "not_found_error", "message": "thread not found",
                                                          "details": {"error_code": "thread_not_found"}}}
 
@@ -1004,21 +1004,27 @@ def test_litellm_recording_a_thread_out_of_order_loses_one_turn_at_most():
     assert litellm_rows(c) == ["first_write", "unknown", "none", "none"]
 
 
-def test_litellm_orders_a_threads_callbacks_as_it_orders_a_conversations():
-    """LiteLLM runs success callbacks on a pool: turn 3's may come first. It waits for turn 2's, as
-    the turns of an ordinary conversation do."""
+def test_litellm_never_holds_a_threads_callback_for_another_call():
+    """LiteLLM runs success callbacks on a pool. A thread's continue waits for no other call: which call
+    wrote the response it continues is not known until that call is recorded. Delivered before the turn
+    it continues, it is unjudged, and its thread goes on from it; a parallel thread's create, in the same
+    session, waits for nothing either (a long call of another thread is still in flight)."""
     c = PrefixwiseCallback(recorder=Recorder(":memory:"))
+    other = {**head(), "messages": [{"role": "user", "content": "a long subagent task"}], "thread": {"type": "create"}}
+    other_kw = {**litellm_kw(0), "litellm_call_id": "other", "messages": other["messages"],
+                "additional_args": {"complete_input_dict": other}}
+    c.log_pre_api_call(OPUS, other["messages"], other_kw)  # in flight the whole time
     c.log_pre_api_call(OPUS, LITELLM_SENT[0]["messages"], litellm_kw(0))
+    started = time.perf_counter()
     c.log_success_event(litellm_kw(0), {**REPLIES[0], "usage": LITELLM_USAGES[0]}, None, None)
     c.log_pre_api_call(OPUS, LITELLM_SENT[1]["messages"], litellm_kw(1))
     c.log_pre_api_call(OPUS, LITELLM_SENT[2]["messages"], litellm_kw(2))
-    late = threading.Thread(target=c.log_success_event,
-                            args=(litellm_kw(2), {**REPLIES[2], "usage": LITELLM_USAGES[2]}, None, None))
-    late.start()
-    time.sleep(0.2)
+    c.log_success_event(litellm_kw(2), {**REPLIES[2], "usage": LITELLM_USAGES[2]}, None, None)  # before turn 2
     c.log_success_event(litellm_kw(1), {**REPLIES[1], "usage": LITELLM_USAGES[1]}, None, None)
-    late.join(5)
-    assert litellm_rows(c) == ["first_write", "none", "none"]
+    c.log_pre_api_call(OPUS, LITELLM_SENT[3]["messages"], litellm_kw(3))
+    c.log_success_event(litellm_kw(3), {**REPLIES[3], "usage": LITELLM_USAGES[3]}, None, None)
+    assert time.perf_counter() - started < 1.0
+    assert litellm_rows(c) == ["first_write", "unknown", "none", "none"]
 
 
 def test_the_vllm_middleware_keeps_a_streamed_threads_reply():
@@ -1107,3 +1113,120 @@ def test_a_replay_create_past_the_lookback_is_named_as_in_full(upstream):
         {"role": "assistant", "content": reordered(second["content"])}, many]}, S)
     assert figures(proxy) == figures(full_proxy)
     assert (rows(proxy)[2][0], rows(proxy)[2][8]) == ("breakpoint_misplaced", "lookback_exceeded")
+
+
+# -- a rebuilt reply hides no real change: a tool call's input as written ---------------------------
+
+def input_reordered(content):
+    """A client that keeps a tool call's input as a map and sends it back with its keys in another
+    order (Go, Swift): Anthropic's caching page says this breaks the cache."""
+    return [{**b, "input": dict(reversed(list(b["input"].items())))} if b.get("type") == "tool_use" else b
+            for b in content]
+
+
+def input_edited(content):
+    return [{**b, "input": {**b["input"], "path": "setup.cfg"}} if b.get("type") == "tool_use" else b
+            for b in content]
+
+
+@pytest.mark.parametrize("change", [input_reordered, input_edited])
+@pytest.mark.parametrize("replay", [{"thread": {"type": "create"}}, {}], ids=["create", "unthreaded"])
+def test_a_replay_create_is_judged_as_the_same_change_in_full_requests(upstream, change, replay):
+    """The client's copy of a rebuilt reply with its block fields in its own order is the same reply
+    (the replay tests above). A tool call's input sent back with its keys reordered, or a value edited,
+    is a change, named as it is when the conversation is sent in full: the input is compared as
+    written. Also when the replay is sent without a thread (the SDK helper's continue_unthreaded): the
+    session and model use threads, so its replies are hashed as rendered too."""
+    cause = "history_edit"
+    replies = [THINKING, REPLIES[1], text("msg_t3", "c")]
+    usages = [MARKED[0], MARKED[1], claude(read=0, write=2600, fresh=10)]
+    up = upstream()
+    up.script(replies, usages)
+    full_proxy = proxy_for(up)
+    turn1 = full_proxy.handle("anthropic", {**head(), "messages": [U1]}, S)[0]["response"]
+    msgs = [U1, {"role": "assistant", "content": turn1["content"]}, TR]  # first sent back as the API wrote it
+    turn2 = full_proxy.handle("anthropic", {**head(), "messages": msgs}, S)[0]["response"]
+    full_proxy.handle("anthropic", {**head(), "messages": [
+        U1, {"role": "assistant", "content": change(turn1["content"])}, TR,
+        {"role": "assistant", "content": turn2["content"]}, U3]}, S)
+    up = upstream()
+    up.script(replies, usages)
+    proxy = proxy_for(up)
+    first = proxy.handle("anthropic", {**head(), "messages": [U1], "thread": {"type": "create"}}, S)[0]["response"]
+    second = proxy.handle("anthropic", {"model": OPUS, "max_tokens": 1024, "cache_control": TOP, "messages": [TR],
+                                        "thread": {"type": "continue", "previous_message_id": first["id"]}},
+                          S)[0]["response"]
+    proxy.handle("anthropic", {**head(), **replay, "messages": [
+        U1, {"role": "assistant", "content": change(first["content"])}, TR,
+        {"role": "assistant", "content": second["content"]}, U3]}, S)
+    thread_row, full_row = rows(proxy)[2], rows(full_proxy)[2]
+    assert thread_row[0] == full_row[0] == cause
+    assert thread_row[4] == full_row[4] and thread_row[10:12] == full_row[10:12]  # avoidable, first change
+    assert thread_row[4] > 0 and thread_row[11] == 3  # waste, at the reply with the changed input
+
+
+def test_a_rendered_hash_keeps_a_tool_inputs_order_and_every_value():
+    from prefixwise.fingerprint import rendered_bytes
+    reply = {"role": "assistant", "content": THINKING["content"]}
+    sdk = {"content": reordered(THINKING["content"]), "role": "assistant"}
+    assert rendered_bytes(reply) == rendered_bytes(sdk)
+    assert rendered_bytes(reply) != rendered_bytes({**reply, "content": input_reordered(reply["content"])})
+    nfd = {"role": "assistant", "content": [{"type": "text", "text": "café"}]}
+    assert rendered_bytes(nfd) != rendered_bytes({**nfd, "content": [{"type": "text", "text": "café"}]})
+
+
+def test_requests_outside_a_threads_session_carry_what_they_did_before():
+    """No rendered hash on a request of a session and model that use no thread: its record, and the
+    message digests its facts carry, are what an edge before message threads sent."""
+    up_proxy = PrefixwiseProxy(mock=True)
+    ctx = up_proxy.prepare("anthropic", {**head(), "messages": [U1, {"role": "assistant", "content": REPLIES[0]["content"]},
+                                                                 TR]}, {"x-prefixwise-session-id": "plain"})
+    rec = up_proxy._record(ctx, 200, up_proxy.fingerprinter.fingerprint_blocks(extract_blocks(ctx["forward_body"], "anthropic")))
+    assert all("rendered" not in b and "rebuilt" not in b for b in rec.to_dict()["blocks"])
+    import hashlib
+    assistant = {"role": "assistant", "content": REPLIES[0]["content"]}
+    assert ctx["facts"].msgs[1] == hashlib.sha256(json.dumps(assistant).encode()).hexdigest()[:16]
+    threaded = up_proxy.prepare("anthropic", {**head(), "messages": [U1, assistant, TR], "thread": {"type": "create"}},
+                                {"x-prefixwise-session-id": "plain"})
+    assert threaded["thread_lane"] and threaded["facts"].msgs[1] != ctx["facts"].msgs[1]
+
+
+# -- orphans: short-lived, a small share, never at a live thread's expense -------------------------
+
+def test_orphans_go_before_a_live_thread():
+    big = lambda n: {"messages": [{"role": "user", "content": "x" * n}]}  # noqa: E731
+    store = ThreadStore(limit=100, max_bytes=160_000)
+    store.remember("msg_a", None, big(10_000), None)  # a live thread
+    for i in range(3):  # continues of threads this edge never saw (after a restart)
+        store.remember(f"msg_o{i}", f"msg_unknown{i}", big(3_000), None)
+    assert len(store.orphans) == 3
+    store.remember("msg_b", None, big(145_000), None)  # a new thread: orphans go as needed, thread A stays
+    assert "msg_a" in store and "msg_b" in store and len(store.orphans) < 3
+    assert store.bytes <= store.max_bytes
+
+
+def test_orphans_take_a_small_share_for_a_short_time():
+    now = [0.0]
+    store = ThreadStore(limit=100, max_bytes=16_000, clock=lambda: now[0])
+    store.remember("msg_o", "msg_unknown", {"messages": [U3]}, None)
+    store.remember("msg_big", "msg_unknown2", {"messages": [{"role": "user", "content": "x" * 2_000}]}, None)
+    assert list(store.orphans) == ["msg_unknown"]  # larger than a sixteenth of the budget: not kept, and
+    # it pushed no other orphan out
+    store.remember("msg_a", None, {"model": OPUS, "messages": [U1]}, None)
+    assert store.orphans and store.orphan_ttl == 120.0
+    now[0] += 121
+    assert store.prune() is False and not store.orphans and "msg_a" in store  # the thread keeps its hour
+    store.close()
+
+
+def test_one_sweep_for_every_store_and_a_store_no_one_holds_is_let_go():
+    import gc
+    import weakref
+    stores = [ThreadStore(ttl=600) for _ in range(5)]
+    for n, store in enumerate(stores):
+        store.remember(f"msg_{n}", None, {**head(), "messages": [U1]}, None)
+    assert sum(t.name == "prefixwise-threads" for t in threading.enumerate()) == 1
+    gone = weakref.ref(stores[0])
+    del stores, store
+    gc.collect()
+    assert gone() is None  # what it held went with it, though its hour is not over

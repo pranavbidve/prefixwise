@@ -214,7 +214,14 @@ _WALKED = ("messages", "tool_results")  # the conversation, walked in the order 
 
 
 def _same(a: BlockFingerprint, b: BlockFingerprint) -> bool:
-    if a.rebuilt or b.rebuilt:  # one side's bytes are the edge's rebuilding of a response: content only
+    if a.rebuilt or b.rebuilt:
+        # One side's bytes are the edge's rebuilding of a response (the API's JSON), the other's the
+        # client's copy: the same message as rendered, whatever order the block fields come in, but
+        # with every value, and a tool call's input key order, exactly as written.
+        if a.rendered and b.rendered:
+            return a.rendered == b.rendered
+        # (A copy with no rendered hash, from a request outside a thread's session and model: by
+        # content, so no edit is claimed that a key order alone would make.)
         return a.canonical == b.canonical and a.masked == b.masked
     return a.raw == b.raw and a.canonical == b.canonical and a.masked == b.masked
 

@@ -18,15 +18,17 @@ it reaches a collector, a sink or a span), and never logged. Not kept: `mcp_serv
 authorization tokens) and `container`, which nothing judged reads. It is bounded three ways:
 
 - a thread is dropped ``THREAD_SECONDS`` after its last use (one hour, the longest the API keeps a
-  thread after its last use; a background sweep drops it even when no request comes);
+  thread after its last use; one background sweep for the process drops it even when no request
+  comes);
 - at most ``THREADS`` threads, the least recently used dropped first;
 - at most ``THREAD_BYTES`` bytes of JSON between them, the least recently used dropped first; a
   thread larger than that alone is not kept.
 
 A continue request whose previous response is not here (another process saw it, a restart, a
-dropped thread) cannot be expanded: it is judged as having no known history. Its own turn is kept
-aside (an orphan) for a while, and joined to its thread if the previous response is recorded after
-it, as when an edge records calls out of order.
+dropped thread) cannot be expanded: it is judged as having no known history. Its own turn (its new
+messages and its reply) is kept aside, as an orphan, for at most two minutes, and joined to its
+thread if the previous response is recorded in that time, as when an edge records calls out of
+order. Orphans take at most a sixteenth of the budget and are dropped before any thread.
 """
 
 from __future__ import annotations
@@ -35,6 +37,7 @@ import json
 import os
 import threading
 import time
+import weakref
 from collections import OrderedDict
 
 # Threads remembered at once by an edge; the least recently used is dropped first.
@@ -47,8 +50,13 @@ THREAD_BYTES = max(0, int(os.environ.get("PREFIXWISE_THREAD_BYTES", str(256 * 10
 # ... and for at most this long after a thread's last use (the API deletes a thread at most an hour
 # after its last use, and it expires 5 minutes after its last request: nothing older can be continued).
 THREAD_SECONDS = max(1.0, float(os.environ.get("PREFIXWISE_THREAD_SECONDS", "3600")))
-# Continue requests whose previous response is not known yet, kept to be joined to it.
+# Continue requests whose previous response is not known yet (an orphan), kept to be joined to it when
+# that response is recorded soon after (an edge's calls recorded out of order, within seconds): at most
+# this many, for at most this long, in at most this share of the budget (1/16), and never at a live
+# thread's expense. After a restart every continue of an old thread is one, and none will join.
 ORPHANS = 64
+ORPHAN_SECONDS = 120.0
+ORPHAN_SHARE = 16
 
 # Sent on the create request only, kept by the thread (a continue request that sends them is refused).
 CREATE_ONLY = ("system", "tools")
@@ -120,30 +128,45 @@ class ThreadStore:
         self.limit = THREADS if limit is None else max(1, limit)
         self.max_bytes = THREAD_BYTES if max_bytes is None else max(0, max_bytes)
         self.ttl = THREAD_SECONDS if ttl is None else ttl
+        self.orphan_ttl = min(self.ttl, ORPHAN_SECONDS)
+        self.orphan_bytes_max = self.max_bytes // ORPHAN_SHARE
         self.clock = clock
         self.threads: OrderedDict[str, _Thread] = OrderedDict()  # by the create response's id, least recent first
         self.root_of: dict[str, str] = {}  # response id -> its thread's create response id
         self.orphans: OrderedDict[str, tuple] = OrderedDict()  # previous id -> (id, added, reply, size, when)
-        self.bytes = 0
+        self.thread_bytes = 0
+        self.orphan_bytes = 0
         self._lock = threading.RLock()
-        self._sweeping = False
-        self._stop = threading.Event()
+        self._closed = False
+
+    @property
+    def bytes(self) -> int:
+        return self.thread_bytes + self.orphan_bytes
 
     def __len__(self) -> int:
         return len(self.threads)
 
     def __contains__(self, response_id) -> bool:
         with self._lock:
+            self._prune()
             return str(response_id) in self.root_of
+
+    def seen(self, response_id) -> bool:
+        """Known here: a thread's response, or an orphan kept to be joined to its thread."""
+        rid = str(response_id)
+        with self._lock:
+            self._prune()
+            return rid in self.root_of or any(o[0] == rid for o in self.orphans.values())
 
     # -- reading -----------------------------------------------------------------------------
 
     def expand(self, previous_id: str, body: dict) -> tuple[dict, set] | None:
         """The full request a continue request stands for, and the positions in its messages of the
-        replies the edge rebuilt from responses (compared by content, not bytes: a client sends its
-        own copy back in its own key order). The thread's system prompt, tools and kept fixed
-        fields, its conversation up to and including `previous_id`'s reply, then this request's own
-        messages; fields this request sends itself are its own. None when `previous_id` is unknown."""
+        replies the edge rebuilt from responses (compared as rendered, not by bytes: a client sends
+        its own copy back with its block fields in its own order). The thread's system prompt, tools
+        and kept fixed fields, its conversation up to and including `previous_id`'s reply, then this
+        request's own messages; fields this request sends itself are its own. None when
+        `previous_id` is unknown."""
         with self._lock:
             self._prune()
             root = self.root_of.get(str(previous_id))
@@ -183,7 +206,7 @@ class ThreadStore:
         `rebuilt` the positions of its messages that were rebuilt from responses, when the edge
         starts a thread again from a continue it expanded) or a continue's (`body` is the request
         as sent: only its messages are new). A continue whose previous response is not known here is
-        kept aside, and joined to its thread if that response is recorded later."""
+        kept aside, and joined to its thread if that response is recorded soon after."""
         response_id = str(response_id)
         msgs = body.get("messages") if isinstance(body.get("messages"), list) else []
         added, answer = _dumps(msgs), (_dumps(reply) if reply is not None else None)
@@ -197,7 +220,7 @@ class ThreadStore:
                 self._drop(response_id)
                 thread, root = _Thread(fixed, now), response_id
                 self.threads[root] = thread
-                self.bytes += thread.size
+                self.thread_bytes += thread.size
             else:
                 root = self.root_of.get(str(previous_id))
                 thread = self.threads.get(root) if root is not None else None
@@ -208,46 +231,49 @@ class ThreadStore:
                     return
             self._add(thread, root, response_id, None if previous_id is None else str(previous_id),
                       added, answer, marks, size, now)
-            self._start_sweep()
+            _watch(self)
 
     def _add(self, thread: _Thread, root: str, rid: str, parent: str | None, added: str, answer: str | None,
              marks: tuple, size: int, now: float) -> None:
         thread.turns[rid] = (parent, added, answer, marks)
         thread.size += size
         thread.last_used = now
-        self.bytes += size
+        self.thread_bytes += size
         self.root_of[rid] = root
         self.threads.move_to_end(root)
         # A continue recorded before the response it continues (an edge's callbacks out of order).
         orphan = self.orphans.pop(rid, None)
         if orphan is not None:
             child, o_added, o_answer, o_size, _ = orphan
-            self.bytes -= o_size
+            self.orphan_bytes -= o_size
             if child not in thread.turns:
                 self._add(thread, root, child, rid, o_added, o_answer, (), o_size, now)
-            return  # (the recursion has evicted for the whole chain)
+                return  # (the recursion has evicted for the whole chain)
         if thread.size > self.max_bytes:  # larger than the whole budget by itself: not kept
             self._drop(root)
         while len(self.threads) > self.limit or self.bytes > self.max_bytes:
+            if self.orphans:  # orphans go first: a live thread is worth more than one that may never join
+                self.orphan_bytes -= self.orphans.popitem(last=False)[1][3]
+                continue
             oldest = next(iter(self.threads), None)
-            if oldest is not None and oldest != root:  # (this thread is the most recent: it goes last)
-                self._drop(oldest)
-            elif self.orphans:
-                self.bytes -= self.orphans.popitem(last=False)[1][3]
-            else:
+            if oldest is None or oldest == root:  # (this thread is the most recent: it goes last)
                 break
+            self._drop(oldest)
 
     def _orphan(self, parent: str, rid: str, added: str, answer: str | None, size: int, now: float) -> None:
+        """Keep a continue whose previous response is not known: for at most `orphan_ttl` seconds, in at
+        most a 1/ORPHAN_SHARE share of the budget, and never at a live thread's expense."""
         old = self.orphans.pop(parent, None)
         if old is not None:
-            self.bytes -= old[3]
-        if size > self.max_bytes:
+            self.orphan_bytes -= old[3]
+        if size > self.orphan_bytes_max:  # (not kept: and it must not push the others out first)
             return
         self.orphans[parent] = (rid, added, answer, size, now)
-        self.bytes += size
-        while len(self.orphans) > ORPHANS or (self.bytes > self.max_bytes and self.orphans):
-            self.bytes -= self.orphans.popitem(last=False)[1][3]
-        self._start_sweep()
+        self.orphan_bytes += size
+        while self.orphans and (len(self.orphans) > ORPHANS or self.orphan_bytes > self.orphan_bytes_max
+                                or self.bytes > self.max_bytes):
+            self.orphan_bytes -= self.orphans.popitem(last=False)[1][3]
+        _watch(self)
 
     def drop(self, root: str) -> None:
         with self._lock:
@@ -257,51 +283,82 @@ class ThreadStore:
         thread = self.threads.pop(root, None)
         if thread is None:
             return
-        self.bytes -= thread.size
+        self.thread_bytes -= thread.size
         for rid in thread.turns:
             if self.root_of.get(rid) == root:
                 del self.root_of[rid]
 
     # -- the time limit ------------------------------------------------------------------------
 
-    def prune(self) -> None:
-        """Drop the threads (and orphans) last used more than `ttl` seconds ago."""
+    def prune(self) -> bool:
+        """Drop the threads last used more than `ttl` seconds ago, and the orphans kept longer than
+        `orphan_ttl`. True when nothing is left."""
         with self._lock:
             self._prune()
+            return not self.threads and not self.orphans
 
     def _prune(self) -> None:
-        stale = self.clock() - self.ttl
+        now = self.clock()
         while self.threads:
             root, thread = next(iter(self.threads.items()))
-            if thread.last_used > stale:
+            if thread.last_used > now - self.ttl:
                 break
             self._drop(root)
-        for parent in [p for p, o in self.orphans.items() if o[4] <= stale]:
-            self.bytes -= self.orphans.pop(parent)[3]
-
-    def _start_sweep(self) -> None:
-        """A background sweep, while anything is held: a quiet edge drops its threads on time too."""
-        if self._sweeping:
-            return
-        self._sweeping = True
-        interval = min(60.0, max(0.05, self.ttl / 4))
-
-        def sweep():
-            while not self._stop.wait(interval):
-                with self._lock:
-                    self._prune()
-                    if not self.threads and not self.orphans:
-                        self._sweeping = False
-                        return
-            with self._lock:
-                self._sweeping = False
-        threading.Thread(target=sweep, name="prefixwise-threads", daemon=True).start()
+        while self.orphans and next(iter(self.orphans.values()))[4] <= now - self.orphan_ttl:
+            self.orphan_bytes -= self.orphans.popitem(last=False)[1][3]
 
     def close(self) -> None:
-        """Stop the sweep and let go of everything held."""
-        self._stop.set()
+        """Let go of everything held, and stop being swept."""
         with self._lock:
+            self._closed = True
             self.threads.clear()
             self.root_of.clear()
             self.orphans.clear()
-            self.bytes = 0
+            self.thread_bytes = self.orphan_bytes = 0
+        _unwatch(self)
+
+
+# One background sweep for every store of the process, while any holds something: a quiet edge drops
+# its threads on time too. It holds the stores weakly, so a store no one uses any more (a Recorder per
+# job) is let go with what it held, sweep or not.
+_watched: "weakref.WeakSet[ThreadStore]" = weakref.WeakSet()
+_watch_lock = threading.Lock()
+_wake = threading.Event()
+_sweeper: list = [None]
+
+
+def _watch(store: ThreadStore) -> None:
+    if store._closed:
+        return
+    with _watch_lock:
+        new = store not in _watched
+        _watched.add(store)
+        if _sweeper[0] is None or not _sweeper[0].is_alive():
+            _sweeper[0] = threading.Thread(target=_sweep, name="prefixwise-threads", daemon=True)
+            _sweeper[0].start()
+    if new:
+        _wake.set()  # (its time limit may be shorter than the sweep's interval)
+
+
+def _unwatch(store: ThreadStore) -> None:
+    with _watch_lock:
+        _watched.discard(store)
+
+
+def _sweep() -> None:
+    while True:
+        with _watch_lock:
+            stores = list(_watched)
+            if not stores:
+                _sweeper[0] = None
+                return
+        interval = min(min(60.0, max(0.05, s.orphan_ttl / 4)) for s in stores)
+        for s in stores:
+            with s._lock:  # (a store's lock, then the watch lock: the order remember() takes them in)
+                s._prune()
+                if not s.threads and not s.orphans:
+                    with _watch_lock:
+                        _watched.discard(s)
+        del stores, s  # (no strong reference while waiting)
+        _wake.wait(interval)
+        _wake.clear()

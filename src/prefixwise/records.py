@@ -142,9 +142,11 @@ class TurnRecord:
             d.pop("thread_start_unseen", None)
         if d.get("fallback_from") is None:
             d.pop("fallback_from", None)
-        for b in d["blocks"]:  # a block's `rebuilt` (after 0.12.8) likewise
+        for b in d["blocks"]:  # a block's `rebuilt` and `rendered` (after 0.12.8) likewise
             if not b.get("rebuilt"):
                 b.pop("rebuilt", None)
+            if not b.get("rendered"):
+                b.pop("rendered", None)
         return d
 
     @classmethod

@@ -299,9 +299,12 @@ class BlockFingerprint:
     # tokenizer is available; None means "not measured", never a guess.
     token_estimate: int | None = None
     # Rebuilt by the edge from a provider's response (a message thread's reply, prefixwise.threads), not
-    # sent by the client: its bytes are the API's JSON, and the client's own copy of it has the same
-    # content in its own key order. Such a block is compared by content (canonical and masked), not bytes.
+    # sent by the client: its bytes are the API's JSON, and the client's own copy of it has its block
+    # fields in the client's order. Such a block is compared by `rendered`, not bytes.
     rebuilt: bool = False
+    # An assistant message as the provider renders it (rendered_bytes): set on the assistant messages of
+    # requests in a session and model that use message threads; "" elsewhere.
+    rendered: str = ""
 
 
 @dataclass
@@ -353,9 +356,36 @@ class Fingerprinter:
     def fingerprint_blocks(self, blocks: list[tuple[str, object]]) -> list[BlockFingerprint]:
         return [self.fingerprint_block(role, i, value) for i, (role, value) in enumerate(blocks)]
 
+    def rendered_hash(self, value: object) -> str:
+        """rendered_bytes' hash, keyed like every other with a per-install key."""
+        return _hash(rendered_bytes(value), self.hmac_key)
+
     def prefix_hash(self, fingerprints: list[BlockFingerprint]) -> str:
         joined = "".join(f.canonical for f in fingerprints).encode("utf-8", "surrogatepass")
         return _hash(joined, self.hmac_key)
+
+
+# Blocks whose `input` is free JSON the model wrote: rendered into the prompt as written, so the order
+# of its keys is part of the prompt (Anthropic's caching page: unstable key order in tool_use blocks
+# breaks the cache).
+_TOOL_CALLS = ("tool_use", "server_tool_use", "mcp_tool_use")
+_AS_WRITTEN = "\x00as-written"  # (a key no JSON object of the API's carries)
+
+
+def rendered_bytes(value: object) -> bytes:
+    """A message as the provider renders it, for comparing a reply the edge rebuilt from a response with
+    the client's copy of it. The keys of the message, of its blocks and of every object the API defines
+    are put in one order (an SDK serializes them in its own); every value is kept as given, with no
+    normalization; and a tool call's `input` is kept exactly as written, its key order included."""
+    def walk(v):
+        if isinstance(v, dict):
+            return {k: ({_AS_WRITTEN: json.dumps(x, ensure_ascii=False, separators=(",", ":"), default=str)}
+                        if k == "input" and v.get("type") in _TOOL_CALLS else walk(x)) for k, x in v.items()}
+        if isinstance(v, list):
+            return [walk(x) for x in v]
+        return v
+    return json.dumps(walk(value), sort_keys=True, ensure_ascii=False, separators=(",", ":"),
+                      default=str).encode("utf-8", "surrogatepass")
 
 
 def block_hash(value: object) -> str:

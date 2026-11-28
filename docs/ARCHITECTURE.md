@@ -340,8 +340,8 @@ design and limits: [ENGINES.md](ENGINES.md).
 - **No prompt text.** Hashes (HMAC when a key is set), counts and Prefixwise's own words. One
   exception, in memory on the edge only: an Anthropic message thread's conversation (system prompt,
   tools, messages, replies; not `mcp_servers` or `container`), held as compact JSON so a continue
-  request can be judged as the conversation it stands for. Dropped an hour after the thread's last use
-  (a background sweep), and bounded at 256 threads and 256 MB (`PREFIXWISE_THREAD_SECONDS`,
+  request can be judged as the conversation it stands for, and for two minutes the turn of a continue
+  whose thread is not known yet. Dropped an hour after the thread's last use (one background sweep), and bounded at 256 threads and 256 MB (`PREFIXWISE_THREAD_SECONDS`,
   `PREFIXWISE_THREADS`, `PREFIXWISE_THREAD_BYTES`). Never in the ledger, a record, a sink, a span or
   a log.
 - **Bounded memory.** Per-session state, block indexes and in-flight checks all have caps.

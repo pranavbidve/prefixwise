@@ -182,11 +182,13 @@ def _conversation(model, messages, kwargs) -> tuple | None:
     if not session:
         return None
     sent = _sent_body((kwargs.get("additional_args") or {}).get("complete_input_dict"))
-    if isinstance(sent, dict) and isinstance(sent.get("thread"), dict):
-        # An Anthropic message thread: a continue request carries only its new messages, so its
-        # opening is not the thread's. Its turns are ordered with every thread turn of the session
-        # and model (a continue is judged only once the response it continues is recorded).
-        return session, str(model), "message-thread"
+    thread = sent.get("thread") if isinstance(sent, dict) else None
+    if isinstance(thread, dict) and thread.get("type") == "continue":
+        # An Anthropic message thread's continue request carries only its new messages: its opening is
+        # not its thread's, and which call wrote the response it continues is not known until that
+        # call is recorded. It waits for no other call. Recorded before the turn it continues, it is
+        # unjudged, and its thread goes on from it once that turn is recorded (prefixwise.threads).
+        return None
     opening = next((m.get("content") for m in messages or [] if isinstance(m, dict)
                     and m.get("role") not in ("system", "developer")), None)
     digest = hashlib.sha256(_text(opening).encode("utf-8", "surrogatepass")).hexdigest()

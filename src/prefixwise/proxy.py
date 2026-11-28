@@ -849,6 +849,9 @@ class PrefixwiseProxy:
         # Thread responses whose stream has ended for the client and that are not recorded yet, by response
         # id: a continue request naming one waits for it (and for nothing else).
         self._announced: dict[str, threading.Event] = {}
+        # Sessions and models that used a message thread, and when: their assistant messages get a
+        # rendered hash, so a reply the edge rebuilt and the client's copy of it can be compared.
+        self._thread_lanes: dict[tuple, float] = _SessionMap(MAX_SESSIONS)
 
     def close(self, timeout: float = 5.0) -> None:
         """Flush records still on their way to a remote collector; stop the log consumer and the
@@ -1217,6 +1220,7 @@ class PrefixwiseProxy:
         # the whole conversation it stands for (blocks, facts, parameters, its conversation and lane).
         judge_body, thread_ctx = (None, None) if thread is None else self._thread_view(thread, forward_body, lane)
         judged = judge_body if judge_body is not None else forward_body
+        thread_lane = provider == "anthropic" and self._thread_lane(lane, thread is not None)
         # Only the system blocks and the opening message are fingerprinted here (cheap; a block's
         # hash does not depend on its position), to find this request's conversation.
         raw_blocks = extract_blocks(judged, provider)
@@ -1268,7 +1272,7 @@ class PrefixwiseProxy:
                                      or self.api_key or "").encode()).hexdigest()[:12]
         hmac_key = self.fingerprinter.hmac_key
         facts = body_facts(provider, judged, model=str(body.get("model", "")), credential=credential,
-                           hmac_key=hmac_key)
+                           hmac_key=hmac_key, rendered=thread_lane)
         facts.session_unprotected = unprotected
         facts.no_prefix_cache = self.no_prefix_cache and self.engine_for(provider) == "sglang"
         sent = time.time()
@@ -1318,7 +1322,7 @@ class PrefixwiseProxy:
             "facts": facts, "sent_at": sent,
             "forward_body": forward_body, "session_id": session_id,
             # a thread's request as judged (prefixwise.threads), and where it stands in its thread
-            "judge_body": judge_body, "thread": thread_ctx,
+            "judge_body": judge_body, "thread": thread_ctx, "thread_lane": thread_lane,
             "upstream_session_id": upstream_session_id, "engine_token": engine_token,
             "injected": injected,
             "unmarked_body": unmarked,  # the client's request before auto_breakpoints: resent on a 400
@@ -1341,6 +1345,17 @@ class PrefixwiseProxy:
             "session_shared": not given and self.default_session_shared and not self.check_mode,
             "ttl_seconds": cache_ttl_seconds(provider, judge_body if judge_body is not None else body, headers),
         }
+
+    def _thread_lane(self, lane: tuple, is_thread: bool) -> bool:
+        """Does this session and model use message threads (this request, or one within the time a
+        thread is kept)? Its assistant messages are then hashed as rendered too."""
+        now = time.time()
+        with self._lock:
+            if is_thread:
+                self._thread_lanes[lane] = now
+                return True
+            seen = self._thread_lanes.get(lane)
+        return seen is not None and now - seen <= self.threads.ttl
 
     def _thread_view(self, thread: dict, forward_body: dict, lane: tuple) -> tuple[dict, dict]:
         """A thread request as it is judged, and where it stands in its thread. A create request is
@@ -1420,12 +1435,19 @@ class PrefixwiseProxy:
         # that is the rewritten request, not the client's original; for a thread's continue request,
         # the conversation the provider rebuilt from the thread.
         judged = ctx.get("judge_body") if ctx.get("judge_body") is not None else ctx["forward_body"]
-        fps = self.fingerprinter.fingerprint_blocks(extract_blocks(judged, provider))
+        pairs = extract_blocks(judged, provider)
+        fps = self.fingerprinter.fingerprint_blocks(pairs)
+        if ctx.get("thread_lane"):
+            # Assistant messages as rendered (fingerprint.rendered_bytes), to compare a reply the edge
+            # rebuilt from a response with the client's own copy of it.
+            for (role, value), fp in zip(pairs, fps):
+                if role == "messages" and isinstance(value, dict) and value.get("role") == "assistant":
+                    fp.rendered = self.fingerprinter.rendered_hash(value)
         rebuilt = (ctx.get("thread") or {}).get("rebuilt")
         if rebuilt:
             # The replies the edge rebuilt from the API's responses: the client's own copy, sent back in
-            # a later full request, has the same content in another key order (the SDKs serialize
-            # blocks their own way), so these are compared by content, not bytes.
+            # a later full request, has its block fields in another order (the SDKs serialize blocks
+            # their own way), so these are compared as rendered, not by bytes.
             conversation = [b for b in fps if b.role in ("messages", "tool_results")]
             for i in rebuilt:
                 if i < len(conversation):

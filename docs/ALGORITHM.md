@@ -122,28 +122,35 @@ model. The prompt the cache sees is that conversation, so that is the request co
   thread's fields (a fixed field the request sends itself is its own: the API refuses one that
   differs). Blocks, facts, parameters, the conversation it belongs to and its lane are all taken from
   it, so a thread gets the verdicts the same conversation sent in full would get.
-- **A reply the edge rebuilt is compared by its content.** Its bytes are the API's JSON; a client
-  sends its own copy back (in a replay create after a 404, a fallback or a refusal, which the SDK's
-  thread helper sends by itself) in its own key order. Such a block is marked rebuilt in the record and
-  is the same block as another when their canonical and masked hashes are equal (2.2), whatever the
-  raw ones say; the message digests the details compare are made with sorted keys for the same
-  reason.
+- **A reply the edge rebuilt is compared as rendered.** Its bytes are the API's JSON; a client sends
+  its own copy back (in a replay create after a 404, a fallback or a refusal, which the SDK's thread
+  helper sends by itself) with each block's fields in its own order. In a session and model that use
+  threads (a thread request within the last hour), each assistant message gets a *rendered* hash: the
+  keys of the message, of its blocks and of the API's other objects in one order, every value as given
+  (no normalization), and a tool call's `input` exactly as written, its key order included, since that
+  order is rendered into the prompt and a change to it breaks the cache. A rebuilt block, marked so in
+  the record, is the same block as another when their rendered hashes are equal (2.2). (With no
+  rendered hash on the other side, a request outside such a session, it is compared by its canonical
+  and masked hashes.) The message digests the details compare are made the same way for those
+  assistant messages; every other hash and digest is as for any request.
 - This is prompt text and completions, kept in memory on the edge only, as compact JSON, and never in
   a record, the ledger, a sink, a span or a log. A thread is dropped one hour after its last use
   (`PREFIXWISE_THREAD_SECONDS`; the API deletes a thread at most an hour after its last use, and it
-  expires 5 minutes after its last request), by a background sweep when no request comes. The least
+  expires 5 minutes after its last request), by one background sweep for the process when no request comes. The least
   recently used threads are dropped past 256 threads (`PREFIXWISE_THREADS`) or 256 MB of that JSON
   between them (`PREFIXWISE_THREAD_BYTES`; the memory it takes is about that, plus about 300 bytes a
   turn). A thread that alone grows past the budget is dropped. One dropped while a continue request of
   it was in flight starts again from the conversation that request was judged as.
 - A continue request whose previous response this edge never saw (another process saw it, a restart,
   a dropped thread) cannot be rebuilt. It is `unknown`, with nothing else: no change is claimed, no
-  detail, no figure from another turn, and it leaves no lane state behind (2.4). Its own response is
-  kept aside for a while (an orphan): if the response it continues is recorded later (an edge that
-  records calls out of order), it is joined to its thread and the next turn is judged; otherwise the
-  thread's later turns are `unknown` too, until the client starts a new thread. A continue request
-  waits for its previous response only when that response's stream has ended for the client and is
-  still being recorded, never for another conversation.
+  detail, no figure from another turn, and it leaves no lane state behind (2.4). Its own turn (new
+  messages and reply) is kept aside for at most two minutes (an orphan): if the response it continues
+  is recorded in that time (an edge that records calls out of order), it is joined to its thread and the
+  next turn is judged; otherwise the thread's later turns are `unknown` too, until the client starts a
+  new thread. Orphans take at most a sixteenth of the byte budget and are dropped before any thread.
+  On the proxy a continue request waits for its previous response only when that response's stream
+  has ended for the client and is still being recorded; the LiteLLM callback holds a continue for no
+  other call. Neither waits for another conversation.
 - The request goes upstream unchanged, create and continue alike: Prefixwise never rewrites a thread
   request into a full one, adds no field (so the provider's own miss reason is not asked for) and
   applies no fix. A create request's fields and markers are kept by the thread for every later turn,
@@ -185,8 +192,8 @@ Walk the blocks in prefix order: the tools and system section first (in the orde
 renders them), then the conversation in the order it was sent. The previous turn's conversation
 must be an unchanged prefix of this one's: blocks appended after it are new content, never a change.
 **The first block that differs is where the cache stopped matching, and which hash differs names
-the cause** (a message thread's reply that the edge rebuilt from a response differs only when its
-canonical or masked hash does, 1.1):
+the cause** (a message thread's reply that the edge rebuilt from a response is compared by its
+rendered hash, 1.1):
 
 | First difference | Cause | Waste? | Why it is proof |
 |---|---|---|---|
