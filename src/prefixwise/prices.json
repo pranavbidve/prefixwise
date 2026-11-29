@@ -1,5 +1,5 @@
 {
-  "as_of": "2026-11-28",
+  "as_of": "2026-11-29",
   "currency": "USD",
   "unit": "per 1M tokens",
   "note": "Only rates read from a provider's own pricing page (OpenAI's read by Muse in a browser, since Claude's environment cannot reach it). Each row's source says whether its API model id was confirmed. Anthropic's rows were checked against its page again on 2026-11-26; OpenAI's are as read on 2026-11-07. priced_since: the date a model got its own row; before it, the model was priced at a related model's rate. Batch and fast-mode multipliers are not modelled; Bedrock's regional and GovCloud prices are (regional_premium_note). Override or extend with your own file: PREFIXWISE_PRICES=/path/prices.json or --prices.",
@@ -81,34 +81,58 @@
     },
     "gpt-5.6-sol": {
       "provider": "openai",
-      "source": "https://developers.openai.com/api/docs/pricing (read by Muse 2026-11-07: Flagship, standard speed, short context)",
+      "source": "https://developers.openai.com/api/docs/pricing (read 2026-11-29: standard speed; short context up to 272K input tokens, long context above)",
       "input": 4.0,
       "cache_read": 0.4,
       "cache_write": 5.0,
       "cache_write_12h": 10.0,
       "output": 20.0,
       "valid_until": "2026-11-30",
-      "note": "Promotional price, available until November 30, 2026 (per the page); unpriced after. cache_write = the 30-minute write price (the default retention); cache_write_12h recorded, not yet applied"
+      "note": "Promotional price, available until November 30, 2026 (per the page); unpriced after. cache_write = the 30-minute write price (the default retention); cache_write_12h recorded, not yet applied",
+      "long_prompt": {
+        "above_prompt_tokens": 272000,
+        "input": 8.0,
+        "cache_read": 0.8,
+        "cache_write": 10.0,
+        "cache_write_12h": 20.0,
+        "output": 30.0
+      }
     },
     "gpt-5.6-terra": {
       "provider": "openai",
-      "source": "https://developers.openai.com/api/docs/pricing (read by Muse 2026-11-07: Flagship, standard speed, short context)",
+      "source": "https://developers.openai.com/api/docs/pricing (read 2026-11-29: standard speed; short context up to 272K input tokens, long context above)",
       "input": 2.0,
       "cache_read": 0.2,
       "cache_write": 2.5,
       "cache_write_12h": 5.0,
       "output": 12.0,
-      "note": "cache_write = the 30-minute write price (the default retention); cache_write_12h recorded, not yet applied"
+      "note": "cache_write = the 30-minute write price (the default retention); cache_write_12h recorded, not yet applied",
+      "long_prompt": {
+        "above_prompt_tokens": 272000,
+        "input": 4.0,
+        "cache_read": 0.4,
+        "cache_write": 5.0,
+        "cache_write_12h": 10.0,
+        "output": 18.0
+      }
     },
     "gpt-5.6-luna": {
       "provider": "openai",
-      "source": "https://developers.openai.com/api/docs/pricing (read by Muse 2026-11-07: Flagship, standard speed, short context)",
+      "source": "https://developers.openai.com/api/docs/pricing (read 2026-11-29: standard speed; short context up to 272K input tokens, long context above)",
       "input": 0.2,
       "cache_read": 0.02,
       "cache_write": 0.25,
       "cache_write_12h": 0.5,
       "output": 1.2,
-      "note": "cache_write = the 30-minute write price (the default retention); cache_write_12h recorded, not yet applied"
+      "note": "cache_write = the 30-minute write price (the default retention); cache_write_12h recorded, not yet applied",
+      "long_prompt": {
+        "above_prompt_tokens": 272000,
+        "input": 0.4,
+        "cache_read": 0.04,
+        "cache_write": 0.5,
+        "cache_write_12h": 1.0,
+        "output": 1.8
+      }
     },
     "claude-mythos-5-2": {
       "provider": "anthropic",
@@ -278,6 +302,139 @@
       "output": 75.0,
       "priced_since": "2026-11-28",
       "note": "one price on every Bedrock endpoint (AWS price list, 2026-11-23)"
+    },
+    "gpt-6.2-astra": {
+      "provider": "openai",
+      "source": "https://developers.openai.com/api/docs/pricing (read 2026-11-29: standard speed; short context up to 272K input tokens, long context above)",
+      "input": 8.0,
+      "cache_read": 0.4,
+      "cache_write": 10.0,
+      "cache_write_12h": 20.0,
+      "output": 40.0,
+      "long_prompt": {
+        "above_prompt_tokens": 272000,
+        "input": 16.0,
+        "cache_read": 0.8,
+        "cache_write": 20.0,
+        "cache_write_12h": 40.0,
+        "output": 60.0
+      },
+      "priced_since": "2026-11-29",
+      "note": "cache_write = the 30-minute write price (the default retention); cache_write_12h recorded, not yet applied. Regional processing (data residency) endpoints cost 10% more for models released on or after 2026-03-05; not modelled."
+    },
+    "gpt-6.2-sol": {
+      "provider": "openai",
+      "source": "https://developers.openai.com/api/docs/pricing (read 2026-11-29: standard speed; short context up to 272K input tokens, long context above)",
+      "input": 2.0,
+      "cache_read": 0.1,
+      "cache_write": 2.5,
+      "cache_write_12h": 5.0,
+      "output": 10.0,
+      "long_prompt": {
+        "above_prompt_tokens": 272000,
+        "input": 4.0,
+        "cache_read": 0.2,
+        "cache_write": 5.0,
+        "cache_write_12h": 10.0,
+        "output": 15.0
+      },
+      "priced_since": "2026-11-29",
+      "note": "cache_write = the 30-minute write price (the default retention); cache_write_12h recorded, not yet applied. Regional processing (data residency) endpoints cost 10% more for models released on or after 2026-03-05; not modelled."
+    },
+    "gpt-6-astra": {
+      "provider": "openai",
+      "source": "https://developers.openai.com/api/docs/pricing (read 2026-11-29: standard speed; short context up to 272K input tokens, long context above)",
+      "input": 10.0,
+      "cache_read": 1.0,
+      "cache_write": 12.5,
+      "cache_write_12h": 25.0,
+      "output": 50.0,
+      "long_prompt": {
+        "above_prompt_tokens": 272000,
+        "input": 20.0,
+        "cache_read": 2.0,
+        "cache_write": 25.0,
+        "cache_write_12h": 50.0,
+        "output": 75.0
+      },
+      "priced_since": "2026-11-29",
+      "note": "cache_write = the 30-minute write price (the default retention); cache_write_12h recorded, not yet applied. Regional processing (data residency) endpoints cost 10% more for models released on or after 2026-03-05; not modelled."
+    },
+    "gpt-6.1-sol": {
+      "provider": "openai",
+      "source": "https://developers.openai.com/api/docs/pricing (read 2026-11-29: standard speed; short context up to 272K input tokens, long context above)",
+      "input": 2.0,
+      "cache_read": 0.1,
+      "cache_write": 2.5,
+      "cache_write_12h": 5.0,
+      "output": 10.0,
+      "long_prompt": {
+        "above_prompt_tokens": 272000,
+        "input": 4.0,
+        "cache_read": 0.2,
+        "cache_write": 5.0,
+        "cache_write_12h": 10.0,
+        "output": 15.0
+      },
+      "priced_since": "2026-11-29",
+      "note": "cache_write = the 30-minute write price (the default retention); cache_write_12h recorded, not yet applied. Regional processing (data residency) endpoints cost 10% more for models released on or after 2026-03-05; not modelled."
+    },
+    "gpt-6.1-terra": {
+      "provider": "openai",
+      "source": "https://developers.openai.com/api/docs/pricing (read 2026-11-29: standard speed; short context up to 272K input tokens, long context above)",
+      "input": 1.0,
+      "cache_read": 0.05,
+      "cache_write": 1.25,
+      "cache_write_12h": 2.5,
+      "output": 5.0,
+      "long_prompt": {
+        "above_prompt_tokens": 272000,
+        "input": 2.0,
+        "cache_read": 0.1,
+        "cache_write": 2.5,
+        "cache_write_12h": 5.0,
+        "output": 7.5
+      },
+      "priced_since": "2026-11-29",
+      "note": "cache_write = the 30-minute write price (the default retention); cache_write_12h recorded, not yet applied. Regional processing (data residency) endpoints cost 10% more for models released on or after 2026-03-05; not modelled."
+    },
+    "gpt-6-luna": {
+      "provider": "openai",
+      "source": "https://developers.openai.com/api/docs/pricing (read 2026-11-29: standard speed; short context up to 272K input tokens, long context above)",
+      "input": 0.1,
+      "cache_read": 0.01,
+      "cache_write": 0.125,
+      "cache_write_12h": 0.25,
+      "output": 0.5,
+      "long_prompt": {
+        "above_prompt_tokens": 272000,
+        "input": 0.2,
+        "cache_read": 0.02,
+        "cache_write": 0.25,
+        "cache_write_12h": 0.5,
+        "output": 0.75
+      },
+      "priced_since": "2026-11-29",
+      "note": "cache_write = the 30-minute write price (the default retention); cache_write_12h recorded, not yet applied. Regional processing (data residency) endpoints cost 10% more for models released on or after 2026-03-05; not modelled."
+    },
+    "gpt-6-sol": {
+      "provider": "openai",
+      "source": "https://developers.openai.com/api/docs/pricing (read 2026-11-29: standard speed; short context up to 272K input tokens, long context above)",
+      "input": 2.0,
+      "cache_read": 0.2,
+      "cache_write": 2.5,
+      "cache_write_12h": 5.0,
+      "output": 10.0,
+      "long_prompt": {
+        "above_prompt_tokens": 272000,
+        "input": 4.0,
+        "cache_read": 0.4,
+        "cache_write": 5.0,
+        "cache_write_12h": 10.0,
+        "output": 15.0
+      },
+      "priced_since": "2026-11-29",
+      "note": "cache_write = the 30-minute write price (the default retention); cache_write_12h recorded, not yet applied. Regional processing (data residency) endpoints cost 10% more for models released on or after 2026-03-05; not modelled."
     }
   },
   "regional_premium_note": "regional_premium and govcloud_premium: on Amazon Bedrock, a geographic cross-region profile (us., eu., jp., au., apac., ca., ap.) or an in-region call (no prefix) costs regional_premium times the global endpoint (global.), and GovCloud (us-gov., or the aws-us-gov partition) govcloud_premium times, on every rate. Read from the AWS price list (https://pricing.us-east-1.amazonaws.com/offers/v1.0/aws/AmazonBedrockFoundationModels/current/index.json, published 2026-11-23, read 2026-11-28): 1.1x and 1.2x for Claude 4.5 and later; Claude Opus 4.1 and older have one price everywhere. Applied to Bedrock Claude ids only. Not modelled: Google Cloud's regional endpoints (1.1x; the model id does not say which endpoint was used), inference_geo on Anthropic's API, and Bedrock's regional prices for OpenAI models."

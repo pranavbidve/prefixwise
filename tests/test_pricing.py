@@ -13,7 +13,7 @@ T = PriceTable.load()
 
 
 def test_builtin_table_is_dated_and_sourced():
-    assert T.as_of == "2026-11-28"
+    assert T.as_of == "2026-11-29"
     official = {"anthropic": "platform.claude.com", "openai": "developers.openai.com"}
     for name, r in T.models.items():
         assert official[r["provider"]] in r["source"], name  # official pages only
@@ -89,7 +89,7 @@ def test_proxy_records_cost_and_report_shows_dollars(tmp_path, capsys):
             "system": [{"type": "text", "text": "x", "cache_control": {"type": "ephemeral"}}]}
     proxy.handle("anthropic", dict(body))
     _, entry = proxy.handle("anthropic", dict(body))
-    assert entry.cost is not None and entry.cost > 0 and entry.price_as_of == "2026-11-28"
+    assert entry.cost is not None and entry.cost > 0 and entry.price_as_of == "2026-11-29"
     proxy.handle("openai", {"model": "gpt-5.6", "session_id": "o", "messages": []})  # unpriced
     main(["report", "--ledger", path])
     out = capsys.readouterr().out
@@ -368,3 +368,27 @@ def test_a_regional_invoke_model_call_is_stored_at_the_regional_price():
         with rec.ledger.reader() as conn:
             costs[model.split(".")[0]] = conn.execute("SELECT cost FROM entries").fetchone()[0]
     assert costs["us"] == pytest.approx(costs["global"] * 1.1)
+
+
+def test_openai_gpt6_family_and_the_long_context_tier():
+    """OpenAI's pricing page (read 2026-11-29), standard speed: short context up to 272K input
+    tokens, long context above, every rate higher there."""
+    want = {"gpt-6.2-astra": (8.0, 40.0, 0.40, 10.0), "gpt-6.2-sol": (2.0, 10.0, 0.10, 2.5),
+            "gpt-6-astra": (10.0, 50.0, 1.0, 12.5), "gpt-6.1-sol": (2.0, 10.0, 0.10, 2.5),
+            "gpt-6.1-terra": (1.0, 5.0, 0.05, 1.25), "gpt-6-luna": (0.10, 0.50, 0.01, 0.125),
+            "gpt-6-sol": (2.0, 10.0, 0.20, 2.5)}
+    for model, (inp, out, read, write) in want.items():
+        r = T.rates_for(model)
+        assert (r["input"], r["output"], r["cache_read"], r["cache_write"]) == (inp, out, read, write), model
+        assert r["provider"] == "openai" and "developers.openai.com" in r["source"]
+    # the long-context tier: above 272,000 prompt tokens, every rate changes
+    usage = {"prompt_tokens": 300_000, "completion_tokens": 1_000, "prompt_tokens_details": {"cached_tokens": 200_000}}
+    expected = (100_000 * 4.0 + 200_000 * 0.20 + 1_000 * 15.0) / 1e6
+    assert T.request_cost("gpt-6.2-sol", "openai", usage) == pytest.approx(expected)
+    short = {"prompt_tokens": 272_000, "completion_tokens": 1_000, "prompt_tokens_details": {"cached_tokens": 200_000}}
+    assert T.request_cost("gpt-6.2-sol", "openai", short) == pytest.approx((72_000 * 2.0 + 200_000 * 0.10 + 1_000 * 10.0) / 1e6)
+    # GPT-5.6 has the tier too now (it was priced at the short-context rate above 272K)
+    assert T.models["gpt-5.6-terra"]["long_prompt"] == {"above_prompt_tokens": 272000, "input": 4.0, "cache_read": 0.4,
+                                                        "cache_write": 5.0, "cache_write_12h": 10.0, "output": 18.0}
+    # one model is not another's dated snapshot: gpt-6-sol and gpt-6.1-sol are separate rows
+    assert T.resolve("gpt-6-sol")[0] == "gpt-6-sol" and T.resolve("gpt-6.1-sol")[0] == "gpt-6.1-sol"
