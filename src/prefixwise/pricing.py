@@ -661,6 +661,16 @@ def azure_substitution_warning(deployment, answered, declared, priced: bool = Tr
     return head + f"taken as the declared model {declared!r}, of the same family, which has no rate today: not priced"
 
 
+def azure_misnamed_warning(deployment, named, declared, priced: bool = True) -> str:
+    """A response that echoes a deployment named exactly like one row of the table (`named`) while the
+    deployment is declared as another (#209): priced as declared (`azure_priced_as`, 1), and this says
+    once per deployment that the declaration is likely a mistake. priced=False: the declared model's row
+    has no rate today, so the request is not priced."""
+    how = "priced as declared" if priced else "taken as declared, which has no rate today: not priced"
+    return (f"prefixwise: {AZURE_SETTING}: deployment {str(deployment)!r} is named like the model {named!r} but "
+            f"declared as {declared!r}; {how}. If the deployment runs {named!r}, correct the declaration.")
+
+
 def azure_declared(deployments: dict, deployment: str | None) -> tuple[str, str | None] | None:
     """(zone, model or None) a deployment is declared with (the `*` entry for one not named), or None:
     undeclared, and priced at the Global rate."""
@@ -677,12 +687,16 @@ def azure_echoes(answered, deployment) -> bool:
 
 def azure_priced_as(asked: str | None, answered: str | None, zone: str | None, azure_model: str | None,
                     prices: "PriceTable | None", provider: str | None,
-                    deployment: str | None = None) -> tuple[str | None, bool, bool]:
+                    deployment: str | None = None) -> tuple[str | None, bool, bool, str | None]:
     """(the id an Azure request is priced by, azure/<zone>/<model id>; whether a declared model was passed
     over for a different model the response names; whether the declared model was priced in place of a
-    response of its family that has no row, 3 below). In this order:
+    response of its family that has no row, 3 below; the row the deployment's name is, when 1 priced the
+    declared model of another row). In this order:
     1. the response names the deployment itself (`azure_echoes`, `deployment` being the deployment as
-       sent): the declared model, when one is;
+       sent): the declared model, when one is. When that name is itself a row of the table (`row_of`:
+       exact, dated or cloud id) other than the declared model's, the fourth value is that row, so the
+       caller can warn once per deployment that the declaration is likely a mistake
+       (`azure_misnamed_warning`, #209); the price stays the declared one;
     2. the response names a model the table has a row for (exact, dated or cloud id): that row, and
        unpriced when the row has no rate today (a promotion that ended);
     3. it names a model of a family the table lists but has no row for: the declared model's price, when
@@ -703,7 +717,12 @@ def azure_priced_as(asked: str | None, answered: str | None, zone: str | None, a
     if row is not None and provider is not None and row.get("provider") not in (None, provider):
         azure_model = None  # another provider's rates: never priced on this request
     passed_over = substituted = False
+    misnamed = None
     if azure_model and azure_echoes(model, deployment):
+        if prices is not None:
+            named = prices.row_of(str(model).strip().lower())[0]
+            if named is not None and named != prices.row_of(azure_model)[0]:
+                misnamed = named  # named like one model, declared as another (#209)
         model = azure_model
     elif azure_model and (not model or (prices is not None and prices.resolve(model, date.min)[0] is None)):
         model = azure_model
@@ -715,7 +734,7 @@ def azure_priced_as(asked: str | None, answered: str | None, zone: str | None, a
             model, substituted = azure_model, True
         else:
             passed_over = prices.resolve(model, date.min)[0] != declared_key
-    return (f"azure/{zone}/{model}" if model else None), passed_over, substituted
+    return (f"azure/{zone}/{model}" if model else None), passed_over, substituted, misnamed
 
 
 def priced_as(asked: str | None, answered: str | None, location: str | None = None, *,
