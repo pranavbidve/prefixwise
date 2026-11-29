@@ -113,24 +113,37 @@ def _int(v) -> int:
 
 def _openai_details(details: dict, usage: dict) -> dict:
     """An OpenAI-format call's prompt-token details, as the provider reported them through LiteLLM: the
-    cached tokens, and the tokens written to the cache when it gives a count. LiteLLM (1.108) puts
-    OpenAI's write count in prompt_tokens_details.cache_write_tokens on Chat Completions and on the
-    Responses API alike, mirrored as cache_creation_tokens; without it the writes were priced as
-    uncached input. It keeps a chat completion's cache_write_tokens_details (the 12-hour split) when one
-    is sent, and drops the Responses API's when it converts that usage, so those writes are priced at
-    the 30-minute rate (`pricing.breakdown`)."""
+    cached tokens, and the tokens written to the cache when it gives a count, with their 12-hour split
+    when LiteLLM passes one on. LiteLLM (1.108 and 1.111) puts the write count in
+    prompt_tokens_details.cache_write_tokens on Chat Completions and on the Responses API alike, mirrored
+    as cache_creation_tokens; without it the writes were priced as uncached input. This holds for every
+    provider on this route, not only OpenAI. The split comes in one of two shapes:
+    - a chat completion's cache_write_tokens_details (ttl_30m_tokens, ttl_12h_tokens), kept as sent
+      when a server sends one;
+    - from LiteLLM 1.111, the Responses API's split, converted to cache_creation_token_details
+      (ephemeral_30m_input_tokens, ephemeral_12h_input_tokens; responses/utils.py, _cache_write_lifetimes).
+    LiteLLM 1.108 drops the Responses API's split, so there those writes are priced at the 30-minute
+    rate (`pricing.breakdown`). Either shape is recorded as OpenAI's own cache_write_tokens_details."""
     out = {"cached_tokens": _int(details.get("cached_tokens") or usage.get("cached_tokens"))}
     write = details.get("cache_write_tokens")
     if write is None:
         write = details.get("cache_creation_tokens")
     if write is not None:
         out["cache_write_tokens"] = _int(write)
-        split = details.get("cache_write_tokens_details")
-        split = split if isinstance(split, dict) else _dump(split) if split is not None else {}
+        split = _as_dict(details.get("cache_write_tokens_details"))
         kept = {k: _int(split[k]) for k in ("ttl_30m_tokens", "ttl_12h_tokens") if split.get(k) is not None}
+        if not kept:  # LiteLLM 1.111's shape. Its 5m and 1h keys are Anthropic's lifetimes, not OpenAI's: left out.
+            lifetimes = _as_dict(details.get("cache_creation_token_details"))
+            kept = {ttl: _int(lifetimes[key]) for ttl, key in (("ttl_30m_tokens", "ephemeral_30m_input_tokens"),
+                                                               ("ttl_12h_tokens", "ephemeral_12h_input_tokens"))
+                    if lifetimes.get(key) is not None}
         if kept:
             out["cache_write_tokens_details"] = kept
     return out
+
+
+def _as_dict(value) -> dict:
+    return value if isinstance(value, dict) else _dump(value) if value is not None else {}
 
 
 def _eval_labels(kwargs) -> dict:

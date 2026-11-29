@@ -19,10 +19,11 @@ Two examples from the issue, recomputed here from prices.json (USD per 1M tokens
 
 Where the 12-hour split is: OpenAI's Responses API usage, input_tokens_details.cache_write_tokens_details
 .ttl_12h_tokens (and .ttl_30m_tokens), as the openai SDK (3.46) types it. Its Chat Completions usage has
-prompt_tokens_details.cache_write_tokens and no split. LiteLLM (1.108) puts the write count in
-prompt_tokens_details.cache_write_tokens (and its mirror cache_creation_tokens) on both routes, keeps a
-chat completion's cache_write_tokens_details if one is sent, and drops a Responses API split when it
-converts that usage to its own.
+prompt_tokens_details.cache_write_tokens and no split. LiteLLM (1.108 and 1.111) puts the write count in
+prompt_tokens_details.cache_write_tokens (and its mirror cache_creation_tokens) on both routes, and keeps a
+chat completion's cache_write_tokens_details if one is sent. When it converts the Responses API's usage to
+its own, 1.108 drops the split, and 1.111 passes it on as prompt_tokens_details.cache_creation_token_details
+(ephemeral_30m_input_tokens, ephemeral_12h_input_tokens).
 """
 
 import asyncio
@@ -155,6 +156,39 @@ def test_a_price_file_s_12_hour_rate_is_checked_like_the_others(tmp_path):
                                                         "cache_write_12h": -1, "output": 10.0}}}))
     with pytest.raises(ValueError, match="cache_write_12h must be a non-negative number"):
         PriceTable.load(str(prices))
+    # and inside the long-prompt tier, with every other rate there
+    for field, bad in (("cache_write_12h", "oops"), ("cache_write", -2), ("input", "4.0")):
+        prices.write_text(json.dumps({"models": {"my-gpt": {
+            "input": 2.0, "cache_read": 0.2, "cache_write": 2.5, "output": 10.0,
+            "long_prompt": {"above_prompt_tokens": 272_000, "input": 4.0, "cache_read": 0.4, "cache_write": 5.0,
+                            "output": 15.0, field: bad}}}}))
+        with pytest.raises(ValueError, match=rf"my-gpt\.long_prompt\.{field} must be a non-negative number"):
+            PriceTable.load(str(prices))
+
+
+def test_a_12_hour_rate_of_input_is_accepted_as_the_30_minute_one_is(tmp_path):
+    # "input": writes billed at the input rate, an explicit choice, on either write rate and in either tier
+    prices = tmp_path / "prices.json"
+    prices.write_text(json.dumps({"models": {"my-gpt": {
+        "input": 2.0, "cache_read": 0.2, "cache_write": "input", "cache_write_12h": "input", "output": 10.0,
+        "long_prompt": {"above_prompt_tokens": 272_000, "input": 4.0, "cache_read": 0.4, "cache_write": "input",
+                        "cache_write_12h": "input", "output": 15.0}}}}))
+    table = PriceTable.load(str(prices))
+    short = {"input_tokens": 100_000, "output_tokens": 500,
+             "input_tokens_details": {"cached_tokens": 40_000, "cache_write_tokens": 50_000,
+                                      "cache_write_tokens_details": SPLIT}}
+    # every write at the input rate: 60,000 x 2.00 + 40,000 x 0.20 + 500 x 10.00
+    assert table.request_cost("my-gpt", "openai", short) == pytest.approx((60_000 * 2.00 + 40_000 * 0.20 + 500 * 10.00) / 1e6)
+    assert table.request_cost("my-gpt", "openai", RESP_12H) == \
+        pytest.approx((160_000 * 4.00 + 140_000 * 0.40 + 1_800 * 15.00) / 1e6)
+
+
+def test_a_negative_12_hour_count_is_taken_as_none():
+    odd = json.loads(json.dumps(RESP_12H))
+    odd["input_tokens_details"]["cache_write_tokens_details"] = {"ttl_30m_tokens": 50_000, "ttl_12h_tokens": -30_000}
+    b = breakdown("openai", odd)
+    assert (b.cache_write, b.cache_write_12h, b.writes) == (50_000, 0, 50_000)
+    assert T.request_cost(TTL_MODEL, "openai", odd) == pytest.approx(TTL_WRONG)  # all 50,000 at the 30-minute rate
 
 
 def test_in_an_azure_data_zone_the_12_hour_write_is_scaled_too():
@@ -310,6 +344,39 @@ def test_through_the_proxy(stream):
     assert rows[1] == (pytest.approx(WRITES_RIGHT), pytest.approx(0.25), 50_000)
 
 
+def test_a_turn_s_12_hour_writes_count_in_what_it_left_in_the_cache():
+    """What a turn wrote is every write, 12-hour ones included: 50,000, not the 20,000 kept 30 minutes.
+    The next turn edits an earlier message and reads nothing. Its avoidable tokens are capped at what the
+    first turn left (140,000 read + 50,000 written: the collector's snapshot, `cache_written`), and the
+    first turn's write it left unread is all 50,000 (the proxy's facts, `cache_write`)."""
+    p = PrefixwiseProxy(mock=False, upstream_url="http://unused.invalid", ledger_path=":memory:", engine="",
+                        kv_events="", fixes=(), otel="", collector_url="")
+    replies = [_chat_reply(TTL_MODEL, CHAT_12H),
+               _chat_reply(TTL_MODEL, {"prompt_tokens": 300_000, "completion_tokens": 10,
+                                       "prompt_tokens_details": {"cached_tokens": 0, "cache_write_tokens": 0}})]
+    p._forward = lambda *a, **k: (200, replies.pop(0))
+    history = [{"role": "user", "content": "first question " * 50}, {"role": "assistant", "content": "answer " * 50},
+               {"role": "user", "content": "second " * 50}, {"role": "assistant", "content": "more " * 50},
+               {"role": "user", "content": "third " * 50}]
+    edited = history[:2] + [{"role": "user", "content": "second, edited " * 50}] + history[3:]
+    entries = [p.handle("openai", {"model": TTL_MODEL, "messages": [{"role": "system", "content": SYSTEM}] + h},
+                        {"x-prefixwise-session-id": "held"})[1] for h in (history, edited)]
+    p.close()
+    assert [e.cause for e in entries] == ["first_write", "history_edit"]
+    assert entries[0].cache_write_tokens == 50_000
+    assert entries[1].avoidable_tokens == 140_000 + 50_000
+    assert entries[1].unread_write_tokens == 50_000
+    # (priced at the 30-minute surcharge: the 12-hour split is not carried to it; >272K, 5.00 - 4.00)
+    assert entries[1].unread_write_cost == pytest.approx(50_000 * (5.00 - 4.00) / 1e6)
+
+
+def test_explain_counts_a_turn_s_12_hour_writes_as_written():
+    from prefixwise.explain import Turn, _snapshot
+    from prefixwise.fingerprint import Fingerprinter
+    body = {"model": TTL_MODEL, "instructions": SYSTEM, "input": "hi"}
+    assert _snapshot(Turn(body=body, usage=RESP_12H), "openai", Fingerprinter()).cache_written == 50_000
+
+
 def test_an_imported_gateway_log_prices_the_12_hour_write(tmp_path):
     log = tmp_path / "gateway.jsonl"
     log.write_text(json.dumps({"start_time": 1_762_900_000, "end_time": 1_762_900_002,
@@ -386,6 +453,14 @@ async def _settled(ledger, timeout=10.0):
         await asyncio.sleep(0.02)
 
 
+def _skip_without_litellm_proxy_package():
+    # From LiteLLM 1.111, a streamed Messages API call to the Responses API goes through LiteLLM's proxy
+    # package (responses_adapters/streaming_iterator.py imports pass_through_endpoints/success_handler),
+    # which needs fastapi and orjson, dependencies of neither litellm nor `.[dev]`. Without them LiteLLM's
+    # own call fails before anything reaches the callback. Importing that module checks the whole chain.
+    pytest.importorskip("litellm.proxy.pass_through_endpoints.success_handler")
+
+
 def _fresh(cb):
     from prefixwise.sdk import Recorder
     cb.recorder = Recorder(":memory:")
@@ -435,9 +510,7 @@ def test_litellm_chat_completion_keeps_a_12_hour_split_when_one_is_sent(litellm_
 @pytest.mark.parametrize("stream", [False, True], ids=["json", "stream"])
 def test_litellm_messages_api_to_the_responses_api_keeps_openai_s_cache_writes(litellm_cb, stream):
     if stream:
-        # From LiteLLM 1.111, this stream goes through its proxy package, which imports fastapi (not a
-        # dependency of litellm or of `.[dev]`); as with the streamed Messages API test in test_litellm_callback.
-        pytest.importorskip("fastapi")
+        _skip_without_litellm_proxy_package()
     litellm, cb = litellm_cb
     rec = _fresh(cb)
     up = Upstream(responses=RESP_WRITES)
@@ -460,22 +533,88 @@ def test_litellm_messages_api_to_the_responses_api_keeps_openai_s_cache_writes(l
     assert rows == [(pytest.approx(WRITES_RIGHT), pytest.approx(0.25), 50_000)]
 
 
-def test_litellm_messages_api_to_the_responses_api_has_no_12_hour_split_to_keep(litellm_cb):
-    # LiteLLM 1.108 drops input_tokens_details.cache_write_tokens_details when it converts the Responses
-    # API's usage, so the callback sees 50,000 written and no split: priced at the 30-minute rate (0.773).
-    # If LiteLLM starts passing the split on, this fails: then expect TTL_RIGHT here.
+def _litellm_passes_the_responses_split() -> bool:
+    """Whether the installed LiteLLM keeps the Responses API's 12-hour split when it converts that usage
+    to its own, in either shape the callback reads (1.111 does, as cache_creation_token_details; 1.108
+    drops it)."""
+    from litellm.responses.utils import ResponseAPILoggingUtils
+    usage = ResponseAPILoggingUtils.transform_response_api_usage_to_chat_usage(json.loads(json.dumps(RESP_12H)))
+    details = usage.model_dump().get("prompt_tokens_details") or {}
+    return bool((details.get("cache_write_tokens_details") or {}).get("ttl_12h_tokens")
+                or (details.get("cache_creation_token_details") or {}).get("ephemeral_12h_input_tokens"))
+
+
+@pytest.mark.parametrize("stream", [False, True], ids=["json", "stream"])
+def test_litellm_messages_api_to_the_responses_api_prices_the_split_where_litellm_passes_it(litellm_cb, stream):
+    if stream:
+        _skip_without_litellm_proxy_package()
     litellm, cb = litellm_cb
     rec = _fresh(cb)
     up = Upstream(responses=RESP_12H)
 
     async def go():
-        await litellm.anthropic_messages(model=f"openai/{TTL_MODEL}", api_base=up.url + "/v1", api_key="sk-test",
-                                         system=SYSTEM, max_tokens=20, messages=[{"role": "user", "content": "hi"}],
-                                         metadata={"user_id": "lm12"})
+        r = await litellm.anthropic_messages(model=f"openai/{TTL_MODEL}", api_base=up.url + "/v1",
+                                             api_key="sk-test", system=SYSTEM, max_tokens=20, stream=stream,
+                                             messages=[{"role": "user", "content": "hi"}],
+                                             metadata={"user_id": "lm12"})
+        if stream:
+            async for _ in r:
+                pass
         await _settled(rec.ledger)
     try:
         asyncio.run(go())
         rows = _costs(rec.ledger, 1)
     finally:
         up.server.shutdown()
-    assert rows == [(pytest.approx(TTL_WRONG), pytest.approx(0.25), 50_000)]
+    if _litellm_passes_the_responses_split():
+        # LiteLLM 1.111 on: the split reaches the callback, and the 30,000 kept 12 hours are priced at 10.00
+        assert rows == [(pytest.approx(TTL_RIGHT), pytest.approx(0.40), 50_000)]
+    else:
+        # LiteLLM 1.108 drops the split: the callback sees 50,000 written and no split, so all of them are
+        # priced at the 30-minute rate (0.773, not 0.923)
+        assert rows == [(pytest.approx(TTL_WRONG), pytest.approx(0.25), 50_000)]
+
+
+def test_another_provider_s_write_count_is_kept_and_a_row_without_a_write_rate_leaves_it_unpriced(tmp_path):
+    # Every provider on LiteLLM's chat route, not only OpenAI: a Moonshot (kimi-k2) usage with writes, as
+    # LiteLLM reports it. Its writes are recorded; a price row with no cache_write rate cannot price them,
+    # so the call is unpriced (it was priced with the writes charged as input).
+    from prefixwise.litellm_callback import _openai_details
+    details = {"cached_tokens": 1_000, "cache_write_tokens": 2_000, "cache_creation_tokens": 2_000}
+    shaped = {"prompt_tokens": 5_000, "completion_tokens": 10, "prompt_tokens_details": _openai_details(details, {})}
+    assert shaped["prompt_tokens_details"] == {"cached_tokens": 1_000, "cache_write_tokens": 2_000}
+    prices = tmp_path / "prices.json"
+    prices.write_text(json.dumps({"models": {"kimi-k2": {"input": 0.6, "cache_read": 0.15, "output": 2.5}}}))
+    table = PriceTable.load(str(prices))
+    assert table.request_cost("kimi-k2", "openai", shaped) is None
+    old = {"prompt_tokens": 5_000, "completion_tokens": 10, "prompt_tokens_details": {"cached_tokens": 1_000}}
+    assert table.request_cost("kimi-k2", "openai", old) == pytest.approx((4_000 * 0.6 + 1_000 * 0.15 + 10 * 2.5) / 1e6)
+
+
+def test_both_shapes_litellm_gives_the_split_in_are_recorded_as_openai_s():
+    from prefixwise.litellm_callback import _openai_details
+    want = {"cached_tokens": 140_000, "cache_write_tokens": 50_000,
+            "cache_write_tokens_details": {"ttl_30m_tokens": 20_000, "ttl_12h_tokens": 30_000}}
+    # a chat completion's own split, kept by LiteLLM as sent
+    chat = {"cached_tokens": 140_000, "cache_write_tokens": 50_000, "cache_creation_tokens": 50_000,
+            "cache_write_tokens_details": {"ttl_30m_tokens": 20_000, "ttl_12h_tokens": 30_000}}
+    assert _openai_details(chat, {}) == want
+    # LiteLLM 1.111's conversion of the Responses API's split (its 5m and 1h keys null)
+    converted = {"cached_tokens": 140_000, "cache_write_tokens": 50_000, "cache_creation_tokens": 50_000,
+                 "cache_creation_token_details": {"ephemeral_5m_input_tokens": None, "ephemeral_30m_input_tokens": 20_000,
+                                                  "ephemeral_1h_input_tokens": None, "ephemeral_12h_input_tokens": 30_000}}
+    assert _openai_details(converted, {}) == want
+    # both present: OpenAI's own wins
+    both = {**converted, "cache_write_tokens_details": {"ttl_30m_tokens": 50_000, "ttl_12h_tokens": 0}}
+    assert _openai_details(both, {})["cache_write_tokens_details"] == {"ttl_30m_tokens": 50_000, "ttl_12h_tokens": 0}
+    # Anthropic's lifetimes in that object are not OpenAI's: no split recorded
+    anthropic = {"cached_tokens": 0, "cache_write_tokens": 50_000,
+                 "cache_creation_token_details": {"ephemeral_5m_input_tokens": 50_000, "ephemeral_1h_input_tokens": 0}}
+    assert _openai_details(anthropic, {}) == {"cached_tokens": 0, "cache_write_tokens": 50_000}
+    # LiteLLM 1.108's conversion: the count, no split
+    assert _openai_details({"cached_tokens": 140_000, "cache_write_tokens": 50_000}, {}) == \
+        {"cached_tokens": 140_000, "cache_write_tokens": 50_000}
+    # and what the callback records is priced at 0.923
+    assert T.request_cost(TTL_MODEL, "openai", {"input_tokens": 300_000, "output_tokens": 1_800,
+                                                "input_tokens_details": _openai_details(converted, {})}) == \
+        pytest.approx(TTL_RIGHT)

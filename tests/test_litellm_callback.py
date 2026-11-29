@@ -1070,7 +1070,11 @@ def test_another_model_through_litellms_messages_api_is_recorded_as_sent(base, c
 
 
 def test_a_streamed_messages_api_call_is_recorded(base, cb, bodies):
-    pytest.importorskip("backoff")  # LiteLLM's Messages API streams through its proxy package
+    # LiteLLM's Messages API streams through its proxy package: backoff, and from LiteLLM 1.111 fastapi and
+    # orjson too (pass_through_endpoints/success_handler imports the proxy's auth utilities), none of them a
+    # dependency of litellm or of `.[dev]`. Importing that module checks the whole chain.
+    pytest.importorskip("backoff")
+    pytest.importorskip("litellm.proxy.pass_through_endpoints.success_handler")
     asyncio.run(_messages(base, "msgs-stream", 2, stream=True))
     out = rows(cb, 2)
     assert [(r[0], r[1], r[4]) for r in out] == [("anthropic", "msgs-stream", "first_write"),

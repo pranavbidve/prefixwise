@@ -129,7 +129,10 @@ def _ttl_12h(details: dict, write: int) -> int:
 def _rate_12h(r: dict):
     """The rate for 12-hour cache writes: the row's cache_write_12h. A row without one (a price file's own
     row, say) prices them at its 30-minute rate (cache_write), the rate every write was priced at before
-    the 12-hour split was read: low when the 12-hour rate is higher, but never invented."""
+    the 12-hour split was read: low when the 12-hour rate is higher, but never invented. Like every
+    rate, the long-prompt tier's comes from the tier when the tier sets it, else from the row (`_tier`):
+    a row whose long_prompt sets cache_write but not cache_write_12h prices long prompts' 12-hour writes
+    at the short tier's 12-hour rate. Every built-in row sets both."""
     rate = r.get("cache_write_12h")
     return r.get("cache_write") if rate is None else rate
 
@@ -376,8 +379,8 @@ class PriceTable:
         """USD an expiry paid for `missed_tokens` above reading them from the cache. They are the
         front of the prompt, so they were written to the cache again before anything else was: they
         are priced at what this request wrote, front first (a 1-hour write comes before a 5-minute
-        one in a prompt, by Anthropic's rule; OpenAI's 12-hour write is taken before its 30-minute one
-        likewise), and as uncached input beyond what it wrote. (Not the
+        one in a prompt, by Anthropic's rule; OpenAI's 12-hour write is taken before its 30-minute one,
+        an assumption that makes the figure an upper bound), and as uncached input beyond what it wrote. (Not the
         blended rate `avoidable_cost` uses: a long uncached tail, or a 5-minute tail, would dilute
         the rate the re-sent prefix actually paid.) None when a rate is not known."""
         rates = self.rates_for(model)
@@ -391,6 +394,8 @@ class PriceTable:
             return None
         b = breakdown(provider, usage) if provider and usage else None
         left, cost = missed_tokens, 0.0
+        # The 12-hour write before the 30-minute one is an assumption: OpenAI does not say where in the
+        # prompt each lifetime's writes fall. Taking the dearer write first makes the figure an upper bound.
         for n, rate in (() if b is None else (
                 (b.cache_write_1h, r.get("cache_write_1h")),
                 (b.cache_write_5m, r.get("cache_write_5m", r.get("cache_write"))),
@@ -723,10 +728,14 @@ def _scaled(rates: dict, factor: float) -> dict:
 def _validate(name: str, rates: object, path: str) -> None:
     if not isinstance(rates, dict):
         raise ValueError(f"{path}: rates for {name!r} must be an object")
-    for k in RATE_FIELDS:
-        v = rates.get(k)
-        if v is not None and not (isinstance(v, (int, float)) and v >= 0) and not (k == "cache_write" and v == "input"):
-            raise ValueError(f"{path}: {name}.{k} must be a non-negative number")
+    lp = rates.get("long_prompt")
+    for where, fields in ((name, rates), (f"{name}.long_prompt", lp if isinstance(lp, dict) else {})):
+        for k in RATE_FIELDS:
+            v = fields.get(k)
+            # the string "input" (writes billed at the input rate) is a write rate's explicit choice
+            if v is not None and not (isinstance(v, (int, float)) and v >= 0) \
+                    and not (k in ("cache_write", "cache_write_12h") and v == "input"):
+                raise ValueError(f"{path}: {where}.{k} must be a non-negative number")
     for field_name in ("regional_premium", "govcloud_premium", "vertex_premium"):
         premium = rates.get(field_name)
         if premium is not None and (isinstance(premium, bool) or not isinstance(premium, (int, float)) or premium < 1):
