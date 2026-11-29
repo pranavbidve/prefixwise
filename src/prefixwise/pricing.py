@@ -279,7 +279,9 @@ class PriceTable:
         """{table id: (major, minor)} of the rows `_nearest_in_family` picks from for a family."""
         out = {}
         for k in self.models:
-            mk = re.fullmatch(rf"claude-{family}-(\d+)(?:-(\d+))?", k)
+            # as for a response: the minor is at most three digits, and a dated row (a price file's
+            # claude-opus-4-20250514) reads as the version it dates, not as minor 20250514
+            mk = re.fullmatch(rf"claude-{family}-(\d+)(?:-(\d{{1,3}}))?(?:-\d{{8}})?", k)
             if mk:
                 out[k] = (int(mk.group(1)), int(mk.group(2) or 0))
         return out

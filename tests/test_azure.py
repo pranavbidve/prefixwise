@@ -1635,6 +1635,14 @@ def test_the_family_is_the_table_s_family_approximation():
     assert T.covers_in_family("claude-haiku-5", HAIKU) and T.covers_in_family("claude-haiku-5-05", HAIKU)
     assert not T.covers_in_family("claude-haiku-6", "claude-haiku-4-5")
     assert not T.covers_in_family("claude-haiku-5", "claude-sonnet-5") and not T.covers_in_family("x", HAIKU)
+    # a dated row (a price file's claude-opus-4-20250514) is the version it dates, not minor 20250514:
+    # it does not cover a newer response such as claude-opus-4-9, and is not the "newest" 4.x
+    dated = PriceTable(models={"claude-opus-4-20250514": T.models["claude-opus-4"],
+                               "claude-opus-4-8": T.models["claude-opus-4-8"]}, as_of="x", sources=["t"])
+    assert dated._family_rows("opus") == {"claude-opus-4-20250514": (4, 0), "claude-opus-4-8": (4, 8)}
+    assert not dated.covers_in_family("claude-opus-4-9", "claude-opus-4-20250514")
+    assert dated.covers_in_family("claude-opus-4", "claude-opus-4-20250514")
+    assert dated.resolve("claude-opus-4-9")[0] == "claude-opus-4-8"
     # OpenAI's ids have no family approximation: GPT-6's rows are not grouped, so an unknown GPT-6 id is
     # placed by nothing and priced as the declared model (step 4), as before, with no warning
     assert T.resolve("gpt-6-nova") == (None, None, False) and not T.in_family_of("gpt-6-nova", "gpt-6-sol")
