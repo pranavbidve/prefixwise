@@ -1796,26 +1796,30 @@ class PrefixwiseProxy:
                 "usage": {"prompt_tokens": 2000, "completion_tokens": 1, "total_tokens": 2001,
                           "prompt_tokens_details": {"cached_tokens": cached}}}
 
-    def _passed(self, client_headers: dict, provider: str) -> dict:
+    def _passed(self, client_headers: dict, provider: str, google: bool = False) -> dict:
         """The client's headers that go upstream: the client's own credentials, versions, session and
         routing keys, trace context (PASSTHROUGH_HEADERS, PASSTHROUGH_PREFIXES, PREFIXWISE_PASS_HEADERS),
         and, to a self-hosted engine only, what a router hashes when there is no routing key."""
         extra = self.pass_headers
         engine = self.engine_for(provider) is not None
-        return {k: v for k, v in client_headers.items()
-                if (k in PASSTHROUGH_HEADERS or k.startswith(PASSTHROUGH_PREFIXES) or k in extra
-                    or (engine and k in ENGINE_ONLY_HEADERS))}
+        passed = {k: v for k, v in client_headers.items()
+                  if (k in PASSTHROUGH_HEADERS or k.startswith(PASSTHROUGH_PREFIXES) or k in extra
+                      or (engine and k in ENGINE_ONLY_HEADERS) or (google and k.startswith("x-goog-")))}
+        if google:  # Google authenticates the client's Google token: an Anthropic key never goes there
+            passed.pop("x-api-key", None)
+        return passed
 
     def _upstream_request(self, provider: str, body: dict, request_id: str, session_id: str,
                           client_headers: dict[str, str], api: str = "chat",
                           route: dict | None = None) -> urllib.request.Request:
-        headers = self._passed(client_headers, provider)
+        # Google Cloud takes the client's own Google token (Authorization), never an Anthropic key,
+        # and the client's x-goog-* headers (a quota project, for one) with it.
+        google = route is not None or self._google_upstream(provider)
+        headers = self._passed(client_headers, provider, google)
         # No x-session-id of Prefixwise's own: a router with session affinity routes on it, and a
         # value Prefixwise invented ("default" for traffic with no session) would put every session
         # on one key. The client's own, if it sent one, is in PASSTHROUGH_HEADERS.
         headers.update({"content-type": "application/json", "x-request-id": request_id})
-        # Google Cloud takes the client's own Google token (Authorization), never an Anthropic key.
-        google = route is not None or self._google_upstream(provider)
         if provider == "anthropic":
             if self.api_key and not google:
                 headers["x-api-key"] = self.api_key

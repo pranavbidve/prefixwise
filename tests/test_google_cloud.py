@@ -120,16 +120,16 @@ MESSAGES = [{"role": "user", "content": "hi"}]
 # tab on every multi-region and regional tab that lists it, on every field.
 VERTEX_PREMIUM = {"claude-fable-5-2", "claude-haiku-5-5", "claude-sonnet-5-5", "claude-opus-5-5", "claude-opus-5",
                   "claude-sonnet-5", "claude-fable-5-1", "claude-fable-5", "claude-opus-4-8", "claude-opus-4-7",
-                  "claude-opus-4-6", "claude-opus-4-5", "claude-sonnet-4-6", "claude-sonnet-4-5", "claude-haiku-4-5"}
+                  "claude-opus-4-6", "claude-opus-4-5", "claude-sonnet-4-6", "claude-sonnet-4-5", "claude-haiku-4-5",
+                  "claude-mythos-5", "claude-mythos-5-1", "claude-mythos-5-2"}  # Anthropic's pricing page, not Google's
 
 
 def test_exactly_the_rows_google_prices_higher_off_the_global_endpoint_carry_the_premium():
     have = {k for k, r in T.models.items() if r.get("vertex_premium")}
     assert have == VERTEX_PREMIUM
     assert all(T.models[k]["vertex_premium"] == 1.1 for k in VERTEX_PREMIUM)
-    # not on Google's page, or older than 4.5 (one price on every endpoint)
-    for k in ("claude-mythos-5-2", "claude-mythos-5-1", "claude-mythos-5", "claude-opus-4-1", "claude-opus-4",
-              "claude-sonnet-4"):
+    # older than 4.5: one price on every endpoint
+    for k in ("claude-opus-4-1", "claude-opus-4", "claude-sonnet-4"):
         assert not T.models[k].get("vertex_premium"), k
 
 
@@ -173,8 +173,8 @@ def test_no_location_and_no_premium_stay_at_the_table_s_rate():
     assert T.rates_for(MODEL) is T.models["claude-sonnet-4-5"]  # the id alone names no endpoint
     assert priced_as(MODEL, ANSWERED) == ANSWERED and priced_as(MODEL, ANSWERED, None) == ANSWERED
     assert priced_as(MODEL, ANSWERED, "not a location!") == ANSWERED  # nothing a Google URL could carry
-    # one price on every endpoint before 4.5; not on Google's page: the table's rate
-    for model in ("claude-opus-4-1@20250805", "claude-sonnet-4@20250514", "claude-mythos-5-2"):
+    # one price on every endpoint before 4.5: the table's rate
+    for model in ("claude-opus-4-1@20250805", "claude-sonnet-4@20250514"):
         priced = priced_as(model, None, "us-east5")
         assert T.rates_for(priced) is T.resolve(model)[1], model
     # the model that answered is priced, on the endpoint that was called
@@ -421,3 +421,64 @@ def test_no_anthropic_key_is_sent_to_a_google_upstream():
     plain = PrefixwiseProxy(upstream_url="https://api.anthropic.com", api_key="sk-ant-key", mock=False)
     req = plain._upstream_request("anthropic", MANAGED_BODY, "rid", "s", {"authorization": "Bearer g"})
     assert req.get_header("X-api-key") == "sk-ant-key" and req.get_header("Authorization") is None
+
+
+def test_a_client_s_google_headers_reach_google_and_its_anthropic_key_does_not():
+    proxy = PrefixwiseProxy(upstream_url="https://us-east5-aiplatform.googleapis.com", mock=False)
+    client_headers = {"authorization": "Bearer g", "x-api-key": "sk-ant-client-own",
+                      "x-goog-user-project": "billing-project", "x-goog-request-params": "a=b",
+                      "x-other": "dropped"}
+    req = proxy._upstream_request("anthropic", VERTEX_BODY, "rid", "s", client_headers,
+                                  route=google_route(vertex_path("us-east5")))
+    sent = {k.lower(): v for k, v in req.header_items()}
+    assert sent["x-goog-user-project"] == "billing-project" and sent["x-goog-request-params"] == "a=b"
+    assert "x-api-key" not in sent and "x-other" not in sent and sent["authorization"] == "Bearer g"
+    # Anthropic's own API: no x-goog-* header, the client's own key still goes
+    plain = PrefixwiseProxy(upstream_url="https://api.anthropic.com", mock=False)
+    req = plain._upstream_request("anthropic", MANAGED_BODY, "rid", "s", client_headers)
+    sent = {k.lower(): v for k, v in req.header_items()}
+    assert sent["x-api-key"] == "sk-ant-client-own" and not any(k.startswith("x-goog-") for k in sent)
+
+
+@pytest.mark.parametrize("url", ["https://us-east5-aiplatform.googleapis.com/v1",
+                                 "https://aiplatform.googleapis.com",
+                                 "https://claude.googleapis.com/v1/projects/p/locations/global/workspaces/w/invoke"])
+def test_the_engine_probe_never_contacts_google_with_the_key(monkeypatch, url):
+    import urllib.request
+
+    from prefixwise import engines
+    asked = []
+
+    def urlopen(req, timeout=None):
+        asked.append(req.full_url)
+        raise OSError("no network in tests")
+
+    monkeypatch.setattr(urllib.request, "urlopen", urlopen)
+    info = engines.probe_upstream(url, api_key="sk-ant-not-for-google")
+    assert asked == [] and info["engine"] is None
+    engines.probe_upstream("http://127.0.0.1:9/v1", api_key="k")  # the control: a local upstream is asked
+    assert asked
+
+
+def test_vertex_requests_get_no_fix_and_no_field_of_prefixwise_s_under_optimize():
+    up = FakeUpstream(payload=REPLY)
+    tools = [{"name": "zeta", "input_schema": {"type": "object", "properties": {"b": {}, "a": {}}}, "description": "z"},
+             {"description": "a", "name": "alpha", "input_schema": {"type": "object"}}]
+    body = {**VERTEX_BODY, "system": [{"type": "text", "text": "You are careful. " * 600}], "tools": tools}
+    proxy, server, port = run_proxy(upstream_url=up.url, mock=False, fixes="optimize")
+    try:
+        for _ in range(3):  # auto_breakpoints marks only a prefix it has seen before
+            status, _, _ = post(port, vertex_path("us-east5"), body, GOOGLE_TOKEN)
+            assert status == 200
+        assert [r["body"] for r in up.requests] == [body] * 3  # byte for byte what the client sent
+        assert len(rows_when(proxy.ledger, 3)) == 3
+    finally:
+        server.shutdown()
+        up.server.shutdown()
+
+
+def test_the_mythos_models_take_the_google_cloud_premium_off_the_global_endpoint():
+    for model in ("claude-mythos-5", "claude-mythos-5-1", "claude-mythos-5-2"):
+        base = T.request_cost(model, "anthropic", USAGE)
+        assert T.request_cost(priced_as(model, model, "us-east5"), "anthropic", USAGE) == pytest.approx(base * 1.1)
+        assert T.request_cost(priced_as(model, model, "global"), "anthropic", USAGE) == pytest.approx(base)

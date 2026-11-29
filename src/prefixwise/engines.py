@@ -535,7 +535,7 @@ class EngineFleet:
                 "caches": [{"label": label, **x} for label, x in zip(self.labels, snaps)]}
 
 
-CLOUD_HOSTS = ("api.openai.com", "api.anthropic.com")
+CLOUD_HOSTS = ("api.openai.com", "api.anthropic.com", "googleapis.com")  # (and their subdomains)
 
 
 def probe_upstream(upstream_url: str, timeout: float = 1.5, api_key: str | None = None) -> dict:
