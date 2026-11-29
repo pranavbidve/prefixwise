@@ -24,7 +24,7 @@ inputs:
     required: false
     default: ""
   allow-empty:
-    description: Pass a run in which no request got a verdict. By default such a run fails the job (exit 1), since the gate checked nothing. Needs Prefixwise 0.12.8 or later.
+    description: Pass a run in which no request got a verdict. By default such a run fails the job (exit 1), since the gate checked nothing. Needs Prefixwise 0.12.9 or later.
     required: false
     default: "false"
   baseline:

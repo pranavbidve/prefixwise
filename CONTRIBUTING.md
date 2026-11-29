@@ -54,6 +54,9 @@ Each release:
 4. `.github/workflows/release.yml` checks that the tag matches the version, runs the tests, builds, publishes to PyPI,
    then creates the GitHub Release from that version's CHANGELOG section with the same files (so the Releases page
    never lags PyPI). `tests/test_release.py` fails early if the CHANGELOG has no section for the current version.
+5. Once that workflow has finished (the version is on PyPI), move the minor tag the GitHub Action resolves
+   (`uses: tejachavali/prefixwise@v0.3`) to the release: `git fetch --tags --force origin && git tag -f v0.3 v0.3.0 &&
+   git push -f origin v0.3`. Moved earlier, a job on the minor tag could use inputs the PyPI version does not know.
 
 ## Security
 
