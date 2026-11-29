@@ -245,14 +245,17 @@ class PriceTable:
     def rates_for(self, model: str, today: date | None = None) -> dict | None:
         """Rates for a model id (see `resolve`); None when unknown. On an Amazon Bedrock Claude id, a
         row's `regional_premium` (a regional or geographic endpoint) or `govcloud_premium` (GovCloud)
-        multiplies every rate, unless the id is an older version priced at a newer row (see
-        `bedrock_endpoint`)."""
+        multiplies every rate, and on a Google Cloud id that names a multi-region or regional location
+        (`vertex_endpoint`), its `vertex_premium`; unless the id is an older version priced at a newer
+        row (see `bedrock_endpoint`)."""
         key, rates, _ = self.resolve(model, today)
         if not rates:
             return rates
         where = bedrock_endpoint(model)
         premium = (rates.get("govcloud_premium") if where == "govcloud" else
                    rates.get("regional_premium") if where == "regional" else None)
+        if where is None and vertex_endpoint(model) in ("multi_region", "regional"):
+            premium = rates.get("vertex_premium")
         if premium and not _older_than_row(model, key):
             return _scaled(rates, float(premium))
         return rates
@@ -440,11 +443,48 @@ def bedrock_regional(model: str) -> bool:
     return bedrock_endpoint(model) in ("regional", "govcloud")
 
 
-def priced_as(asked: str | None, answered: str | None) -> str | None:
+# A Google Cloud (Vertex AI) id with the location it was called in, as Google's resource names write
+# it: locations/<location>/publishers/anthropic/models/<model id>, behind a project or not.
+_VERTEX_CLAUDE = re.compile(r"(?:^|/)locations/(?P<location>[a-z][a-z0-9-]*)/publishers/anthropic/models/[^/]+$")
+_VERTEX_MULTI_REGIONS = ("us", "eu")
+
+
+def vertex_location(value) -> str | None:
+    """A Google Cloud location as a request names it (global, us, eu, us-east5), lowercased; None for
+    anything that is not one (no location given, or a value no Google URL could carry)."""
+    if not isinstance(value, str):
+        return None
+    value = value.strip().lower()
+    return value if re.fullmatch(r"[a-z][a-z0-9-]{0,62}", value) else None
+
+
+def vertex_endpoint(model: str) -> str | None:
+    """Which Google Cloud price applies to an id that names its location (see `priced_as`): "global",
+    "multi_region" (us, eu), "regional" (a region such as us-east5), or None for an id that names
+    none (a Google Cloud model id alone, or any other provider's). Google prices Claude 4.5 and
+    later 10% higher on multi-region and regional endpoints than on the global one (Google Cloud's
+    partner-model price page, read 2026-11-29); `vertex_premium` on a row holds that."""
+    m = _VERTEX_CLAUDE.search(model or "")
+    if not m:
+        return None
+    loc = m.group("location")
+    return "global" if loc == "global" else "multi_region" if loc in _VERTEX_MULTI_REGIONS else "regional"
+
+
+def priced_as(asked: str | None, answered: str | None, location: str | None = None) -> str | None:
     """The id to price a request by. The model that answered, as the provider names it, since a
     gateway's fallback can answer with another model; but on Bedrock the answer names the model
     only (claude-sonnet-4-5-20250929), and the price depends on the endpoint that was called. So a
-    Bedrock request is priced as the answering model on the requested endpoint."""
+    Bedrock request is priced as the answering model on the requested endpoint. On Google Cloud no
+    id names the endpoint: `location` is the one the request was sent to (from its URL, or the
+    client's region), and a Claude model is priced as Google's resource name for it there
+    (locations/<location>/publishers/anthropic/models/<model id>)."""
+    location = vertex_location(location)
+    if location is not None:
+        model = answered or asked
+        if model and str(model).startswith("claude-"):
+            return f"locations/{location}/publishers/anthropic/models/{model}"
+        return model
     if not answered:
         return asked
     if not asked:
@@ -488,7 +528,7 @@ def _validate(name: str, rates: object, path: str) -> None:
         v = rates.get(k)
         if v is not None and not (isinstance(v, (int, float)) and v >= 0) and not (k == "cache_write" and v == "input"):
             raise ValueError(f"{path}: {name}.{k} must be a non-negative number")
-    for field_name in ("regional_premium", "govcloud_premium"):
+    for field_name in ("regional_premium", "govcloud_premium", "vertex_premium"):
         premium = rates.get(field_name)
         if premium is not None and (isinstance(premium, bool) or not isinstance(premium, (int, float)) or premium < 1):
             raise ValueError(f"{path}: {name}.{field_name} must be a number of at least 1")

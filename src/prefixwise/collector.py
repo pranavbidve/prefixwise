@@ -522,8 +522,9 @@ class Collector:
                if prev is not None and not result.own_read else None)
         # Priced as the model that answered, never as the one that was asked for: behind a gateway's
         # fallback routing they can be different models at different prices.
-        # (On Bedrock the answer names the model only; the endpoint that was called sets the price.)
-        priced_model = str(priced_as(rec.model, rec.response_model) or rec.model)
+        # (On Bedrock the answer names the model only; the endpoint that was called sets the price. On
+        # Google Cloud no id names it: the location the request was sent to does.)
+        priced_model = str(priced_as(rec.model, rec.response_model, rec.vertex_location) or rec.model)
         held = held_for_turn(prev, result.cause.value, cached)
         entry = LedgerEntry(
             session_id=session_id, agent_id=rec.agent_id,

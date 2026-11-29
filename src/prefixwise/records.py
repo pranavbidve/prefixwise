@@ -110,6 +110,9 @@ class TurnRecord:
     error: str | None = None  # set on a failure record (no verdict)
     usage: dict = field(default_factory=dict)
     response_model: str | None = None  # the model the provider says answered (priced by it)
+    # Google Cloud (Vertex AI): the location the request was sent to (global, us, eu, us-east5), from
+    # its URL or the client's region. It sets the price; no model id names it. None elsewhere.
+    vertex_location: str | None = None
     # Server-side fallback: the model the request asked for, when a fallback model answered (then
     # `model` is the model that answered, whose lane and cache the turn is)
     fallback_from: str | None = None
@@ -142,6 +145,8 @@ class TurnRecord:
             d.pop("thread_start_unseen", None)
         if d.get("fallback_from") is None:
             d.pop("fallback_from", None)
+        if d.get("vertex_location") is None:  # likewise (after 0.12.8): only Google Cloud requests carry it
+            d.pop("vertex_location", None)
         for b in d["blocks"]:  # a block's `rebuilt` and `rendered` (after 0.12.8) likewise
             if not b.get("rebuilt"):
                 b.pop("rebuilt", None)
@@ -176,6 +181,8 @@ class TurnRecord:
             if not isinstance(b.rebuilt, bool) or not (b.rendered == "" or (isinstance(b.rendered, str)
                                                                              and len(b.rendered) == 64)):
                 raise RecordError("a block's rebuilt must be a boolean and its rendered hash a 64-character digest")
+        if d.get("vertex_location") is not None and not isinstance(d["vertex_location"], str):
+            raise RecordError("record field 'vertex_location' must be a string")
         rest = {k: v for k, v in d.items() if k not in ("blocks", "facts")}
         if not isinstance(rest.get("usage", {}), dict) or not isinstance(rest.get("params", {}), dict):
             raise RecordError("usage and params must be objects")

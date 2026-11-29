@@ -85,18 +85,23 @@ class Recorder:
     def record(self, provider: str, request: dict, response: dict, *, api: str = "chat",
                session_id: str | None = None, agent_id: str | None = None, task_id: str | None = None,
                latency_ms: float | None = None, session_is_user: bool = False,
-               genai_provider: str | None = None, ended_at: float | None = None) -> LedgerEntry | None:
+               genai_provider: str | None = None, ended_at: float | None = None,
+               vertex_location: str | None = None) -> LedgerEntry | None:
         """provider: "anthropic" or "openai" (any OpenAI-compatible server): whose caching rules
         apply; api: "chat", "responses" (OpenAI Responses) or "chat" for Anthropic Messages.
         session_is_user: session_id is an end-user id, not a conversation id (kept out of
         OpenTelemetry's gen_ai.conversation.id). genai_provider: the actual provider for
         OpenTelemetry (e.g. "aws.bedrock"). ended_at: unix time the response completed, when the
         call is recorded later than that (LiteLLM runs callbacks on a pool, after the fact); the
-        send time is then ended_at - latency. Returns the row, or None if recording failed (it
-        never raises)."""
+        send time is then ended_at - latency. vertex_location: the Google Cloud location the call
+        went to (global, us, eu, us-east5), which sets its price on Google Cloud. Returns the row,
+        or None if recording failed (it never raises)."""
         ctx = None
         try:
             ctx = self.proxy.prepare(provider, _plain(request), self._headers(session_id, agent_id, task_id), api=api)
+            if vertex_location:
+                from .pricing import vertex_location as _location
+                ctx["vertex_location"] = _location(vertex_location)
             ctx["session_is_user"] = bool(session_is_user) or bool(ctx.get("session_is_user"))
             if genai_provider:
                 ctx["genai_provider"] = genai_provider
@@ -279,9 +284,11 @@ class _Call:
     """One call's request and context, taken when it was made (the session is the one current
     then, wherever its stream is consumed)."""
 
-    def __init__(self, recorder: Recorder, provider: str, api: str, request: dict, agent_id: str | None):
+    def __init__(self, recorder: Recorder, provider: str, api: str, request: dict, agent_id: str | None,
+                 location: str | None = None):
         self.recorder, self.provider, self.api, self.agent_id = recorder, provider, api, agent_id
         self.request = request
+        self.location = location  # Google Cloud: the client's region
         self.session_id, self.task_id = _session.get(), _task.get()
         self.started = time.perf_counter()
 
@@ -290,7 +297,8 @@ class _Call:
 
     def record(self, payload: dict) -> None:
         self.recorder.record(self.provider, self.request, payload, api=self.api, agent_id=self.agent_id,
-                             session_id=self.session_id, task_id=self.task_id, latency_ms=self._ms())
+                             session_id=self.session_id, task_id=self.task_id, latency_ms=self._ms(),
+                             vertex_location=self.location)
 
     def fail(self, status: int, error: str) -> None:
         self.recorder.record_failure(self.provider, self.request, status=status, error=error, api=self.api,
@@ -434,7 +442,8 @@ def _raw(kwargs: dict) -> bool:
     return isinstance(headers, dict) and any(str(k).lower() == "x-stainless-raw-response" for k in headers)
 
 
-def _patch(resource, name: str, provider: str, api: str, recorder: Recorder, agent_id: str | None) -> None:
+def _patch(resource, name: str, provider: str, api: str, recorder: Recorder, agent_id: str | None,
+           location: str | None = None) -> None:
     original = getattr(resource, name, None)
     if original is None or getattr(original, "_prefixwise", False):
         return
@@ -449,7 +458,7 @@ def _patch(resource, name: str, provider: str, api: str, recorder: Recorder, age
             payload = None
         if payload is not None:
             recorder.record(provider, _request_body(kwargs), payload, api=api, agent_id=agent_id,
-                            latency_ms=(time.perf_counter() - started) * 1000)
+                            latency_ms=(time.perf_counter() - started) * 1000, vertex_location=location)
 
     def tapped(result, call, injected):
         try:
@@ -480,7 +489,7 @@ def _patch(resource, name: str, provider: str, api: str, recorder: Recorder, age
         if kwargs.get("stream") is True and _raw(kwargs):
             return original(*args, **kwargs)  # the caller reads the raw stream: untouched, unrecorded
         if kwargs.get("stream") is True:
-            call = _Call(recorder, provider, api, _request_body(kwargs), agent_id)
+            call = _Call(recorder, provider, api, _request_body(kwargs), agent_id, location)
             out, injected = sent(kwargs)
             try:
                 result = original(*args, **out)
@@ -633,7 +642,8 @@ def _patch_helper(resource) -> None:
     setattr(resource, "stream", wrapper)
 
 
-def _patch_stream_helper(resource, provider: str, recorder: Recorder, agent_id: str | None) -> None:
+def _patch_stream_helper(resource, provider: str, recorder: Recorder, agent_id: str | None,
+                         location: str | None = None) -> None:
     original = getattr(resource, "stream", None)
     if original is None or getattr(original, "_prefixwise", False):
         return
@@ -643,11 +653,21 @@ def _patch_stream_helper(resource, provider: str, recorder: Recorder, agent_id: 
         manager = original(*args, **kwargs)
         try:
             return _ManagerTap(manager, _Call(recorder, provider, "chat", _request_body({**kwargs, "stream": True}),
-                                              agent_id))
+                                              agent_id, location))
         except Exception:  # noqa: BLE001 - not wrapped: the caller gets the SDK's own manager
             return manager
     wrapper._prefixwise = True
     setattr(resource, "stream", wrapper)
+
+
+def _vertex_region(client) -> str | None:
+    """AnthropicVertex / AsyncAnthropicVertex: the region its calls go to (global, us, eu, us-east5),
+    which the SDK puts in every request's URL and which sets the price on Google Cloud. None for any
+    other client."""
+    if type(client).__name__ not in ("AnthropicVertex", "AsyncAnthropicVertex"):
+        return None
+    region = getattr(client, "region", None)
+    return region if isinstance(region, str) else None
 
 
 def wrap(client, *, recorder: Recorder | None = None, agent_id: str | None = None):
@@ -658,7 +678,8 @@ def wrap(client, *, recorder: Recorder | None = None, agent_id: str | None = Non
     through the openai SDK): chat.completions.create / .parse and responses.create / .parse
     (stream=True too), and chat.completions.stream and responses.stream, which call create;
     `with_raw_response` calls too. Not recorded: with_streaming_response, and a streamed call
-    made through with_raw_response.
+    made through with_raw_response. AnthropicVertex / AsyncAnthropicVertex (Claude on Google Cloud)
+    the same way, each call priced in the client's region (global, a multi-region, or a region).
 
     boto3.client("bedrock-runtime"): converse and invoke_model calls to Claude
     (prefixwise.bedrock)."""
@@ -672,12 +693,13 @@ def wrap(client, *, recorder: Recorder | None = None, agent_id: str | None = Non
                         f"got {type(client).__name__}")
     recorder = recorder or default_recorder()
     if module == "anthropic":
-        _patch(client.messages, "create", "anthropic", "chat", recorder, agent_id)
-        _patch_stream_helper(client.messages, "anthropic", recorder, agent_id)
+        location = _vertex_region(client)
+        _patch(client.messages, "create", "anthropic", "chat", recorder, agent_id, location)
+        _patch_stream_helper(client.messages, "anthropic", recorder, agent_id, location)
         beta = getattr(getattr(client, "beta", None), "messages", None)
         if beta is not None:
-            _patch(beta, "create", "anthropic", "chat", recorder, agent_id)
-            _patch_stream_helper(beta, "anthropic", recorder, agent_id)
+            _patch(beta, "create", "anthropic", "chat", recorder, agent_id, location)
+            _patch_stream_helper(beta, "anthropic", recorder, agent_id, location)
     elif module == "openai":
         for name in ("create", "parse"):
             _patch(client.chat.completions, name, "openai", "chat", recorder, agent_id)
