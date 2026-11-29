@@ -1833,7 +1833,7 @@ class PrefixwiseProxy:
                 headers.pop("authorization", None)
             if route is None or route["kind"] != "vertex":  # Vertex AI's version is in the body
                 headers.setdefault("anthropic-version", ANTHROPIC_VERSION)
-        elif self.api_key:
+        elif self.api_key and not google:
             headers["authorization"] = f"Bearer {self.api_key}"
         path = (route["path"] if route is not None else "/v1/messages" if provider == "anthropic"
                 else "/v1/responses" if api == "responses" else "/v1/chat/completions")

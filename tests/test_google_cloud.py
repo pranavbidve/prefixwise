@@ -512,8 +512,30 @@ def test_pass_through_to_google_keeps_the_header_rules(upstream, path, method):
         up.server.shutdown()
 
 
-def test_engine_endpoints_never_get_the_key_on_a_google_upstream():
+def test_an_openai_shaped_request_to_google_carries_the_client_s_token_not_the_key():
+    proxy = PrefixwiseProxy(upstream_url="https://generativelanguage.googleapis.com/v1beta/openai",
+                            api_key="sk-ant-not-for-google", mock=False)
+    body = {"model": "gemini-3-pro", "messages": [{"role": "user", "content": "hi"}]}
+    req = proxy._upstream_request("openai", body, "rid", "s", {"authorization": "Bearer g"})
+    assert req.get_header("Authorization") == "Bearer g"
+
+
+def test_engine_endpoints_never_get_the_key_on_a_google_upstream(monkeypatch):
+    import urllib.request
     proxy = PrefixwiseProxy(upstream_url="https://us-east5-aiplatform.googleapis.com/v1", api_key="sk-ant-x", mock=False)
     assert proxy._engine_auth() == {}
+    sent = []
+
+    def urlopen(req, timeout=None):
+        sent.append(dict(req.header_items()))
+        raise OSError("no network in tests")
+
+    monkeypatch.setattr(urllib.request, "urlopen", urlopen)
+    for read in (proxy._discover_vllm, proxy._check_sglang, proxy._check_sglang_cache):
+        try:
+            read()
+        except Exception:
+            pass
+    assert sent and not any("Authorization" in h for h in sent)
     local = PrefixwiseProxy(upstream_url="http://127.0.0.1:9/v1", api_key="sk-ant-x", mock=False)
     assert local._engine_auth() == {"Authorization": "Bearer sk-ant-x"}
