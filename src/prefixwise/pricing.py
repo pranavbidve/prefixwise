@@ -639,6 +639,13 @@ def azure_passed_over_warning(deployment, declared, answered) -> str:
             f"response names {str(answered)!r}: priced as the model the response names")
 
 
+def azure_substitution_warning(deployment, answered, declared) -> str:
+    """A response of the declared model's family that the table has no row for, priced as the declared
+    model (`azure_priced_as`, 3): the report does not list it as approximate, so this says it, once."""
+    return (f"prefixwise: {AZURE_SETTING}: deployment {str(deployment)!r}: the response names {str(answered)!r}, "
+            f"which the price table has no row for; priced as the declared model {declared!r}, of the same family")
+
+
 def azure_declared(deployments: dict, deployment: str | None) -> tuple[str, str | None] | None:
     """(zone, model or None) a deployment is declared with (the `*` entry for one not named), or None:
     undeclared, and priced at the Global rate."""
@@ -655,17 +662,21 @@ def azure_echoes(answered, deployment) -> bool:
 
 def azure_priced_as(asked: str | None, answered: str | None, zone: str | None, azure_model: str | None,
                     prices: "PriceTable | None", provider: str | None,
-                    deployment: str | None = None) -> tuple[str | None, bool]:
+                    deployment: str | None = None) -> tuple[str | None, bool, bool]:
     """(the id an Azure request is priced by, azure/<zone>/<model id>; whether a declared model was passed
-    over for a different model the response names). In this order:
+    over for a different model the response names; whether the declared model was priced in place of a
+    response of its family that has no row, 3 below). In this order:
     1. the response names the deployment itself (`azure_echoes`, `deployment` being the deployment as
        sent): the declared model, when one is;
     2. the response names a model the table has a row for (exact, dated or cloud id): that row, and
        unpriced when the row has no rate today (a promotion that ended);
-    3. it names a model of a family the table lists but has no row for: the declared model, when its
-       row is of that same family (one of the rows `PriceTable.in_family_of` says the family
-       approximation chooses among; #210), else that family's nearest row (the report says so either
-       way: the response's own model has no rate);
+    3. it names a model of a family the table lists but has no row for: the declared model's price, when
+       its row is of that same family (one of the rows `PriceTable.in_family_of` says the family
+       approximation chooses among; #210), and the third value is True so the caller can warn of the
+       substitution (`azure_substitution_warning`) once per deployment. The report's "priced at a related
+       model's rate" note does not list such a row: the id priced is the declared model's exact row, and
+       the ledger does not keep the model the response named. Otherwise that family's nearest row, which
+       the report does flag;
     4. the table cannot place it at all, or there is no response model: the declared model.
     The response's model is the request's when the response names none. A declared model whose row is
     another provider's than `provider` is never used. A declared model priced in 3 is not passed over."""
@@ -674,7 +685,7 @@ def azure_priced_as(asked: str | None, answered: str | None, zone: str | None, a
     row = prices.row_of(azure_model)[1] if (prices is not None and azure_model) else None
     if row is not None and provider is not None and row.get("provider") not in (None, provider):
         azure_model = None  # another provider's rates: never priced on this request
-    passed_over = False
+    passed_over = substituted = False
     if azure_model and azure_echoes(model, deployment):
         model = azure_model
     elif azure_model and (not model or (prices is not None and prices.resolve(model, date.min)[0] is None)):
@@ -683,10 +694,10 @@ def azure_priced_as(asked: str | None, answered: str | None, zone: str | None, a
         declared_key = prices.row_of(azure_model)[0]
         if (prices.row_of(model)[0] is None and declared_key is not None
                 and prices.in_family_of(model, declared_key)):
-            model = azure_model  # only the family matched, and the declared model is of it: a nearer guess
+            model, substituted = azure_model, True  # only the family matched, and the declared model is of it
         else:
             passed_over = prices.resolve(model, date.min)[0] != declared_key
-    return (f"azure/{zone}/{model}" if model else None), passed_over
+    return (f"azure/{zone}/{model}" if model else None), passed_over, substituted
 
 
 def priced_as(asked: str | None, answered: str | None, location: str | None = None, *,

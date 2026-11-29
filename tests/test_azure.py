@@ -1553,12 +1553,13 @@ def test_wrap_tells_an_echo_by_the_client_s_azure_deployment(azure, monkeypatch)
 # -- #210: a response of the declared model's family that the table has no row for ------------------------
 
 HAIKU = "claude-haiku-5-5"
+SUBSTITUTED = "which the price table has no row for; priced as the declared model"
 
 
 def test_a_response_of_the_declared_model_s_family_is_priced_as_the_declared_model(capsys):
     """claude-haiku-5 has no row; the family approximation alone would price it as Haiku 4.5, ten times
-    Haiku 5.5's rates. Declared Haiku 5.5, of the same family, it is priced as Haiku 5.5 in its zone,
-    and the declaration was not passed over."""
+    Haiku 5.5's rates. Declared Haiku 5.5, of the same family, it is priced as Haiku 5.5 in its zone;
+    the declaration was not passed over, and the substitution is warned of once per deployment."""
     assert T.row_of("claude-haiku-5") == (None, None) and T.resolve("claude-haiku-5")[0] == "claude-haiku-4-5"
     assert priced_as("depH", "claude-haiku-5", azure_zone_of="us", azure_model=HAIKU, prices=T,
                      provider="anthropic", deployment="depH") == f"azure/us/{HAIKU}"
@@ -1575,7 +1576,22 @@ def test_a_response_of_the_declared_model_s_family_is_priced_as_the_declared_mod
         assert priced_as("d", answered, azure_zone_of="us", azure_model=HAIKU, prices=T) == f"azure/us/{HAIKU}"
     assert priced_as("d", "claude-haiku-5", azure_zone_of="eu", azure_model="claude-haiku-4-5-20251001",
                      prices=T) == "azure/eu/claude-haiku-4-5-20251001"
-    assert "is declared" not in capsys.readouterr().err
+    err = capsys.readouterr().err
+    assert "is declared" not in err
+    assert err.count(SUBSTITUTED) == 1
+    assert (f"prefixwise: {SETTING}: deployment 'depH': the response names 'claude-haiku-5', which the price "
+            f"table has no row for; priced as the declared model '{HAIKU}', of the same family") in err
+
+
+def test_the_report_does_not_list_a_family_response_priced_as_the_declared_model(tmp_path):
+    """A known limitation: the id priced is the declared model's exact row, and the ledger does not keep
+    the model the response named, so the related-rate note cannot list the row (the warning names it)."""
+    from prefixwise.findings import findings
+    ledger = Ledger(str(tmp_path / "r.db"))
+    c = Collector(ledger, T)
+    _foundry(c, 0, "depH", "claude-haiku-5", HAIKU)
+    _foundry(c, 1, "depB", "claude-opus-5-6", "claude-sonnet-5")  # another family: flagged, as before
+    assert findings(ledger, prices=T)["approximate_prices"] == [("depB (claude-opus-5-6)", "claude-opus-5-5")]
 
 
 def test_the_other_cases_on_a_deployment_declared_in_a_family_are_unchanged(capsys):
@@ -1597,6 +1613,7 @@ def test_the_other_cases_on_a_deployment_declared_in_a_family_are_unchanged(caps
     assert "'depS' is declared 'claude-haiku-5-5', but its response names 'claude-haiku-4-5'" in err
     assert "'depB' is declared 'claude-sonnet-5', but its response names 'claude-opus-5-6'" in err
     assert err.count("is declared") == 2
+    assert SUBSTITUTED not in err  # none of these is a substitution
 
 
 def test_the_family_is_the_table_s_family_approximation():
@@ -1639,4 +1656,59 @@ def test_the_edge_and_a_remote_collector_price_a_family_response_the_same_way(mo
         assert entry.cost == pytest.approx(expected) and entry.priced_model == f"azure/us/{HAIKU}"
     finally:
         srv.shutdown()
-    assert "is declared" not in capsys.readouterr().err  # neither the edge nor either collector warns
+    err = capsys.readouterr().err
+    assert "is declared" not in err  # neither the edge nor either collector says it was passed over
+    assert "deployment 'depH': the response names 'claude-haiku-5'" in err
+
+
+def test_the_substitution_is_warned_of_once_per_deployment_wherever_it_is_priced(capsys):
+    """The collector warns as it prices; the edge warns only when its collector is remote (a local one
+    warns itself), so one process says it once per deployment."""
+    from prefixwise.transport import RemoteCollector, Sender
+    setting = f"depH={HAIKU}@us,depK={HAIKU}@us"
+    order = ("depH", "depH", "depK", "depH", "depK")
+
+    def send_all(proxy):
+        proxy._forward = lambda *a, **k: (200, claude_reply("claude-haiku-5"))
+        for deployment in order:
+            proxy.handle("anthropic", {"model": deployment, "max_tokens": 8, "messages": MESSAGES}, {},
+                         azure=azure_route("/anthropic/v1/messages"))
+
+    def warned():
+        err = capsys.readouterr().err
+        return err.count(SUBSTITUTED), err.count("deployment 'depH':"), err.count("deployment 'depK':")
+
+    local = PrefixwiseProxy(upstream_url="https://r.services.ai.azure.com", mock=False, ledger_path=":memory:",
+                            azure_deployments=setting, collector_url="")
+    send_all(local)  # the edge with its own collector: the collector warns, the edge does not
+    assert warned() == (2, 1, 1)
+    remote = PrefixwiseProxy(upstream_url="https://r.services.ai.azure.com", mock=False, ledger_path=":memory:",
+                             azure_deployments=setting, collector_url="")
+    remote.collector = RemoteCollector(Sender("http://127.0.0.1:1", queue_size=5, max_attempts=1, timeout=0.2), T)
+    send_all(remote)  # the edge with a remote collector: the edge warns (the collector, elsewhere, too)
+    remote.close(timeout=1)
+    assert warned() == (2, 1, 1)
+    c = Collector(Ledger(":memory:"), T)  # the collector, given the records as a remote one receives them
+    for i, deployment in enumerate(order):
+        _foundry(c, i, deployment, "claude-haiku-5", HAIKU)
+    assert warned() == (2, 1, 1)
+
+
+def test_the_substitution_warning_is_its_own_kind_of_warning(capsys):
+    """A deployment already warned of as passed over is still warned of a substitution, and the reverse."""
+    from prefixwise.transport import RemoteCollector, Sender
+    c = Collector(Ledger(":memory:"), T)
+    for i, answered in enumerate(("claude-haiku-4-5", "claude-haiku-5", "claude-haiku-4-5", "claude-haiku-5")):
+        _foundry(c, i, "depH", answered, HAIKU)
+    err = capsys.readouterr().err
+    assert err.count("is declared") == 1 and err.count(SUBSTITUTED) == 1
+    edge = PrefixwiseProxy(upstream_url="https://r.services.ai.azure.com", mock=False, ledger_path=":memory:",
+                           azure_deployments=f"depH={HAIKU}@us", collector_url="")
+    edge.collector = RemoteCollector(Sender("http://127.0.0.1:1", queue_size=5, max_attempts=1, timeout=0.2), T)
+    for answered in ("claude-haiku-5", "claude-haiku-4-5", "claude-haiku-5"):
+        edge._forward = lambda *a, _m=answered, **k: (200, claude_reply(_m))
+        edge.handle("anthropic", {"model": "depH", "max_tokens": 8, "messages": MESSAGES}, {},
+                    azure=azure_route("/anthropic/v1/messages"))
+    edge.close(timeout=1)
+    err = capsys.readouterr().err
+    assert err.count("is declared") == 1 and err.count(SUBSTITUTED) == 1

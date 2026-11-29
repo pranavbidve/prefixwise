@@ -25,7 +25,8 @@ from .details import Facts, detail_for, last_block_marked, last_marker_shared, m
 from .diagnostics import AgreementScorer
 from .ledger import Ledger, LedgerEntry, avoidable_for_turn, held_for_turn, missed_for_turn, unread_write
 from .lifetime import LEDGER_SQL, LifetimeTracker
-from .pricing import (PriceTable, WarnOnce, azure_passed_over_warning, azure_priced_as, azure_zone, breakdown,
+from .pricing import (PriceTable, WarnOnce, azure_passed_over_warning, azure_priced_as,
+                      azure_substitution_warning, azure_zone, breakdown,
                       cache_reported, completion_tokens_of, normalize_usage, priced_as,
                       write_reported)
 from .prom import Metrics
@@ -544,11 +545,14 @@ class Collector:
         if azure_zone(rec.azure_zone) is not None:
             deployment = rec.azure_deployment or rec.model  # as sent
             declared = self._declared(rec)
-            priced, passed = azure_priced_as(rec.model, rec.response_model, rec.azure_zone, declared, self.prices,
-                                             provider, deployment)
+            priced, passed, substituted = azure_priced_as(rec.model, rec.response_model, rec.azure_zone, declared,
+                                                          self.prices, provider, deployment)
             priced_model = str(priced or rec.model)
             if passed and self._azure_warned.first(("passed over", deployment)):
                 print(azure_passed_over_warning(deployment, declared, rec.response_model or rec.model), file=sys.stderr)
+            if substituted and self._azure_warned.first(("same family", deployment)):
+                print(azure_substitution_warning(deployment, rec.response_model or rec.model, declared),
+                      file=sys.stderr)
         else:
             priced_model = str(priced_as(rec.model, rec.response_model, rec.vertex_location) or rec.model)
         held = held_for_turn(prev, result.cause.value, cached)
