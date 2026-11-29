@@ -113,6 +113,15 @@ class TurnRecord:
     # Google Cloud (Vertex AI): the location the request was sent to (global, us, eu, us-east5), from
     # its URL or the client's region. It sets the price; no model id names it. None elsewhere.
     vertex_location: str | None = None
+    # Azure: the zone the request's deployment is declared in (global, us, eu, apac:
+    # PREFIXWISE_AZURE_DEPLOYMENTS), and the model declared behind it, if any (priced when the model
+    # the response names has no rate). They set the price; nothing in the request or response says
+    # them. None for an undeclared deployment and elsewhere.
+    azure_zone: str | None = None
+    azure_model: str | None = None
+    # Azure: the deployment as sent, when it is not `model` (the deployment path's URL names it, the body
+    # another): a response that echoes it names no model. Carried only with the fields above.
+    azure_deployment: str | None = None
     # Server-side fallback: the model the request asked for, when a fallback model answered (then
     # `model` is the model that answered, whose lane and cache the turn is)
     fallback_from: str | None = None
@@ -147,6 +156,9 @@ class TurnRecord:
             d.pop("fallback_from", None)
         if d.get("vertex_location") is None:  # likewise (after 0.12.8): only Google Cloud requests carry it
             d.pop("vertex_location", None)
+        for name in ("azure_zone", "azure_model", "azure_deployment"):  # likewise: only declared Azure deployments
+            if d.get(name) is None:
+                d.pop(name, None)
         for b in d["blocks"]:  # a block's `rebuilt` and `rendered` (after 0.12.8) likewise
             if not b.get("rebuilt"):
                 b.pop("rebuilt", None)
@@ -183,6 +195,9 @@ class TurnRecord:
                 raise RecordError("a block's rebuilt must be a boolean and its rendered hash a 64-character digest")
         if d.get("vertex_location") is not None and not isinstance(d["vertex_location"], str):
             raise RecordError("record field 'vertex_location' must be a string")
+        for name in ("azure_zone", "azure_model", "azure_deployment"):
+            if d.get(name) is not None and not isinstance(d[name], str):
+                raise RecordError(f"record field {name!r} must be a string")
         rest = {k: v for k, v in d.items() if k not in ("blocks", "facts")}
         if not isinstance(rest.get("usage", {}), dict) or not isinstance(rest.get("params", {}), dict):
             raise RecordError("usage and params must be objects")

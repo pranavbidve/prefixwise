@@ -187,7 +187,8 @@ class PriceTable:
             table.sources.append(path)
         return table
 
-    def resolve(self, model: str, today: date | None = None) -> tuple[str | None, dict | None, bool]:
+    def resolve(self, model: str, today: date | None = None,
+                family: bool = True) -> tuple[str | None, dict | None, bool]:
         """(table id, rates, approximate) for a model id. Exact, or a table id plus only a dated
         snapshot (-20261007; OpenAI's -2026-10-07 too, as approximate) and/or a cloud version suffix (-v1, -v1:0), optionally behind a cloud
         prefix ('us.anthropic.'); a different model that merely starts with a table id
@@ -195,8 +196,8 @@ class PriceTable:
         (claude-opus-4-9) is priced at the nearest version of that family in the table, the newest
         at or below it, else the nearest above, and `approximate` is True so the report can say so:
         a dash where the cost should be helps no one, and families keep their price across point
-        releases far more often than not. Rates past their valid_until date (promotional prices)
-        are unknown: (None, None, False)."""
+        releases far more often than not (family=False: no such approximation). Rates past their
+        valid_until date (promotional prices) are unknown: (None, None, False)."""
         if not model:
             return None, None, False
         key = model if model in self.models else None
@@ -211,7 +212,7 @@ class PriceTable:
                               rf"(0[1-9]|[12]\d|3[01])))?(-v\d+(:\d+)?)?$", model)
                 if m and (key is None or len(k) > len(key)):
                     key, approx = k, bool(m.group("dashed"))
-        if key is None:
+        if key is None and family:
             key, approx = self._nearest_in_family(model), True
         if key is None:
             return None, None, False
@@ -220,6 +221,14 @@ class PriceTable:
         if until and (today or date.today()) > date.fromisoformat(until):
             return None, None, False
         return key, rates, approx
+
+    def row_of(self, model: str) -> tuple[str | None, dict | None]:
+        """(table id, row) a model id names: the row itself, a dated id of it (gpt-6-sol-2026-11-01,
+        claude-haiku-4-5-20251001) or a cloud-prefixed one (us.anthropic.claude-opus-5-5-v1:0), whatever
+        the row's validity dates. Never the nearest model of a family (claude-haiku-3 is not Haiku 4.5):
+        (None, None) for an id the table has no row for."""
+        key, rates, _ = self.resolve(model, date.min, family=False)
+        return key, rates
 
     def _nearest_in_family(self, model: str) -> str | None:
         # A bare family id only (a cloud prefix, a dated snapshot or a version suffix allowed): a variant
@@ -245,8 +254,10 @@ class PriceTable:
     def rates_for(self, model: str, today: date | None = None) -> dict | None:
         """Rates for a model id (see `resolve`); None when unknown. On an Amazon Bedrock Claude id, a
         row's `regional_premium` (a regional or geographic endpoint) or `govcloud_premium` (GovCloud)
-        multiplies every rate, and on a Google Cloud id that names a multi-region or regional location
-        (`vertex_endpoint`), its `vertex_premium`; unless the id is an older version priced at a newer
+        multiplies every rate, on a Google Cloud id that names a multi-region or regional location
+        (`vertex_endpoint`), its `vertex_premium`, and on an Azure id that names a Data Zone
+        (`azure_endpoint`: azure/us/..., azure/eu/..., azure/apac/...), that zone's factor in its
+        `azure_premium` (none: the row's rate); unless the id is an older version priced at a newer
         row (see `bedrock_endpoint`)."""
         key, rates, _ = self.resolve(model, today)
         if not rates:
@@ -256,6 +267,9 @@ class PriceTable:
                    rates.get("regional_premium") if where == "regional" else None)
         if where is None and vertex_endpoint(model) in ("multi_region", "regional"):
             premium = rates.get("vertex_premium")
+        if where is None and azure_endpoint(model) in AZURE_DATA_ZONES:
+            factors = rates.get("azure_premium")
+            premium = factors.get(azure_endpoint(model)) if isinstance(factors, dict) else None
         if premium and not _older_than_row(model, key):
             return _scaled(rates, float(premium))
         return rates
@@ -471,14 +485,159 @@ def vertex_endpoint(model: str) -> str | None:
     return "global" if loc == "global" else "multi_region" if loc in _VERTEX_MULTI_REGIONS else "regional"
 
 
-def priced_as(asked: str | None, answered: str | None, location: str | None = None) -> str | None:
+# Azure (Azure OpenAI, and Claude in Microsoft Foundry): a deployment's type (Global, or a Data Zone)
+# is chosen when it is created and is in no request or response, so it is declared
+# (PREFIXWISE_AZURE_DEPLOYMENTS). The id an Azure request is priced by names the zone:
+# azure/<zone>/<model id>.
+AZURE_ZONES = ("global", "us", "eu", "apac")
+AZURE_DATA_ZONES = ("us", "eu", "apac")
+AZURE_SETTING = "PREFIXWISE_AZURE_DEPLOYMENTS"
+_AZURE_ID = re.compile(r"azure/(?P<zone>global|us|eu|apac)/.+")  # (a model id may hold a "/" itself)
+
+
+def azure_zone(value) -> str | None:
+    """An Azure deployment zone as declared (global, us, eu, apac), lowercased; None for anything else."""
+    if not isinstance(value, str):
+        return None
+    value = value.strip().lower()
+    return value if value in AZURE_ZONES else None
+
+
+def azure_endpoint(model: str) -> str | None:
+    """The Azure zone a price id names (azure/<zone>/<model id>, see `priced_as`): "global", "us",
+    "eu" or "apac"; None for any other id. A row's `azure_premium` holds each Data Zone's factor off
+    the Global rate (prices.json's azure_premium_note)."""
+    m = _AZURE_ID.fullmatch(model or "")
+    return m.group("zone") if m else None
+
+
+def parse_azure_deployments(text: str | None, name: str = AZURE_SETTING,
+                            prices: "PriceTable | None" = None) -> dict[str, tuple[str, str | None]]:
+    """PREFIXWISE_AZURE_DEPLOYMENTS: a comma-separated list of `<deployment>=<zone>` or
+    `<deployment>=<model>@<zone>`, the zone one of global, us, eu, apac; `*` as the deployment sets
+    the zone (and model) of every deployment not named. <model> is the model behind the deployment,
+    priced when the model the response names is not in the price table, and must resolve to one of
+    the table's rows (`prices`, when given; a dated id resolves to its model's row). Returns
+    {deployment: (zone, model or None)}; ValueError, naming the entry, for anything else."""
+    out: dict[str, tuple[str, str | None]] = {}
+    for entry in (text or "").split(","):
+        entry = entry.strip()
+        if not entry:
+            continue
+        deployment, eq, value = entry.partition("=")
+        deployment = deployment.strip()
+        model, at, zone_text = value.strip().rpartition("@")
+        model = model.strip() if at else None
+        zone = azure_zone(zone_text)
+        if eq and model and "@" in model and zone is not None:
+            dashed = re.sub(r"@(\d{8})$", r"-\1", model) if re.search(r"@\d{8}$", model) else model.split("@")[0]
+            raise ValueError(f"{name}: {entry!r} declares {model!r}: a Google Cloud id with @ cannot be declared, "
+                             f"since @ comes before the zone; write it as {dashed!r} (a dated id with a dash names "
+                             "the same row)")
+        if (not eq or not deployment or zone is None or (at and not model)
+                or any(c.isspace() or c in "/@=" for c in deployment + (model or ""))):
+            raise ValueError(f"{name}: {entry!r} is not <deployment>=<zone> or <deployment>=<model>@<zone> "
+                             f"(zone: {', '.join(AZURE_ZONES)}; * for every deployment not named)")
+        if deployment in out:
+            raise ValueError(f"{name}: deployment {deployment!r} is named twice")
+        if model and prices is not None and prices.row_of(model)[1] is None:
+            raise ValueError(f"{name}: {entry!r} declares {model!r}, which is not a model in the price table "
+                             "(`prefixwise prices` lists them; add yours with PREFIXWISE_PRICES)")
+        out[deployment] = (zone, model)
+    return out
+
+
+AZURE_WARNED_MAX = 10_000  # deployments remembered as warned of, per kind of warning
+
+
+class WarnOnce:
+    """Keys already warned of (an Azure deployment and the kind of warning), so each is warned of once.
+    At most AZURE_WARNED_MAX of them are kept, the oldest forgotten first: that bounds memory (the
+    deployment names come from requests), not the warnings, and a forgotten key can be warned of again."""
+
+    def __init__(self):
+        import threading
+        from collections import OrderedDict
+        self._seen: OrderedDict = OrderedDict()
+        self._lock = threading.Lock()
+
+    def first(self, key) -> bool:
+        """True the first time `key` is seen (since it was last forgotten)."""
+        with self._lock:
+            if key in self._seen:
+                return False
+            self._seen[key] = None
+            while len(self._seen) > AZURE_WARNED_MAX:
+                self._seen.popitem(last=False)
+            return True
+
+    def __len__(self) -> int:
+        return len(self._seen)
+
+
+def azure_passed_over_warning(deployment, declared, answered) -> str:
+    return (f"prefixwise: {AZURE_SETTING}: deployment {str(deployment)!r} is declared {declared!r}, but its "
+            f"response names {str(answered)!r}: priced as the model the response names")
+
+
+def azure_declared(deployments: dict, deployment: str | None) -> tuple[str, str | None] | None:
+    """(zone, model or None) a deployment is declared with (the `*` entry for one not named), or None:
+    undeclared, and priced at the Global rate."""
+    if deployment is not None and str(deployment) in deployments:
+        return deployments[str(deployment)]
+    return deployments.get("*")
+
+
+def azure_echoes(answered, deployment) -> bool:
+    """The response's model is the deployment's own name, as sent (trimmed, any case): it names no model."""
+    return (bool(answered) and bool(deployment)
+            and str(answered).strip().lower() == str(deployment).strip().lower())
+
+
+def azure_priced_as(asked: str | None, answered: str | None, zone: str | None, azure_model: str | None,
+                    prices: "PriceTable | None", provider: str | None,
+                    deployment: str | None = None) -> tuple[str | None, bool]:
+    """(the id an Azure request is priced by, azure/<zone>/<model id>; whether a declared model was passed
+    over for a different model the response names). In this order:
+    1. the response names the deployment itself (`azure_echoes`, `deployment` being the deployment as
+       sent): the declared model, when one is;
+    2. the response names a model the table has a row for (exact, dated or cloud id): that row, and
+       unpriced when the row has no rate today (a promotion that ended);
+    3. it names a model of a family the table lists: that family's nearest row (the report says so);
+    4. the table cannot place it at all, or there is no response model: the declared model.
+    The response's model is the request's when the response names none. A declared model whose row is
+    another provider's than `provider` is never used."""
+    zone = azure_zone(zone)
+    model = answered or asked
+    row = prices.row_of(azure_model)[1] if (prices is not None and azure_model) else None
+    if row is not None and provider is not None and row.get("provider") not in (None, provider):
+        azure_model = None  # another provider's rates: never priced on this request
+    passed_over = False
+    if azure_model and azure_echoes(model, deployment):
+        model = azure_model
+    elif azure_model and (not model or (prices is not None and prices.resolve(model, date.min)[0] is None)):
+        model = azure_model
+    elif azure_model and prices is not None:
+        passed_over = prices.resolve(model, date.min)[0] != prices.row_of(azure_model)[0]
+    return (f"azure/{zone}/{model}" if model else None), passed_over
+
+
+def priced_as(asked: str | None, answered: str | None, location: str | None = None, *,
+              azure_zone_of: str | None = None, azure_model: str | None = None,
+              prices: "PriceTable | None" = None, provider: str | None = None,
+              deployment: str | None = None) -> str | None:
     """The id to price a request by. The model that answered, as the provider names it, since a
     gateway's fallback can answer with another model; but on Bedrock the answer names the model
     only (claude-sonnet-4-5-20250929), and the price depends on the endpoint that was called. So a
     Bedrock request is priced as the answering model on the requested endpoint. On Google Cloud no
     id names the endpoint: `location` is the one the request was sent to (from its URL, or the
     client's region), and a Claude model is priced as Google's resource name for it there
-    (locations/<location>/publishers/anthropic/models/<model id>)."""
+    (locations/<location>/publishers/anthropic/models/<model id>). On Azure nothing names it
+    either: `azure_zone_of` is the zone the request's deployment was declared in, and the request is
+    priced as azure/<zone>/<model id>, `azure_model` (the model declared behind `deployment`)
+    standing in as `azure_priced_as` says."""
+    if azure_zone(azure_zone_of) is not None:
+        return azure_priced_as(asked, answered, azure_zone_of, azure_model, prices, provider, deployment)[0]
     location = vertex_location(location)
     if location is not None:
         model = answered or asked
@@ -511,12 +670,15 @@ def _older_than_row(model: str, key: str | None) -> bool:
 
 
 def _scaled(rates: dict, factor: float) -> dict:
-    """The rates multiplied by `factor`, the long-prompt tier too; a string rate ("input") kept."""
-    out = {k: (round(v * factor, 6) if k in RATE_FIELDS and isinstance(v, (int, float)) else v)
+    """The rates multiplied by `factor`, the long-prompt tier too; a string rate ("input") kept. The
+    12-hour cache write (recorded, not yet applied to a cost) is scaled with the rest."""
+    scaled = (*RATE_FIELDS, "cache_write_12h")
+    out = {k: (round(v * factor, 6) if k in scaled and isinstance(v, (int, float)) and not isinstance(v, bool) else v)
            for k, v in rates.items()}
     lp = rates.get("long_prompt")
     if isinstance(lp, dict):
-        out["long_prompt"] = {k: (round(v * factor, 6) if k in RATE_FIELDS and isinstance(v, (int, float)) else v)
+        out["long_prompt"] = {k: (round(v * factor, 6) if k in scaled and isinstance(v, (int, float))
+                                  and not isinstance(v, bool) else v)
                               for k, v in lp.items()}
     return out
 
@@ -532,6 +694,13 @@ def _validate(name: str, rates: object, path: str) -> None:
         premium = rates.get(field_name)
         if premium is not None and (isinstance(premium, bool) or not isinstance(premium, (int, float)) or premium < 1):
             raise ValueError(f"{path}: {name}.{field_name} must be a number of at least 1")
+    zones = rates.get("azure_premium")
+    if zones is not None and (not isinstance(zones, dict) or any(
+            zone not in AZURE_DATA_ZONES or (factor is not None and (isinstance(factor, bool)
+                                                                  or not isinstance(factor, (int, float)) or factor < 1))
+            for zone, factor in zones.items())):
+        raise ValueError(f"{path}: {name}.azure_premium must be null or an object of zone factors, each a number "
+                         f"of at least 1 or null (zones: {', '.join(AZURE_DATA_ZONES)})")
     since = rates.get("priced_since")
     if since is not None:
         try:

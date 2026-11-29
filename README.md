@@ -108,7 +108,8 @@ All write the same kind of ledger and print the same report. An import keeps its
 | Your own vLLM server | `vllm serve <model> ... --middleware prefixwise.PrefixwiseMiddleware`: no proxy, no port change ([docs/VLLM.md](docs/VLLM.md)) |
 | vLLM with LMCache | the same `--middleware` flag, or `prefixwise serve --upstream <url>` in front, which detects the engine ([docs/LMCACHE.md](docs/LMCACHE.md)) |
 | SGLang, with or without HiCache | `prefixwise serve --upstream <url>` in front; it detects the engine ([docs/SGLANG.md](docs/SGLANG.md)) |
-| Your own Python code | `client = prefixwise.wrap(Anthropic())` (or OpenAI, Google Cloud's `AnthropicVertex`, or a Bedrock runtime client) |
+| Your own Python code | `client = prefixwise.wrap(Anthropic())` (or OpenAI, Google Cloud's `AnthropicVertex`, Azure's `AzureOpenAI` and `AnthropicFoundry`, or a Bedrock runtime client) |
+| Azure OpenAI, or Claude in Microsoft Foundry | `prefixwise serve --upstream https://<resource>.openai.azure.com` (Claude in Foundry: `https://<resource>.services.ai.azure.com`), with each deployment's zone in `PREFIXWISE_AZURE_DEPLOYMENTS` ([docs/GUIDE.md](docs/GUIDE.md#azure-openai-and-claude-in-microsoft-foundry)); not yet run against a live Azure resource |
 | LiteLLM (also Claude Code through a LiteLLM proxy) | `litellm.callbacks = [PrefixwiseCallback()]`, or `callbacks: prefixwise.litellm_callback.prefixwise_callback` in the proxy server's config |
 | Claude Code or Codex on a subscription | `prefixwise import claude-code` / `prefixwise import codex` |
 | A gateway's request log (JSON Lines) | `prefixwise import gateway --path requests.jsonl`: yesterday's traffic, the live proxy's verdicts, nothing changed in production |

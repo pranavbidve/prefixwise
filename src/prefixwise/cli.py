@@ -143,6 +143,11 @@ def cmd_serve(args) -> int:
     # Mock is decided once, as the proxy decides it, so nothing below contacts an upstream that will
     # not be used: the engine probe would send it the API key.
     mock = bool(args.mock) or os.environ.get("PREFIXWISE_MOCK_UPSTREAM") == "1" or not upstream
+    from .pricing import AZURE_SETTING, PriceTable, parse_azure_deployments
+    try:  # refused before anything is contacted
+        parse_azure_deployments(os.environ.get(AZURE_SETTING), prices=PriceTable.load(args.prices))
+    except ValueError as exc:
+        sys.exit(f"prefixwise: {exc}")
     if not mock:
         from .proxy import checked_upstream
         try:  # before the probe: a URL nothing could be sent to is refused, not tried
@@ -750,7 +755,9 @@ def cmd_check(args) -> int:
     watch = check.VolatileWatch()
     try:
         # fixes=(): the gate judges the agent as it is, whatever PREFIXWISE_FIXES says in this shell
-        proxy = PrefixwiseProxy(ledger_path=ledger, mock=True, upstreams=None, otel="", fixes=())
+        # (and no Azure setting: the gate's mock has no Azure upstream to price)
+        proxy = PrefixwiseProxy(ledger_path=ledger, mock=True, upstreams=None, otel="", fixes=(),
+                                azure_deployments="")
     except ValueError as exc:
         print(f"prefixwise: {exc}", file=sys.stderr)
         return 2

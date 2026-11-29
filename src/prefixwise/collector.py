@@ -25,7 +25,8 @@ from .details import Facts, detail_for, last_block_marked, last_marker_shared, m
 from .diagnostics import AgreementScorer
 from .ledger import Ledger, LedgerEntry, avoidable_for_turn, held_for_turn, missed_for_turn, unread_write
 from .lifetime import LEDGER_SQL, LifetimeTracker
-from .pricing import (PriceTable, breakdown, cache_reported, completion_tokens_of, normalize_usage, priced_as,
+from .pricing import (PriceTable, WarnOnce, azure_passed_over_warning, azure_priced_as, azure_zone, breakdown,
+                      cache_reported, completion_tokens_of, normalize_usage, priced_as,
                       write_reported)
 from .prom import Metrics
 from .records import RecordError, TurnRecord
@@ -149,6 +150,7 @@ class Collector:
                  scorer: AgreementScorer | None = None):
         self.ledger = ledger
         self.prices = prices
+        self._azure_warned = WarnOnce()  # Azure deployments warned of, by kind of warning
         self.metrics = metrics or Metrics()
         self.scorer = scorer or AgreementScorer()
         self._lock = threading.RLock()
@@ -318,6 +320,20 @@ class Collector:
         prior_system = [b for b in prior.blocks if b.role == "system"]
         carried = prior_system[sum(1 for b in head if b.role == "system"):]
         return head + carried + old_msgs + new_msgs, prior
+
+    def _declared(self, rec: TurnRecord) -> str | None:
+        """The model a record says is declared behind its Azure deployment, when this collector's price
+        table names it (exact, dated or cloud id: `PriceTable.row_of`), as an edge checks at startup. A
+        record from an edge with another table, or an older edge, may carry one it does not: it is
+        ignored (the zone still applies), with one warning per deployment."""
+        model = rec.azure_model
+        if not model or self.prices.row_of(model)[1] is not None:
+            return model
+        if self._azure_warned.first(("unknown model", rec.azure_deployment or rec.model)):
+            print(f"prefixwise: a record for Azure deployment {rec.model!r} declares {model!r}, which this "
+                  "collector's price table does not name: priced by the model the response names instead",
+                  file=sys.stderr)
+        return None
 
     def _ingest_locked(self, rec: TurnRecord, write: bool = True) -> tuple[dict, LedgerEntry]:
         """Classify against the conversation's previous turn, write the row, then commit the new
@@ -523,8 +539,18 @@ class Collector:
         # Priced as the model that answered, never as the one that was asked for: behind a gateway's
         # fallback routing they can be different models at different prices.
         # (On Bedrock the answer names the model only; the endpoint that was called sets the price. On
-        # Google Cloud no id names it: the location the request was sent to does.)
-        priced_model = str(priced_as(rec.model, rec.response_model, rec.vertex_location) or rec.model)
+        # Google Cloud no id names it: the location the request was sent to does. On Azure, the zone its
+        # deployment was declared in.)
+        if azure_zone(rec.azure_zone) is not None:
+            deployment = rec.azure_deployment or rec.model  # as sent
+            declared = self._declared(rec)
+            priced, passed = azure_priced_as(rec.model, rec.response_model, rec.azure_zone, declared, self.prices,
+                                             provider, deployment)
+            priced_model = str(priced or rec.model)
+            if passed and self._azure_warned.first(("passed over", deployment)):
+                print(azure_passed_over_warning(deployment, declared, rec.response_model or rec.model), file=sys.stderr)
+        else:
+            priced_model = str(priced_as(rec.model, rec.response_model, rec.vertex_location) or rec.model)
         held = held_for_turn(prev, result.cause.value, cached)
         entry = LedgerEntry(
             session_id=session_id, agent_id=rec.agent_id,
@@ -546,6 +572,8 @@ class Collector:
             divergence_role=div["role"] if div else None, divergence_index=div["index"] if div else None,
             detail=detail, cache_ttl_seconds=rec.ttl_seconds, overhead_ms=rec.overhead_ms,
             cache_age_seconds=cache_age,
+            # on Azure, `model` is the deployment as sent: the id priced is kept for the report
+            priced_model=priced_model if rec.azure_zone else None,
         )
         if rec.fallback_from and entry.cost is not None:
             # A server-side fallback's declined attempts that produced output are billed too, each at its
@@ -553,6 +581,9 @@ class Collector:
             # answering attempt's alone). One declined before any output is billed only in some refusal
             # categories, which the usage does not carry: not priced (the cost is then understated).
             for declined_model, attempt in _declined_attempts(usage):
+                # (on a declared Azure deployment, in its zone too)
+                declined_model = str(priced_as(declined_model, declined_model, azure_zone_of=rec.azure_zone)
+                                     or declined_model)
                 extra = self.prices.cost_fields(declined_model, provider, attempt)
                 if extra["cost"] is None:  # a rate not known: the request's cost is not known
                     entry.cost = entry.cost_cache_read = entry.cost_input = None

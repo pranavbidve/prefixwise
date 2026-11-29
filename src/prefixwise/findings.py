@@ -8,6 +8,8 @@ waste cost, the fix for each cause, and what was expected.
 
 from __future__ import annotations
 
+import re
+
 from . import metrics
 from .fixes import DETAIL_ADVICE, FIX_ADVICE, FIX_STATUS
 from .pricing import PriceTable
@@ -258,6 +260,33 @@ def unread_writes(ledger, since: float | None = None, until: float | None = None
             for m, n, tok, cost, priced in rows]
 
 
+_AZURE_PRICED = re.compile(r"^azure/(?:global|us|eu|apac)/")
+
+
+def _priced_by(ledger, since: float | None, until: float | None) -> dict:
+    """For each model (column) that has priced rows recorded with a `priced_model` (Azure's, where the
+    column is the deployment): {"ids": the ids those rows were priced by, "plain": whether the model also
+    has priced rows without one}. {} on a ledger from before schema 10."""
+    clauses, args = ["cost IS NOT NULL"], []
+    for col, op, val in (("recorded_at", ">=", since), ("recorded_at", "<", until)):
+        if val is not None:
+            clauses.append(f"{col} {op} ?")
+            args.append(val)
+    import sqlite3
+    try:
+        with ledger.reader() as conn:
+            rows = conn.execute(f"SELECT DISTINCT model, priced_model FROM entries WHERE {' AND '.join(clauses)}",
+                                args).fetchall()
+    except sqlite3.OperationalError:  # no priced_model column: an older ledger, read as it is
+        return {}
+    out: dict = {}
+    plain = {m for m, p in rows if p is None}
+    for model, priced in rows:
+        if priced is not None:
+            out.setdefault(model, {"ids": set(), "plain": model in plain})["ids"].add(priced)
+    return out
+
+
 def findings(ledger, since: float | None = None, until: float | None = None,
              prices: PriceTable | None = None) -> dict:
     """The facts a person needs, for the whole ledger or a time window."""
@@ -292,6 +321,7 @@ def findings(ledger, since: float | None = None, until: float | None = None,
     expected.sort(key=lambda x: (-(x["missed_cost_usd"] or 0), -(x["missed_tokens"] or 0), -x["requests"]))  # what cost most first
     table = prices or PriceTable.load(None)
     unpriced, approximate, earlier_rate = [], [], []
+    priced_by = _priced_by(ledger, since, until)  # Azure rows: {deployment: {ids priced}}; the rest have none
     for row in metrics.query(ledger, ["requests", "requests_priced", "prompt_tokens"], by="model", **window):
         model = row["model"]
         if not model or not row["requests"]:
@@ -300,6 +330,15 @@ def findings(ledger, since: float | None = None, until: float | None = None,
             if row["prompt_tokens"]:  # (none of its responses reported usage: counted below, not a missing rate)
                 unpriced.append(model)
             continue
+        for priced in sorted(priced_by.get(model, {}).get("ids", ())):
+            # On Azure the model column is the deployment: what was priced is the model the response named
+            # (or the one declared behind the deployment), in its zone.
+            key, _, approx = table.resolve(priced)
+            name = _AZURE_PRICED.sub("", priced)
+            if approx and (model if name == model else f"{model} ({name})", key) not in approximate:
+                approximate.append((model if name == model else f"{model} ({name})", key))
+        if model in priced_by and not priced_by[model]["plain"]:
+            continue  # only Azure rows: their model column was not what was priced
         key, rates, approx = table.resolve(model)
         if approx:
             approximate.append((model, key))

@@ -255,7 +255,7 @@ def replay(entries: list[dict], ledger_path: str, *, engine: str | None = None, 
         # (a remote collector, an engine, KV events, fixes) leaks into the replay.
         proxy = PrefixwiseProxy(ledger_path=ledger_path, mock=False, upstream_url="http://gateway-log.invalid",
                                 hmac_key=hmac_key or b"", engine=engine or "", kv_events="", fixes=(), otel="",
-                                collector_url="", prices=prices)
+                                collector_url="", prices=prices, azure_deployments="")
         ctxs: dict[int, dict] = {}
         try:
             _run(events, entries, proxy, clock, ctxs, stats, is_responses_body, count_since)

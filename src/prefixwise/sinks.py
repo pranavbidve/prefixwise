@@ -45,10 +45,16 @@ _CLICKHOUSE_PERMANENT = {"16", "27", "47", "53", "60", "62", "81", "117", "497",
 
 def row_dict(entry, at: float | None = None) -> dict:
     """A ledger row as a sink receives it: the entry's fields (booleans as 0/1, as in the ledger)
-    plus recorded_at."""
-    d = {k: (int(v) if isinstance(v, bool) else v) for k, v in asdict(entry).items()}
+    plus recorded_at. A field in _OMITTED_WHEN_EMPTY is left out when it is None, so a table made
+    before it (a ClickHouse table without the column) keeps taking the rows that never carry it."""
+    d = {k: (int(v) if isinstance(v, bool) else v) for k, v in asdict(entry).items()
+         if not (k in _OMITTED_WHEN_EMPTY and v is None)}
     d["recorded_at"] = at if at is not None else time.time()
     return d
+
+
+# Schema 10's priced_model has a value on Azure rows only: other rows reach a sink without the key.
+_OMITTED_WHEN_EMPTY = ("priced_model",)
 
 
 class JSONLSink:
