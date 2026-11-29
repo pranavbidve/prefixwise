@@ -142,11 +142,47 @@ CREATE TABLE prefixwise.entries (
 ) ENGINE = MergeTree ORDER BY (model, recorded_at);
 ```
 
-A table made from an earlier version of this statement needs each newer column added before rows that carry it
-arrive, for example for schema 8: `ALTER TABLE prefixwise.entries ADD COLUMN lifetime_evidence Nullable(UInt8)`,
-and for schema 9: `ALTER TABLE prefixwise.entries ADD COLUMN IF NOT EXISTS cache_age_seconds Nullable(Float64), ADD COLUMN IF NOT EXISTS missed_tokens Nullable(Int64), ADD COLUMN IF NOT EXISTS missed_cost Nullable(Float64)`. Schema 10's `priced_model` is sent only on Azure rows (a row without it has no key), so only a table that will receive Azure rows needs it, added before the first one arrives: `ALTER TABLE prefixwise.entries ADD COLUMN IF NOT EXISTS priced_model Nullable(String)`.
+**Older tables.** Every column of the first version of this statement (schema 6) is sent on every row, null when
+empty. The columns added since are sent to ClickHouse only on a row that has a value for them. A row without one
+has no key, and a table that has the column stores NULL there, its default (as in the statements above; a column
+you gave a DEFAULT gets that default while `input_format_defaults_for_omitted_fields` is on, ClickHouse's default,
+and NULL when it is off):
 
-`cause` is null on a failure row (`status` >= 400 or `error` set); booleans arrive as 0/1. A sink receives rows
+| column | schema | rows that have a value |
+|---|---|---|
+| `cost_cache_read`, `cost_input`, `cost_cache_write`, `cost_output` | 7 | every priced row: most rows |
+| `lifetime_evidence` | 8 | almost every turn after a session's first on a provider that states no cache lifetime (OpenAI and others; never Anthropic): whether its unchanged prefix was still read after the gap |
+| `cache_age_seconds` | 9 | every turn after a session's first on its model: most rows |
+| `missed_tokens`, `missed_cost` | 9 | an expiry (`ttl_expired`) that gets a figure: Anthropic rows only today |
+| `priced_model` | 10 | Azure rows of deployments declared in a Data Zone or with a model |
+
+So a table needs every column of the first version, and each later column before the first row with a value for
+it arrives. What happens to a row that names a column the table lacks depends on ClickHouse's
+`input_format_skip_unknown_fields`, which the sink does not set (yours applies; on by default since ClickHouse
+22.6). On, ClickHouse skips that key and stores the rest of the row: the column stays empty for that row, also
+after you add it. Off, ClickHouse refuses the whole insert (error 117, "Unknown field found while parsing
+JSONEachRow format"), which the sink treats as a permanent error: it drops the batch and counts it (`dropped`),
+every row in it, also those that had no such value. Those rows are still in the ledger (`prefixwise export`).
+
+To bring a table from any earlier version of the statement to schema 10:
+
+```sql
+ALTER TABLE prefixwise.entries
+    ADD COLUMN IF NOT EXISTS cost_cache_read Nullable(Float64), ADD COLUMN IF NOT EXISTS cost_input Nullable(Float64),
+    ADD COLUMN IF NOT EXISTS cost_cache_write Nullable(Float64), ADD COLUMN IF NOT EXISTS cost_output Nullable(Float64),
+    ADD COLUMN IF NOT EXISTS lifetime_evidence Nullable(UInt8),
+    ADD COLUMN IF NOT EXISTS cache_age_seconds Nullable(Float64), ADD COLUMN IF NOT EXISTS missed_tokens Nullable(Int64),
+    ADD COLUMN IF NOT EXISTS missed_cost Nullable(Float64),
+    ADD COLUMN IF NOT EXISTS priced_model Nullable(String);
+```
+
+The JSONL sink writes every key on every line, null when empty, except `priced_model`, which is written only
+with a value. A sink of your own (a `LedgerSink` passed to `Ledger.add_sink`) still receives every field of the
+entry, the later columns included as None when empty, so if it inserts into a table it must handle the newer
+columns itself: add them to the table, or leave them out of its rows while they are None.
+
+In the rows the JSONL and ClickHouse sinks write, `cause` is null on a failure row (`status` >= 400 or `error` set)
+and booleans arrive as 0/1; a sink of your own gets the entry's Python values. A sink receives rows
 from the moment it is configured; earlier rows are in the ledger (`prefixwise export`). A ClickHouse error that
 names a permanent cause (a schema mismatch) drops the batch and is counted, while a busy server is retried.
 
