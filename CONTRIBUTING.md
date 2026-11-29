@@ -51,11 +51,12 @@ Each release:
 1. Set `version` in `pyproject.toml` and `__version__` in `src/prefixwise/__init__.py`.
 2. Move the CHANGELOG's "unreleased" heading to the version and date, and merge to `main`.
 3. Tag the merge: `git tag v0.3.0 && git push origin v0.3.0`.
-   Then move the minor tag the GitHub Action resolves (`uses: tejachavali/prefixwise@v0.12`) to the same commit:
-   `git fetch --tags --force origin && git tag -f v0.12 v0.3.0 && git push -f origin v0.12` (same minor as the release).
 4. `.github/workflows/release.yml` checks that the tag matches the version, runs the tests, builds, publishes to PyPI,
    then creates the GitHub Release from that version's CHANGELOG section with the same files (so the Releases page
    never lags PyPI). `tests/test_release.py` fails early if the CHANGELOG has no section for the current version.
+5. Once that workflow has finished (the version is on PyPI), move the minor tag the GitHub Action resolves
+   (`uses: tejachavali/prefixwise@v0.3`) to the release: `git fetch --tags --force origin && git tag -f v0.3 v0.3.0 &&
+   git push -f origin v0.3`. Moved earlier, a job on the minor tag could use inputs the PyPI version does not know.
 
 ## Security
 
