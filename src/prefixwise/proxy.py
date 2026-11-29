@@ -71,6 +71,7 @@ from .fixes import apply_fixes, auto_breakpoints, cache_key_for, parse_fixes
 from . import api
 from .pricing import PriceTable, breakdown, cache_reported, completion_tokens_of, normalize_usage  # noqa: F401 (re-exported)
 from .pricing import (AZURE_SETTING, WarnOnce, azure_declared, azure_passed_over_warning, azure_priced_as,
+                      azure_substitution_warning,
                       parse_azure_deployments, vertex_location)
 from .engines import azure_host, host_in
 from .ledger import Ledger, LedgerEntry
@@ -1681,13 +1682,19 @@ class PrefixwiseProxy:
 
     def _warn_passed_over(self, rec) -> None:
         """An edge sending its records to a remote collector says, once per deployment, when the model
-        declared behind a deployment is passed over for a different model the response names (the
-        collector, which prices it, says so too)."""
+        declared behind a deployment is passed over for a different model the response names, or priced in
+        place of a response of its family that the table has no row for (the collector, which prices it,
+        says so too). Each says what this version's pricing does with the edge's own table: the edge
+        cannot tell which version the collector is, and an older one prices as its own version does."""
         deployment = rec.azure_deployment or rec.model
-        _, passed = azure_priced_as(rec.model, rec.response_model, rec.azure_zone, rec.azure_model,
-                                    self.collector.prices, rec.provider, deployment)
+        priced, passed, substituted = azure_priced_as(rec.model, rec.response_model, rec.azure_zone,
+                                                      rec.azure_model, self.collector.prices, rec.provider, deployment)
         if passed and self._azure_warned.first(("passed over", deployment)):
             print(azure_passed_over_warning(deployment, rec.azure_model, rec.response_model or rec.model),
+                  file=sys.stderr)
+        if substituted and self._azure_warned.first(("same family", deployment)):
+            print(azure_substitution_warning(deployment, rec.response_model or rec.model, rec.azure_model,
+                                             priced=self.collector.prices.rates_for(priced) is not None),
                   file=sys.stderr)
 
     def azure_pricing(self, deployment, provider: str, sent_model=None) -> dict:
