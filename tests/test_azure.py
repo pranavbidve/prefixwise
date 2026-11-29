@@ -1275,3 +1275,99 @@ def test_a_declared_model_whose_price_has_lapsed_still_starts(tmp_path):
                                                              "cache_read": 0.1, "valid_until": "2020-01-01"}}}))
     proxy = PrefixwiseProxy(mock=True, ledger_path=":memory:", prices=str(prices), azure_deployments="d=promo-model@us")
     assert proxy.azure_deployments == {"d": ("us", "promo-model")}
+
+
+@pytest.mark.parametrize("model", ["claude-haiku-3", "claude-opus-1", "claude-opus-9-9", "claude-opus-5-6"])
+def test_a_declared_model_is_never_the_nearest_of_its_family(monkeypatch, model):
+    """A model of a listed family that has no row of its own is refused, not priced as a neighbour."""
+    entry = f"mini={model}@us"
+    with pytest.raises(ValueError, match=SETTING) as exc:
+        parse_azure_deployments(entry, prices=T)
+    assert repr(entry) in str(exc.value)
+    monkeypatch.setenv(SETTING, entry)
+    with pytest.raises(ValueError, match=SETTING):
+        PrefixwiseProxy(mock=True, ledger_path=":memory:")
+    assert T.row_of(model) == (None, None) and T.resolve(model)[2]  # (the report's approximation is untouched)
+
+
+@pytest.mark.parametrize("model,row", [("gpt-6-sol-2026-11-01", "gpt-6-sol"),
+                                       ("claude-haiku-4-5-20251001", "claude-haiku-4-5"),
+                                       ("us.anthropic.claude-opus-5-5-v1:0", "claude-opus-5-5"),
+                                       ("gpt-6-sol", "gpt-6-sol")])
+def test_exact_dated_and_cloud_ids_are_accepted_as_their_row(model, row):
+    assert parse_azure_deployments(f"d={model}@us", prices=T) == {"d": ("us", model)}
+    assert T.row_of(model)[0] == row
+
+
+class _After(__import__("datetime").date):
+    """2026-12-01: GPT-5.6 Sol's promotional price (valid until 2026-11-30) has ended."""
+
+    @classmethod
+    def today(cls):
+        return __import__("datetime").date(2026, 12, 1)
+
+
+def test_an_answer_whose_row_has_no_rate_today_stays_unpriced(monkeypatch):
+    """The declared model stands in only for an answer the table has no row for, not one whose price ended."""
+    import prefixwise.pricing as pricing
+    monkeypatch.setattr(pricing, "date", _After)
+    assert T.rates_for("gpt-5.6-sol") is None and T.rates_for("gpt-5.6-terra") is not None
+    assert parse_azure_deployments("d=gpt-5.6-terra@us", prices=T) == {"d": ("us", "gpt-5.6-terra")}
+    priced = priced_as("d", "gpt-5.6-sol", azure_zone_of="us", azure_model="gpt-5.6-terra", prices=T,
+                       provider="openai")
+    assert priced == "azure/us/gpt-5.6-sol" and T.request_cost(priced, "openai", CHAT_USAGE) is None
+    c = Collector(Ledger(":memory:"), T)
+    rec = TurnRecord(provider="openai", api="chat", model="d", session_id="s", agent_id="a", request_id="r1",
+                     usage=CHAT_USAGE, response_model="gpt-5.6-sol", azure_zone="us", azure_model="gpt-5.6-terra")
+    assert c.ingest(rec)[1].cost is None
+    # an answer the table has no row for at all is priced as the declared model, as before
+    rec.request_id, rec.response_model = "r2", "my-deployment-name"
+    assert c.ingest(rec)[1].cost == pytest.approx(T.request_cost("azure/us/gpt-5.6-terra", "openai", CHAT_USAGE))
+
+
+def test_the_warned_deployments_are_capped(monkeypatch, capsys):
+    """The cap bounds memory, not the warnings: each new deployment is warned of."""
+    import prefixwise.proxy as proxy_mod
+    monkeypatch.setattr(proxy_mod, "AZURE_WARNED_MAX", 5)
+    proxy = PrefixwiseProxy(mock=True, ledger_path=":memory:", azure_deployments=f"*={CLAUDE}@us")
+    for i in range(8):
+        proxy.azure_pricing(f"d{i}", "openai")
+    assert len(proxy._azure_dropped) == 5
+    assert capsys.readouterr().err.count(f"prefixwise: {SETTING}:") == 8
+
+
+def test_the_report_names_an_approximation_on_azure_rows_by_the_model_priced(tmp_path):
+    """On Azure the model column is the deployment: the note reads the id the row was priced by."""
+    from prefixwise.findings import findings
+    usage = {"input_tokens": 1000, "output_tokens": 10, "cache_read_input_tokens": 0, "cache_creation_input_tokens": 0}
+    ledger = Ledger(str(tmp_path / "r.db"))
+    c = Collector(ledger, T)
+    for i, (model, answered, zone, declared) in enumerate([
+            ("claude-opus-5-6", "claude-opus-5-6", None, None),  # not Azure's: as before
+            ("dep2", "claude-opus-5-6", "us", None),  # Azure, answered by a model priced by approximation
+            ("dep3", CLAUDE, "us", None),  # Azure, exact
+            ("claude-opus-5-7", "claude-opus-5-7", "us", CLAUDE)]):  # a deployment named like a model, declared exact
+        rec = TurnRecord(provider="anthropic", api="chat", model=model, session_id=f"s{i}", agent_id="a",
+                         request_id=f"r{i}", usage=usage, response_model=answered, azure_zone=zone, azure_model=declared)
+        c.ingest(TurnRecord.from_dict(rec.to_dict()))
+    with ledger.reader() as conn:
+        assert conn.execute("SELECT model, priced_model FROM entries ORDER BY id").fetchall() == [
+            ("claude-opus-5-6", None), ("dep2", "azure/us/claude-opus-5-6"), ("dep3", f"azure/us/{CLAUDE}"),
+            ("claude-opus-5-7", f"azure/us/{CLAUDE}")]
+    assert findings(ledger, prices=T)["approximate_prices"] == [("claude-opus-5-6", "claude-opus-5-5"),
+                                                                ("dep2 (claude-opus-5-6)", "claude-opus-5-5")]
+
+
+def test_the_report_reads_a_ledger_from_before_the_priced_model_column():
+    import contextlib
+    import sqlite3
+    from prefixwise.findings import _priced_by
+
+    class Old:
+        @contextlib.contextmanager
+        def reader(self):
+            conn = sqlite3.connect(":memory:")
+            conn.execute("CREATE TABLE entries (model TEXT, cost REAL, recorded_at REAL)")
+            yield conn
+
+    assert _priced_by(Old(), None, None) == {}

@@ -1691,7 +1691,9 @@ class PrefixwiseProxy:
             with self._lock:
                 warn = deployment not in self._azure_dropped
                 self._azure_dropped.add(deployment)
-                while len(self._azure_dropped) > 10_000:  # (bounded: deployment names come from requests)
+                # The cap bounds memory (deployment names come from requests), not the warnings: a client
+                # naming ever new deployments gets one each, and one dropped from the set can be warned of again.
+                while len(self._azure_dropped) > AZURE_WARNED_MAX:
                     self._azure_dropped.pop()
             if warn:
                 print(f"prefixwise: {AZURE_SETTING}: the model declared for deployment {deployment!r} ({model}) is "
@@ -2345,6 +2347,7 @@ CLASSIFIED_PATHS = ("/v1/chat/completions", "/v1/responses", "/v1/messages")
 _ALIASES = {p[len("/v1"):]: p for p in CLASSIFIED_PATHS}
 LOCAL_PATHS = ("/health", "/ledger", "/tasks")
 QUERY_KEY = "x-prefixwise-internal-query"  # carries the client's query string to the forwarder
+AZURE_WARNED_MAX = 10_000  # deployments remembered as warned of a declared model of the other provider
 
 
 # Google Cloud's two ways to Claude, as a client pointed at the proxy sends them. Vertex AI (Google

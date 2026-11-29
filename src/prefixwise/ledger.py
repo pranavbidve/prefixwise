@@ -30,7 +30,7 @@ import sqlite3
 import sys
 from dataclasses import astuple, dataclass, fields
 
-SCHEMA_VERSION = 9
+SCHEMA_VERSION = 10
 
 
 @dataclass
@@ -100,6 +100,11 @@ class LedgerEntry:
     # `avoidable_*`: nothing in the request was wrong. None on every other row, and on older rows.
     missed_tokens: int | None = None
     missed_cost: float | None = None
+    # Schema 10: the id the request was priced by, where `model` is not it: on Azure, `model` is the
+    # deployment as sent, and the request is priced as the model the response named (or the one declared
+    # behind the deployment) in its zone (azure/<zone>/<model id>). What the report's "priced at a related
+    # model's rate" note reads for such rows. None on every other row, and on older rows.
+    priced_model: str | None = None
     schema_version: int = SCHEMA_VERSION
 
 
@@ -257,7 +262,8 @@ _MIGRATIONS = {"task_id": "TEXT", "request_id": "TEXT", "completion_tokens": "IN
                "cost_cache_read": "REAL", "cost_input": "REAL", "cost_cache_write": "REAL",
                "cost_output": "REAL",  # schema 7
                "lifetime_evidence": "INTEGER",  # schema 8
-               "cache_age_seconds": "REAL", "missed_tokens": "INTEGER", "missed_cost": "REAL"}  # schema 9
+               "cache_age_seconds": "REAL", "missed_tokens": "INTEGER", "missed_cost": "REAL",  # schema 9
+               "priced_model": "TEXT"}  # schema 10
 
 _COLUMNS = [f.name for f in fields(LedgerEntry)]
 

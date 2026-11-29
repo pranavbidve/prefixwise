@@ -187,7 +187,8 @@ class PriceTable:
             table.sources.append(path)
         return table
 
-    def resolve(self, model: str, today: date | None = None) -> tuple[str | None, dict | None, bool]:
+    def resolve(self, model: str, today: date | None = None,
+                family: bool = True) -> tuple[str | None, dict | None, bool]:
         """(table id, rates, approximate) for a model id. Exact, or a table id plus only a dated
         snapshot (-20261007; OpenAI's -2026-10-07 too, as approximate) and/or a cloud version suffix (-v1, -v1:0), optionally behind a cloud
         prefix ('us.anthropic.'); a different model that merely starts with a table id
@@ -195,8 +196,8 @@ class PriceTable:
         (claude-opus-4-9) is priced at the nearest version of that family in the table, the newest
         at or below it, else the nearest above, and `approximate` is True so the report can say so:
         a dash where the cost should be helps no one, and families keep their price across point
-        releases far more often than not. Rates past their valid_until date (promotional prices)
-        are unknown: (None, None, False)."""
+        releases far more often than not (family=False: no such approximation). Rates past their
+        valid_until date (promotional prices) are unknown: (None, None, False)."""
         if not model:
             return None, None, False
         key = model if model in self.models else None
@@ -211,7 +212,7 @@ class PriceTable:
                               rf"(0[1-9]|[12]\d|3[01])))?(-v\d+(:\d+)?)?$", model)
                 if m and (key is None or len(k) > len(key)):
                     key, approx = k, bool(m.group("dashed"))
-        if key is None:
+        if key is None and family:
             key, approx = self._nearest_in_family(model), True
         if key is None:
             return None, None, False
@@ -222,9 +223,11 @@ class PriceTable:
         return key, rates, approx
 
     def row_of(self, model: str) -> tuple[str | None, dict | None]:
-        """(table id, row) a model id resolves to (see `resolve`: a dated or cloud id is its model's row),
-        whatever the row's validity dates; (None, None) for an id the table has no row for."""
-        key, rates, _ = self.resolve(model, date.min)
+        """(table id, row) a model id names: the row itself, a dated id of it (gpt-6-sol-2026-11-01,
+        claude-haiku-4-5-20251001) or a cloud-prefixed one (us.anthropic.claude-opus-5-5-v1:0), whatever
+        the row's validity dates. Never the nearest model of a family (claude-haiku-3 is not Haiku 4.5):
+        (None, None) for an id the table has no row for."""
+        key, rates, _ = self.resolve(model, date.min, family=False)
         return key, rates
 
     def _nearest_in_family(self, model: str) -> str | None:
@@ -559,7 +562,7 @@ def priced_as(asked: str | None, answered: str | None, location: str | None = No
     (locations/<location>/publishers/anthropic/models/<model id>). On Azure nothing names it
     either: `azure_zone_of` is the zone the request's deployment was declared in, and the request is
     priced as azure/<zone>/<model id>. `azure_model`, the model declared behind that deployment,
-    is priced instead when `prices` has no rate for the model the response names (or the request,
+    is priced instead when `prices` has no row for the model the response names (or the request,
     when the response names none), and only when its row is `provider`'s."""
     zone = azure_zone(azure_zone_of)
     if zone is not None:
@@ -567,7 +570,7 @@ def priced_as(asked: str | None, answered: str | None, location: str | None = No
         row = prices.row_of(azure_model)[1] if (prices is not None and azure_model) else None
         if row is not None and provider is not None and row.get("provider") not in (None, provider):
             azure_model = None  # another provider's rates: never priced on this request
-        if azure_model and (not model or (prices is not None and prices.rates_for(f"azure/{zone}/{model}") is None)):
+        if azure_model and (not model or (prices is not None and prices.row_of(model)[1] is None)):
             model = azure_model
         return f"azure/{zone}/{model}" if model else None
     location = vertex_location(location)

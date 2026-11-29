@@ -548,6 +548,8 @@ class Collector:
             divergence_role=div["role"] if div else None, divergence_index=div["index"] if div else None,
             detail=detail, cache_ttl_seconds=rec.ttl_seconds, overhead_ms=rec.overhead_ms,
             cache_age_seconds=cache_age,
+            # on Azure, `model` is the deployment as sent: the id priced is kept for the report
+            priced_model=priced_model if rec.azure_zone else None,
         )
         if rec.fallback_from and entry.cost is not None:
             # A server-side fallback's declined attempts that produced output are billed too, each at its
