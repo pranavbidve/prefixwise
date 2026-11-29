@@ -547,6 +547,39 @@ def parse_azure_deployments(text: str | None, name: str = AZURE_SETTING,
     return out
 
 
+AZURE_WARNED_MAX = 10_000  # deployments remembered as warned of, per kind of warning
+
+
+class WarnOnce:
+    """Keys already warned of (an Azure deployment and the kind of warning), so each is warned of once.
+    At most AZURE_WARNED_MAX of them are kept, the oldest forgotten first: that bounds memory (the
+    deployment names come from requests), not the warnings, and a forgotten key can be warned of again."""
+
+    def __init__(self):
+        import threading
+        from collections import OrderedDict
+        self._seen: OrderedDict = OrderedDict()
+        self._lock = threading.Lock()
+
+    def first(self, key) -> bool:
+        """True the first time `key` is seen (since it was last forgotten)."""
+        with self._lock:
+            if key in self._seen:
+                return False
+            self._seen[key] = None
+            while len(self._seen) > AZURE_WARNED_MAX:
+                self._seen.popitem(last=False)
+            return True
+
+    def __len__(self) -> int:
+        return len(self._seen)
+
+
+def azure_passed_over_warning(deployment, declared, answered) -> str:
+    return (f"prefixwise: {AZURE_SETTING}: deployment {str(deployment)!r} is declared {declared!r}, but its "
+            f"response names {str(answered)!r}: priced as the model the response names")
+
+
 def azure_declared(deployments: dict, deployment: str | None) -> tuple[str, str | None] | None:
     """(zone, model or None) a deployment is declared with (the `*` entry for one not named), or None:
     undeclared, and priced at the Global rate."""
@@ -555,9 +588,44 @@ def azure_declared(deployments: dict, deployment: str | None) -> tuple[str, str 
     return deployments.get("*")
 
 
+def azure_echoes(answered, deployment) -> bool:
+    """The response's model is the deployment's own name, as sent (trimmed, any case): it names no model."""
+    return (bool(answered) and bool(deployment)
+            and str(answered).strip().lower() == str(deployment).strip().lower())
+
+
+def azure_priced_as(asked: str | None, answered: str | None, zone: str | None, azure_model: str | None,
+                    prices: "PriceTable | None", provider: str | None,
+                    deployment: str | None = None) -> tuple[str | None, bool]:
+    """(the id an Azure request is priced by, azure/<zone>/<model id>; whether a declared model was passed
+    over for a different model the response names). In this order:
+    1. the response names the deployment itself (`azure_echoes`, `deployment` being the deployment as
+       sent): the declared model, when one is;
+    2. the response names a model the table has a row for (exact, dated or cloud id): that row, and
+       unpriced when the row has no rate today (a promotion that ended);
+    3. it names a model of a family the table lists: that family's nearest row (the report says so);
+    4. the table cannot place it at all, or there is no response model: the declared model.
+    The response's model is the request's when the response names none. A declared model whose row is
+    another provider's than `provider` is never used."""
+    zone = azure_zone(zone)
+    model = answered or asked
+    row = prices.row_of(azure_model)[1] if (prices is not None and azure_model) else None
+    if row is not None and provider is not None and row.get("provider") not in (None, provider):
+        azure_model = None  # another provider's rates: never priced on this request
+    passed_over = False
+    if azure_model and azure_echoes(model, deployment):
+        model = azure_model
+    elif azure_model and (not model or (prices is not None and prices.resolve(model, date.min)[0] is None)):
+        model = azure_model
+    elif azure_model and prices is not None:
+        passed_over = prices.resolve(model, date.min)[0] != prices.row_of(azure_model)[0]
+    return (f"azure/{zone}/{model}" if model else None), passed_over
+
+
 def priced_as(asked: str | None, answered: str | None, location: str | None = None, *,
               azure_zone_of: str | None = None, azure_model: str | None = None,
-              prices: "PriceTable | None" = None, provider: str | None = None) -> str | None:
+              prices: "PriceTable | None" = None, provider: str | None = None,
+              deployment: str | None = None) -> str | None:
     """The id to price a request by. The model that answered, as the provider names it, since a
     gateway's fallback can answer with another model; but on Bedrock the answer names the model
     only (claude-sonnet-4-5-20250929), and the price depends on the endpoint that was called. So a
@@ -566,21 +634,10 @@ def priced_as(asked: str | None, answered: str | None, location: str | None = No
     client's region), and a Claude model is priced as Google's resource name for it there
     (locations/<location>/publishers/anthropic/models/<model id>). On Azure nothing names it
     either: `azure_zone_of` is the zone the request's deployment was declared in, and the request is
-    priced as azure/<zone>/<model id>. `azure_model`, the model declared behind that deployment,
-    is priced instead when `prices` cannot place the model the response names at all, even by
-    family (or the request, when the response names none), and only when its row is `provider`'s."""
-    zone = azure_zone(azure_zone_of)
-    if zone is not None:
-        model = answered or asked
-        row = prices.row_of(azure_model)[1] if (prices is not None and azure_model) else None
-        if row is not None and provider is not None and row.get("provider") not in (None, provider):
-            azure_model = None  # another provider's rates: never priced on this request
-        # The response first: an id the table names (exact, dated, cloud) is priced as its row, unpriced when
-        # that row has no rate today; one of a family it lists, by that family (and the report says so). The
-        # declared model stands in only for an answer the table cannot place at all (the deployment's name).
-        if azure_model and (not model or (prices is not None and prices.resolve(model, date.min)[0] is None)):
-            model = azure_model
-        return f"azure/{zone}/{model}" if model else None
+    priced as azure/<zone>/<model id>, `azure_model` (the model declared behind `deployment`)
+    standing in as `azure_priced_as` says."""
+    if azure_zone(azure_zone_of) is not None:
+        return azure_priced_as(asked, answered, azure_zone_of, azure_model, prices, provider, deployment)[0]
     location = vertex_location(location)
     if location is not None:
         model = answered or asked

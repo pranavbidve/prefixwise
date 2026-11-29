@@ -70,7 +70,8 @@ from .fingerprint import Fingerprinter, cache_markers, without_cache_markers
 from .fixes import apply_fixes, auto_breakpoints, cache_key_for, parse_fixes
 from . import api
 from .pricing import PriceTable, breakdown, cache_reported, completion_tokens_of, normalize_usage  # noqa: F401 (re-exported)
-from .pricing import AZURE_SETTING, azure_declared, parse_azure_deployments, vertex_location
+from .pricing import (AZURE_SETTING, WarnOnce, azure_declared, azure_passed_over_warning, azure_priced_as,
+                      parse_azure_deployments, vertex_location)
 from .engines import azure_host, host_in
 from .ledger import Ledger, LedgerEntry
 from .collector import (Collector, LANE_THREADS, MAX_SESSIONS, _CONVERSATION, _Lane,  # noqa: F401 (re-exported)
@@ -801,7 +802,7 @@ class PrefixwiseProxy:
         self.azure_deployments = parse_azure_deployments(
             azure_deployments if azure_deployments is not None else os.environ.get(AZURE_SETTING),
             prices=self.collector.prices)
-        self._azure_dropped: set = set()  # deployments warned of a declared model of the other provider
+        self._azure_warned = WarnOnce()  # Azure deployments warned of, by kind of warning
         self.mock = mock if mock is not None else (
             not (self.upstream_url or self.upstreams) or os.environ.get("PREFIXWISE_MOCK_UPSTREAM") == "1")
         if not self.mock:  # a bad upstream would otherwise fail on every request, with a bare 500
@@ -1496,6 +1497,8 @@ class PrefixwiseProxy:
             verdict = self.engine_events.request_done(ctx["engine_token"], cached if reported else None,
                                                       prompt_tokens)
         rec = self._record(ctx, status, fps, usage=usage, payload=payload, engine_verdict=verdict)
+        if rec.azure_model and getattr(self.collector, "remote", False):
+            self._warn_passed_over(rec)  # (a local collector warns as it prices)
         result, entry = self.collector.ingest(rec)
         with self._lock:
             self._release_prefix(ctx, done_session=ctx["session_id"])
@@ -1571,6 +1574,7 @@ class PrefixwiseProxy:
             response_model=(model if fallback else str(payload["model"]) if payload.get("model") else None),
             vertex_location=ctx.get("vertex_location"),
             azure_zone=ctx.get("azure_zone"), azure_model=ctx.get("azure_model"),
+            azure_deployment=ctx.get("azure_deployment"),
             fallback_from=ctx["model"] if fallback is not None else None,
             thread_start_unseen=thread.get("kind") == "continue" and not thread.get("seen"),
             response_id=payload.get("id"), native_reason=native_reason_from(payload) if payload else None,
@@ -1675,34 +1679,44 @@ class PrefixwiseProxy:
         found = azure_route(path)
         return found if found is not None and self._azure_upstream(found["provider"]) else None
 
-    def azure_pricing(self, deployment, provider: str) -> dict:
-        """{"azure_zone", "azure_model"} for an Azure deployment as PREFIXWISE_AZURE_DEPLOYMENTS
-        declares it (its `*` entry for one not named), or {} when that changes no price: undeclared,
-        or declared `global` with no model, which is priced at the Global rate as any request whose
-        endpoint is not known (and so the record stays one an older collector reads). A declared
-        model is kept only when its row is the provider's (Azure OpenAI to an OpenAI row, Foundry to
-        an Anthropic one); one of the other provider's is dropped, with one warning per deployment."""
+    def _warn_passed_over(self, rec) -> None:
+        """An edge sending its records to a remote collector says, once per deployment, when the model
+        declared behind a deployment is passed over for a different model the response names (the
+        collector, which prices it, says so too)."""
+        deployment = rec.azure_deployment or rec.model
+        _, passed = azure_priced_as(rec.model, rec.response_model, rec.azure_zone, rec.azure_model,
+                                    self.collector.prices, rec.provider, deployment)
+        if passed and self._azure_warned.first(("passed over", deployment)):
+            print(azure_passed_over_warning(deployment, rec.azure_model, rec.response_model or rec.model),
+                  file=sys.stderr)
+
+    def azure_pricing(self, deployment, provider: str, sent_model=None) -> dict:
+        """{"azure_zone", "azure_model", "azure_deployment"} for an Azure deployment as
+        PREFIXWISE_AZURE_DEPLOYMENTS declares it (its `*` entry for one not named), or {} when that
+        changes no price: undeclared, or declared `global` with no model, which is priced at the
+        Global rate as any request whose endpoint is not known (and so the record stays one an older
+        collector reads). A declared model is kept only when its row is the provider's (Azure OpenAI to
+        an OpenAI row, Foundry to an Anthropic one); one of the other provider's is dropped, with one
+        warning per deployment. azure_deployment: the deployment, when it is not the model the request
+        is recorded with (`sent_model`: the deployment path's URL names it, the body another), so the
+        collector can tell a response that echoes the deployment's name."""
         declared = azure_declared(self.azure_deployments, deployment)
         if declared is None:
             return {}
         zone, model = declared
         row = self.collector.prices.row_of(model)[1] if model else None
         if row is not None and row.get("provider") not in (None, provider):
-            with self._lock:
-                warn = deployment not in self._azure_dropped
-                self._azure_dropped.add(deployment)
-                # The cap bounds memory (deployment names come from requests), not the warnings: a client
-                # naming ever new deployments gets one each, and one dropped from the set can be warned of again.
-                while len(self._azure_dropped) > AZURE_WARNED_MAX:
-                    self._azure_dropped.pop()
-            if warn:
+            if self._azure_warned.first(("provider", deployment)):
                 print(f"prefixwise: {AZURE_SETTING}: the model declared for deployment {deployment!r} ({model}) is "
                       f"priced as {row.get('provider')}'s, and this deployment is called as {provider}'s: its "
                       "requests are priced by the model their response names, not the declared one", file=sys.stderr)
             model = None
         if zone == "global" and model is None:
             return {}
-        return {"azure_zone": zone, **({"azure_model": model} if model else {})}
+        out = {"azure_zone": zone, **({"azure_model": model} if model else {})}
+        if deployment and sent_model and str(deployment) != str(sent_model):
+            out["azure_deployment"] = str(deployment)
+        return out
 
     def prepare_route(self, provider: str, body: dict, headers: dict[str, str] | None = None,
                       api: str = "chat", google: dict | None = None, azure: dict | None = None) -> dict:
@@ -1729,7 +1743,7 @@ class PrefixwiseProxy:
             ctx = self.prepare_safely(provider, judged, headers, api=api, as_received=True)
             if judged is not body and "model" not in body:
                 ctx["forward_body"].pop("model", None)
-            ctx.update(self.azure_pricing(deployment or body.get("model"), provider))
+            ctx.update(self.azure_pricing(deployment or body.get("model"), provider, body.get("model") or deployment))
             ctx["route"] = azure
             return ctx
         if google is None:
@@ -2347,7 +2361,6 @@ CLASSIFIED_PATHS = ("/v1/chat/completions", "/v1/responses", "/v1/messages")
 _ALIASES = {p[len("/v1"):]: p for p in CLASSIFIED_PATHS}
 LOCAL_PATHS = ("/health", "/ledger", "/tasks")
 QUERY_KEY = "x-prefixwise-internal-query"  # carries the client's query string to the forwarder
-AZURE_WARNED_MAX = 10_000  # deployments remembered as warned of a declared model of the other provider
 
 
 # Google Cloud's two ways to Claude, as a client pointed at the proxy sends them. Vertex AI (Google

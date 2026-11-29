@@ -1327,13 +1327,17 @@ def test_an_answer_whose_row_has_no_rate_today_stays_unpriced(monkeypatch):
 
 def test_the_warned_deployments_are_capped(monkeypatch, capsys):
     """The cap bounds memory, not the warnings: each new deployment is warned of."""
-    import prefixwise.proxy as proxy_mod
-    monkeypatch.setattr(proxy_mod, "AZURE_WARNED_MAX", 5)
+    import prefixwise.pricing as pricing_mod
+    monkeypatch.setattr(pricing_mod, "AZURE_WARNED_MAX", 5)
     proxy = PrefixwiseProxy(mock=True, ledger_path=":memory:", azure_deployments=f"*={CLAUDE}@us")
     for i in range(8):
         proxy.azure_pricing(f"d{i}", "openai")
-    assert len(proxy._azure_dropped) == 5
+    assert len(proxy._azure_warned) == 5
     assert capsys.readouterr().err.count(f"prefixwise: {SETTING}:") == 8
+    proxy.azure_pricing("d7", "openai")  # the newest: still remembered, no second warning
+    assert capsys.readouterr().err.count(f"prefixwise: {SETTING}:") == 0
+    proxy.azure_pricing("d0", "openai")  # the oldest, forgotten: warned of again
+    assert capsys.readouterr().err.count(f"prefixwise: {SETTING}:") == 1
 
 
 def test_the_report_names_an_approximation_on_azure_rows_by_the_model_priced(tmp_path):
@@ -1346,14 +1350,15 @@ def test_the_report_names_an_approximation_on_azure_rows_by_the_model_priced(tmp
             ("claude-opus-5-6", "claude-opus-5-6", None, None),  # not Azure's: as before
             ("dep2", "claude-opus-5-6", "us", None),  # Azure, answered by a model priced by approximation
             ("dep3", CLAUDE, "us", None),  # Azure, exact
-            ("claude-opus-5-7", CLAUDE, "us", None)]):  # a deployment named like a model, answered exactly
+            ("claude-opus-5-7", CLAUDE, "us", None),  # a deployment named like a model, answered exactly
+            ("claude-opus-5-8", "claude-opus-5-8", "us", CLAUDE)]):  # one that echoes its name, declared exact
         rec = TurnRecord(provider="anthropic", api="chat", model=model, session_id=f"s{i}", agent_id="a",
                          request_id=f"r{i}", usage=usage, response_model=answered, azure_zone=zone, azure_model=declared)
         c.ingest(TurnRecord.from_dict(rec.to_dict()))
     with ledger.reader() as conn:
         assert conn.execute("SELECT model, priced_model FROM entries ORDER BY id").fetchall() == [
             ("claude-opus-5-6", None), ("dep2", "azure/us/claude-opus-5-6"), ("dep3", f"azure/us/{CLAUDE}"),
-            ("claude-opus-5-7", f"azure/us/{CLAUDE}")]
+            ("claude-opus-5-7", f"azure/us/{CLAUDE}"), ("claude-opus-5-8", f"azure/us/{CLAUDE}")]
     assert findings(ledger, prices=T)["approximate_prices"] == [("claude-opus-5-6", "claude-opus-5-5"),
                                                                 ("dep2 (claude-opus-5-6)", "claude-opus-5-5")]
 
@@ -1449,3 +1454,96 @@ def test_a_google_cloud_id_with_at_cannot_be_declared_and_the_error_says_what_to
         parse_azure_deployments("d=claude-opus-5-5@20261001@us", prices=T)
     assert "'claude-opus-5-5-20261001'" in str(exc.value)
     assert parse_azure_deployments("d=claude-opus-5-5-20261001@us", prices=T) == {"d": ("us", "claude-opus-5-5-20261001")}
+
+
+@pytest.mark.parametrize("deployment,declared,provider,answered", [
+    ("claude-haiku-5", "claude-haiku-5-5", "anthropic", "claude-haiku-5"),  # a family name: would be Haiku 4.5
+    ("claude-haiku-4-5", "claude-haiku-5-5", "anthropic", "claude-haiku-4-5"),  # an exact row: would be Haiku 4.5
+    ("claude-opus-5", "claude-opus-5-5", "anthropic", "claude-opus-5"),
+    ("gpt-5.6-sol", "gpt-6-sol", "openai", "gpt-5.6-sol"),
+    ("Claude-Opus-5", "claude-opus-5-5", "anthropic", "claude-opus-5"),  # any case
+    ("claude-opus-5 ", "claude-opus-5-5", "anthropic", "claude-opus-5")])  # trimmed
+def test_a_response_that_echoes_the_deployment_is_priced_as_the_declared_model(deployment, declared, provider,
+                                                                                 answered, capsys):
+    usage = FOUNDRY_USAGE if provider == "anthropic" else CHAT_USAGE
+    c = Collector(Ledger(":memory:"), T)
+    rec = TurnRecord(provider=provider, api="chat", model=deployment, session_id="s", agent_id="a", request_id="r",
+                     usage=usage, response_model=answered, azure_zone="us", azure_model=declared)
+    entry = c.ingest(TurnRecord.from_dict(rec.to_dict()))[1]
+    assert entry.cost == pytest.approx(T.request_cost(f"azure/us/{declared}", provider, usage))
+    assert entry.priced_model == f"azure/us/{declared}"
+    assert "is declared" not in capsys.readouterr().err  # an echo is no passed-over declaration
+
+
+def test_the_edge_tells_an_echo_by_the_deployment_in_the_url():
+    """The deployment path names the deployment in the URL and the body another model: a response that
+    echoes the URL's deployment names no model either."""
+    proxy = PrefixwiseProxy(upstream_url="https://my-resource.openai.azure.com", mock=False, ledger_path=":memory:",
+                            azure_deployments="claude-haiku-4-5=gpt-6-sol@us")
+    proxy._forward = lambda *a, **k: (200, chat_reply("claude-haiku-4-5"))  # (a deployment named oddly, echoed)
+    body = {"model": "something-else", "messages": MESSAGES}
+    _, entry = proxy.handle("openai", body, {}, azure=azure_route("/openai/deployments/claude-haiku-4-5/chat/completions"))
+    assert entry.model == "something-else" and entry.priced_model == "azure/us/gpt-6-sol"
+    assert entry.cost == pytest.approx(GPT_COST * 1.1)
+    rec = TurnRecord(provider="openai", api="chat", model="m", session_id="s", agent_id="a", request_id="r")
+    assert "azure_deployment" not in rec.to_dict()  # left out when None, as the other Azure fields
+    rec.azure_zone, rec.azure_deployment = "us", "d"
+    assert TurnRecord.from_dict(rec.to_dict()).azure_deployment == "d"
+    with pytest.raises(RecordError, match="azure_deployment"):
+        TurnRecord.from_dict({**rec.to_dict(), "azure_deployment": 5})
+
+
+def test_a_declared_model_passed_over_for_another_answer_is_warned_of_once_per_deployment(capsys):
+    c = Collector(Ledger(":memory:"), T)
+    for i, deployment in enumerate(("depB", "depB", "depC")):
+        entry = _foundry(c, i, deployment, "claude-opus-5-6", "claude-sonnet-5")
+        assert entry.priced_model == "azure/us/claude-opus-5-6"  # the answer, by family (and flagged)
+    _foundry(c, 7, "depE", "claude-sonnet-5-20261001", "claude-sonnet-5")  # the declared row itself: no warning
+    err = capsys.readouterr().err
+    assert err.count("is declared 'claude-sonnet-5', but its response names 'claude-opus-5-6'") == 2
+    assert "'depB'" in err and "'depC'" in err and "'depE'" not in err
+
+
+def test_an_edge_with_a_remote_collector_warns_of_a_passed_over_declaration_too(capsys):
+    from prefixwise.transport import RemoteCollector, Sender
+    edge = PrefixwiseProxy(upstream_url="https://r.services.ai.azure.com", mock=False, ledger_path=":memory:",
+                           azure_deployments="depB=claude-sonnet-5@us", collector_url="")
+    edge.collector = RemoteCollector(Sender("http://127.0.0.1:1", queue_size=5, max_attempts=1, timeout=0.2), T)
+    edge._forward = lambda *a, **k: (200, claude_reply("claude-opus-5-6"))
+    body = {"model": "depB", "max_tokens": 8, "messages": MESSAGES}
+    for _ in range(2):
+        edge.handle("anthropic", dict(body), {}, azure=azure_route("/anthropic/v1/messages"))
+    edge.close(timeout=1)
+    err = capsys.readouterr().err
+    assert err.count("deployment 'depB' is declared 'claude-sonnet-5', but its response names 'claude-opus-5-6'") == 1
+    # one process with its own collector warns once, not twice
+    local = PrefixwiseProxy(upstream_url="https://r.services.ai.azure.com", mock=False, ledger_path=":memory:",
+                            azure_deployments="depB=claude-sonnet-5@us", collector_url="")
+    local._forward = edge._forward
+    local.handle("anthropic", dict(body), {}, azure=azure_route("/anthropic/v1/messages"))
+    assert capsys.readouterr().err.count("is declared 'claude-sonnet-5'") == 1
+
+
+def test_the_collector_s_warned_deployments_are_capped_as_the_edge_s(monkeypatch, capsys):
+    import prefixwise.pricing as pricing_mod
+    monkeypatch.setattr(pricing_mod, "AZURE_WARNED_MAX", 3)
+    c = Collector(Ledger(":memory:"), T)
+    for i in range(5):
+        _foundry(c, i, f"d{i}", f"d{i}", "claude-haiku-3")  # a declared model the table does not name
+    assert len(c._azure_warned) == 3
+    assert capsys.readouterr().err.count("declares 'claude-haiku-3'") == 5
+    _foundry(c, 5, "d4", "d4", "claude-haiku-3")  # the newest: still remembered
+    assert capsys.readouterr().err.count("declares 'claude-haiku-3'") == 0
+    _foundry(c, 6, "d0", "d0", "claude-haiku-3")  # the oldest, forgotten: warned of again
+    assert capsys.readouterr().err.count("declares 'claude-haiku-3'") == 1
+
+
+def test_wrap_tells_an_echo_by_the_client_s_azure_deployment(azure, monkeypatch):
+    """AzureOpenAI(azure_deployment=...) sends its deployment in the URL and the caller's model in the body:
+    a response that echoes the deployment is priced as the model declared behind it."""
+    rec = recorder(monkeypatch, "claude-haiku-4-5=gpt-6-sol@us")
+    azure.answer = "claude-haiku-4-5"  # (an oddly named deployment, echoed)
+    c = prefixwise.wrap(azure_openai(azure, azure_deployment="claude-haiku-4-5"), recorder=rec)
+    c.chat.completions.create(model="ignored", messages=MESSAGES)
+    [(model, cost, _, _)] = rows(rec.ledger)
+    assert model == "ignored" and cost == pytest.approx(GPT_COST * 1.1)

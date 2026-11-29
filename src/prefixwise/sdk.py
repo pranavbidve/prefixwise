@@ -105,7 +105,8 @@ class Recorder:
                 from .pricing import vertex_location as _location
                 ctx["vertex_location"] = _location(vertex_location)
             if azure_deployment is not None:
-                ctx.update(self.proxy.azure_pricing(azure_deployment or None, provider))
+                ctx.update(self.proxy.azure_pricing(azure_deployment or None, provider,
+                                                    (request or {}).get("model")))
             ctx["session_is_user"] = bool(session_is_user) or bool(ctx.get("session_is_user"))
             if genai_provider:
                 ctx["genai_provider"] = genai_provider

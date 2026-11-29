@@ -25,7 +25,8 @@ from .details import Facts, detail_for, last_block_marked, last_marker_shared, m
 from .diagnostics import AgreementScorer
 from .ledger import Ledger, LedgerEntry, avoidable_for_turn, held_for_turn, missed_for_turn, unread_write
 from .lifetime import LEDGER_SQL, LifetimeTracker
-from .pricing import (PriceTable, breakdown, cache_reported, completion_tokens_of, normalize_usage, priced_as,
+from .pricing import (PriceTable, WarnOnce, azure_passed_over_warning, azure_priced_as, azure_zone, breakdown,
+                      cache_reported, completion_tokens_of, normalize_usage, priced_as,
                       write_reported)
 from .prom import Metrics
 from .records import RecordError, TurnRecord
@@ -149,7 +150,7 @@ class Collector:
                  scorer: AgreementScorer | None = None):
         self.ledger = ledger
         self.prices = prices
-        self._declared_ignored: set = set()  # Azure deployments warned of a declared model the table does not name
+        self._azure_warned = WarnOnce()  # Azure deployments warned of, by kind of warning
         self.metrics = metrics or Metrics()
         self.scorer = scorer or AgreementScorer()
         self._lock = threading.RLock()
@@ -328,10 +329,7 @@ class Collector:
         model = rec.azure_model
         if not model or self.prices.row_of(model)[1] is not None:
             return model
-        if rec.model not in self._declared_ignored:
-            if len(self._declared_ignored) >= 10_000:  # (bounds memory, not the warnings)
-                self._declared_ignored.clear()
-            self._declared_ignored.add(rec.model)
+        if self._azure_warned.first(("unknown model", rec.azure_deployment or rec.model)):
             print(f"prefixwise: a record for Azure deployment {rec.model!r} declares {model!r}, which this "
                   "collector's price table does not name: priced by the model the response names instead",
                   file=sys.stderr)
@@ -543,9 +541,16 @@ class Collector:
         # (On Bedrock the answer names the model only; the endpoint that was called sets the price. On
         # Google Cloud no id names it: the location the request was sent to does. On Azure, the zone its
         # deployment was declared in.)
-        priced_model = str(priced_as(rec.model, rec.response_model, rec.vertex_location, azure_zone_of=rec.azure_zone,
-                                     azure_model=self._declared(rec), prices=self.prices, provider=provider)
-                           or rec.model)
+        if azure_zone(rec.azure_zone) is not None:
+            deployment = rec.azure_deployment or rec.model  # as sent
+            declared = self._declared(rec)
+            priced, passed = azure_priced_as(rec.model, rec.response_model, rec.azure_zone, declared, self.prices,
+                                             provider, deployment)
+            priced_model = str(priced or rec.model)
+            if passed and self._azure_warned.first(("passed over", deployment)):
+                print(azure_passed_over_warning(deployment, declared, rec.response_model or rec.model), file=sys.stderr)
+        else:
+            priced_model = str(priced_as(rec.model, rec.response_model, rec.vertex_location) or rec.model)
         held = held_for_turn(prev, result.cause.value, cached)
         entry = LedgerEntry(
             session_id=session_id, agent_id=rec.agent_id,
