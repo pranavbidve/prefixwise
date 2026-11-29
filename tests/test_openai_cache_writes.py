@@ -434,6 +434,10 @@ def test_litellm_chat_completion_keeps_a_12_hour_split_when_one_is_sent(litellm_
 
 @pytest.mark.parametrize("stream", [False, True], ids=["json", "stream"])
 def test_litellm_messages_api_to_the_responses_api_keeps_openai_s_cache_writes(litellm_cb, stream):
+    if stream:
+        # From LiteLLM 1.111, this stream goes through its proxy package, which imports fastapi (not a
+        # dependency of litellm or of `.[dev]`); as with the streamed Messages API test in test_litellm_callback.
+        pytest.importorskip("fastapi")
     litellm, cb = litellm_cb
     rec = _fresh(cb)
     up = Upstream(responses=RESP_WRITES)
