@@ -13,7 +13,8 @@ loses nothing from the ledger. Rows hold counts, causes and the caller's ids, ne
 - `ClickHouseSink`: batches to ClickHouse's HTTP interface (`INSERT ... FORMAT JSONEachRow`) on
   the same bounded sender as the record transport (`prefixwise.transport.Sender`): never blocks,
   retries, drops and counts. The table is created by the operator (docs/DATA.md has the DDL);
-  columns match the ledger's.
+  columns match the ledger's. A column added after the first DDL is left out of a row while it is
+  empty, so a table made before it takes those rows (`_LATER_COLUMNS`).
 
 Postgres is not built in: ship the JSONL file, or write a `LedgerSink` (two methods) with your
 driver and pass it to `Ledger.add_sink`.
@@ -43,18 +44,32 @@ _CLICKHOUSE_PERMANENT = {"16", "27", "47", "53", "60", "62", "81", "117", "497",
                          "6", "26", "38", "41", "72", "130", "131"}  # cannot parse (text, quoted, date, number, ...)
 
 
-def row_dict(entry, at: float | None = None) -> dict:
+# The ledger's columns that the first ClickHouse DDL in docs/DATA.md (schema 6) did not have, each with the
+# schema that added it. A table made from an earlier version of that statement lacks some of them, and with
+# input_format_skip_unknown_fields off ClickHouse refuses a whole insert that names a column the table lacks,
+# even with a null value. In the DDL each is Nullable with no DEFAULT, so a table that has the column stores
+# NULL for a row that leaves the key out (JSONEachRow gives an omitted field the column's default). A column
+# added to LedgerEntry from now on goes here too (tests/test_sinks.py checks the list against the DDL).
+_LATER_COLUMNS = {"cost_cache_read": 7, "cost_input": 7, "cost_cache_write": 7, "cost_output": 7,
+                  "lifetime_evidence": 8,
+                  "cache_age_seconds": 9, "missed_tokens": 9, "missed_cost": 9,
+                  "priced_model": 10}
+# ClickHouse: every later column is left out of a row while it is None.
+_CLICKHOUSE_OMIT_FROM = min(_LATER_COLUMNS.values())
+# JSONL: schema 7 to 9's keys have always been on every line, as null when empty, and a file's readers may
+# expect them, so they stay; a column from schema 10 on (priced_model, 0.12.9) is written only with a value.
+_JSONL_OMIT_FROM = 10
+
+
+def row_dict(entry, at: float | None = None, *, omit_empty_from: int = _JSONL_OMIT_FROM) -> dict:
     """A ledger row as a sink receives it: the entry's fields (booleans as 0/1, as in the ledger)
-    plus recorded_at. A field in _OMITTED_WHEN_EMPTY is left out when it is None, so a table made
-    before it (a ClickHouse table without the column) keeps taking the rows that never carry it."""
+    plus recorded_at. A column of _LATER_COLUMNS added by schema `omit_empty_from` or later is left
+    out while it is None, so a table made before it keeps taking the rows that have no value for it.
+    The first DDL's columns are always sent, None included."""
     d = {k: (int(v) if isinstance(v, bool) else v) for k, v in asdict(entry).items()
-         if not (k in _OMITTED_WHEN_EMPTY and v is None)}
+         if not (v is None and k in _LATER_COLUMNS and _LATER_COLUMNS[k] >= omit_empty_from)}
     d["recorded_at"] = at if at is not None else time.time()
     return d
-
-
-# Schema 10's priced_model has a value on Azure rows only: other rows reach a sink without the key.
-_OMITTED_WHEN_EMPTY = ("priced_model",)
 
 
 class JSONLSink:
@@ -68,7 +83,7 @@ class JSONLSink:
         return f"file://{self.path}"
 
     def record(self, entry, at: float | None = None) -> None:
-        line = json.dumps(row_dict(entry, at), separators=(",", ":"), default=str)
+        line = json.dumps(row_dict(entry, at, omit_empty_from=_JSONL_OMIT_FROM), separators=(",", ":"), default=str)
         with self._lock:
             self._fh.write(line + "\n")
             self._fh.flush()
@@ -127,8 +142,13 @@ class ClickHouseSink:
     def name(self) -> str:
         return self.sender.backend.name
 
+    @staticmethod
+    def row(entry, at: float | None = None) -> dict:
+        """The row as inserted: without each later column (_LATER_COLUMNS) while it is empty."""
+        return row_dict(entry, at, omit_empty_from=_CLICKHOUSE_OMIT_FROM)
+
     def record(self, entry, at: float | None = None) -> None:
-        self.sender.send(row_dict(entry, at))
+        self.sender.send(self.row(entry, at))
 
     def stats(self) -> dict:
         return self.sender.stats()

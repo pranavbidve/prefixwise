@@ -1429,7 +1429,7 @@ def test_priced_model_reaches_a_sink_only_on_the_rows_that_have_one(tmp_path):
     azure = LedgerEntry(session_id="s", agent_id="a", provider="openai", model="dep", cause="none", prompt_tokens=1,
                         cached_tokens=0, avoidable_tokens=0, avoidable_cost=None, priced_model=f"azure/eu/{GPT}")
     assert "priced_model" not in row_dict(plain) and row_dict(azure)["priced_model"] == f"azure/eu/{GPT}"
-    assert row_dict(plain)["missed_cost"] is None  # (schema 9's columns are sent as before)
+    assert row_dict(plain)["missed_cost"] is None  # (JSONL keeps schema 9's keys; see test_sinks)
     sink = JSONLSink(str(tmp_path / "rows.jsonl"))
     sink.record(plain)
     sink.record(azure)

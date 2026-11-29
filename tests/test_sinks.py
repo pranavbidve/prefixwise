@@ -107,3 +107,152 @@ def test_sink_urls(tmp_path):
         sink_from_url("postgres://host/db")
     with pytest.raises(ValueError):
         ClickHouseSink("http://h:8123", "entries; DROP TABLE x")
+
+
+# The columns of the first ClickHouse DDL in docs/DATA.md (commit 257166b, schema 6): every table made from
+# that statement or a later one has them.
+FIRST_DDL = {"session_id", "agent_id", "provider", "model", "cause", "prompt_tokens", "cached_tokens",
+             "avoidable_tokens", "avoidable_cost", "task_success", "legit", "native_reason", "classifier_version",
+             "task_id", "request_id", "completion_tokens", "fixes", "cost", "price_as_of", "status", "error", "api",
+             "stream", "uncached_tokens", "cache_write_tokens", "latency_ms", "overhead_ms", "gap_seconds",
+             "evidence", "secondary_causes", "divergence_role", "divergence_index", "detail", "cache_ttl_seconds",
+             "unread_write_tokens", "unread_write_cost", "schema_version", "recorded_at"}
+# Added to the DDL later, each with the schema that added it.
+LATER = {"cost_cache_read": 7, "cost_input": 7, "cost_cache_write": 7, "cost_output": 7, "lifetime_evidence": 8,
+         "cache_age_seconds": 9, "missed_tokens": 9, "missed_cost": 9, "priced_model": 10}
+SET = {"cost_cache_read": 0.5, "cost_input": 0.25, "cost_cache_write": 0.125, "cost_output": 0.0625,
+       "lifetime_evidence": 0, "cache_age_seconds": 12.5, "missed_tokens": 900, "missed_cost": 0.003,
+       "priced_model": "azure/eu/gpt-6-sol"}
+
+
+def _ddl_text():
+    """The column list of the CREATE TABLE in docs/DATA.md."""
+    import pathlib
+    import re
+    text = (pathlib.Path(__file__).resolve().parents[1] / "docs" / "DATA.md").read_text()
+    return re.search(r"CREATE TABLE prefixwise\.entries \((.*?)\n\) ENGINE", text, re.DOTALL).group(1)
+
+
+def _ddl_columns():
+    import re
+    return {m.group(1): m.group(2) for m in re.finditer(r"(\w+) (Nullable\(\w+\)|\w+)", _ddl_text())}
+
+
+def test_the_later_columns_are_the_ones_the_first_ddl_lacked_and_are_nullable_with_no_default():
+    from dataclasses import fields
+
+    from prefixwise.sinks import _LATER_COLUMNS
+    ledger_columns = {f.name for f in fields(LedgerEntry)} | {"recorded_at"}
+    assert FIRST_DDL <= ledger_columns
+    assert set(_LATER_COLUMNS) == ledger_columns - FIRST_DDL  # a new column has to be listed, with its schema
+    assert _LATER_COLUMNS == LATER
+    ddl = _ddl_columns()
+    assert set(ddl) == ledger_columns  # the DDL in docs/DATA.md has every column
+    # Nullable, and no DEFAULT anywhere in the statement: a table that has the column stores NULL (a Nullable
+    # column's default) for a row that leaves it out
+    assert not {"DEFAULT", "MATERIALIZED", "ALIAS"} & set(_ddl_text().upper().replace(",", " ").split())
+    for name in LATER:
+        assert ddl[name].startswith("Nullable("), (name, ddl[name])
+
+
+def test_a_clickhouse_row_leaves_out_each_later_column_while_it_is_empty():
+    plain, full = entry("plain"), entry("full")
+    for k, v in SET.items():
+        setattr(full, k, v)
+    row = ClickHouseSink.row(plain, 1.0)
+    assert not set(LATER) & set(row)
+    assert FIRST_DDL <= set(row)  # the first DDL's columns are sent as before, None included
+    assert row["legit"] is None and row["task_id"] is None and row["recorded_at"] == 1.0
+    full_row = ClickHouseSink.row(full, 1.0)
+    assert {k: full_row[k] for k in LATER} == SET
+    # A zero is a value, not an empty column: 0, 0.0, False and "" are sent (False as 0, like every boolean)
+    zeros = {"cost_cache_read": 0.0, "cost_input": 0.0, "cost_cache_write": 0.0, "cost_output": 0.0,
+             "lifetime_evidence": False, "cache_age_seconds": 0.0, "missed_tokens": 0, "missed_cost": 0.0,
+             "priced_model": ""}
+    zero = entry("zero")
+    for k, v in zeros.items():
+        setattr(zero, k, v)
+    zero_row = ClickHouseSink.row(zero, 1.0)
+    assert set(LATER) <= set(zero_row)
+    assert {k: zero_row[k] for k in LATER} == zeros
+    assert zero_row["lifetime_evidence"] == 0 and type(zero_row["lifetime_evidence"]) is int
+    assert type(zero_row["cost_cache_read"]) is float and type(zero_row["missed_tokens"]) is int
+
+
+def test_the_clickhouse_body_leaves_them_out_of_a_plain_row_and_keeps_a_set_missed_cost():
+    ch = _ClickHouse()
+    sink = sink_from_url(ch.url)
+    sink.sender.flush_seconds = 0.02
+    expired = entry("expired", "ttl_expired")
+    expired.missed_tokens, expired.missed_cost = 900, 0.003
+    try:
+        sink.record(entry("plain"), at=5.0)
+        sink.record(expired, at=6.0)
+        wait_for(lambda: sum(len(b.splitlines()) for _, _, b in ch.requests) == 2)
+        rows = [json.loads(l) for _, _, b in ch.requests for l in b.splitlines()]
+        assert [r["request_id"] for r in rows] == ["plain", "expired"]
+        assert not set(LATER) & set(rows[0]) and rows[0]["legit"] is None and rows[0]["recorded_at"] == 5.0
+        assert rows[1]["missed_cost"] == 0.003 and rows[1]["missed_tokens"] == 900
+        assert not (set(LATER) - {"missed_cost", "missed_tokens"}) & set(rows[1])
+    finally:
+        sink.close(1)
+        ch.srv.shutdown()
+
+
+def test_the_jsonl_sink_keeps_every_key_it_has_always_written(tmp_path):
+    """A JSONL file has no schema to refuse a key, and its readers may expect schema 7 to 9's keys on every row,
+    as they always were: only a key from schema 10 on is left out while empty."""
+    sink = JSONLSink(str(tmp_path / "rows.jsonl"))
+    sink.record(entry("plain"), at=1.0)
+    sink.close()
+    (row,) = [json.loads(l) for l in (tmp_path / "rows.jsonl").read_text().splitlines()]
+    assert {k for k, s in LATER.items() if s < 10} <= set(row)
+    assert all(row[k] is None for k, s in LATER.items() if s < 10)
+    assert "priced_model" not in row
+
+
+def test_a_real_clickhouse_table_without_schema_9s_columns_takes_a_plain_row():
+    """Against ClickHouse itself (chdb, embedded; not a dependency, so skipped without it): a table made from
+    the DDL before schema 9, with input_format_skip_unknown_fields off, takes the body the sink sends for a row
+    that has none of schema 9's values, and one with every column of the DDL stores NULL for what the row left
+    out. A row with a value for a column the table lacks is still refused (code 117), with its batch."""
+    # chdb is not in the `dev` extra, so CI skips this test. To run it: `pip install chdb`, then
+    # `python -m pytest -q tests/test_sinks.py -k real_clickhouse`.
+    pytest.importorskip("chdb")
+    from chdb import session
+    s = session.Session()
+    ddl = _ddl_columns()
+    s.query("CREATE DATABASE IF NOT EXISTS prefixwise")
+    old = ", ".join(f"{k} {v}" for k, v in ddl.items() if LATER.get(k, 0) < 9)
+    s.query(f"CREATE TABLE prefixwise.old ({old}) ENGINE = MergeTree ORDER BY (model, recorded_at)")
+    full = ", ".join(f"{k} {v}" for k, v in ddl.items())
+    s.query(f"CREATE TABLE prefixwise.full ({full}) ENGINE = MergeTree ORDER BY (model, recorded_at)")
+
+    ch = _ClickHouse()
+    sink = sink_from_url(ch.url)
+    sink.sender.flush_seconds = 0.02
+    aged = entry("aged")
+    aged.cache_age_seconds = 30.0
+    try:
+        sink.record(entry("first"), at=5.0)
+        wait_for(lambda: len(ch.requests) == 1)
+        sink.record(aged, at=6.0)
+        wait_for(lambda: len(ch.requests) == 2)
+    finally:
+        sink.close(1)
+        ch.srv.shutdown()
+    plain_body, aged_body = ch.requests[0][2].decode(), ch.requests[1][2].decode()
+
+    def insert(table, body):
+        s.query(f"INSERT INTO prefixwise.{table} SETTINGS input_format_skip_unknown_fields = 0 "
+                f"FORMAT JSONEachRow {body}")
+    insert("old", plain_body)
+    insert("full", plain_body)
+    assert s.query("SELECT request_id FROM prefixwise.old", "CSV").bytes().decode().split() == ['"first"']
+    got = s.query("SELECT request_id, isNull(cache_age_seconds), isNull(missed_cost), isNull(priced_model), "
+                  "isNull(cost_input) FROM prefixwise.full", "CSV").bytes().decode().strip()
+    assert got == '"first",1,1,1,1'
+    with pytest.raises(Exception, match="Code: 117"):
+        insert("old", aged_body)  # a value for a column the table lacks: the table needs that column
+    insert("full", aged_body)
+    assert s.query("SELECT count() FROM prefixwise.full", "CSV").bytes().decode().strip() == "2"
