@@ -489,8 +489,10 @@ def _patch(resource, name: str, provider: str, api: str, recorder: Recorder, age
 
     def sent(kwargs):
         """The call's arguments as sent, and whether Prefixwise asked for usage."""
-        if (kwargs.get("stream") is True and provider == "openai" and api == "chat" and not refused
-                and (azure is None or azure.get("usage"))):  # Azure: only where it documents the field
+        # (Azure's clients too, whatever their api-version: the retry without a refused field makes
+        # asking safe, as on any server; the proxy, which has no such caller, asks only where Azure
+        # documents the field.)
+        if kwargs.get("stream") is True and provider == "openai" and api == "chat" and not refused:
             return _ask_for_usage(kwargs)
         return kwargs, False
 
@@ -692,11 +694,8 @@ def _azure_client(client) -> dict | None:
     """An Azure client: openai's AzureOpenAI / AsyncAzureOpenAI, anthropic's AnthropicFoundry /
     AsyncAnthropicFoundry (Claude in Microsoft Foundry), or a plain OpenAI / Anthropic client whose
     base URL is an Azure resource (Azure OpenAI's v1 API is used with the plain OpenAI client).
-    {"deployment": the client's azure_deployment, or None, "usage": whether Azure documents
-    stream_options for its Chat Completions calls (the v1 API, or an api-version from
-    2024-09-01-preview on: `proxy.azure_documents_usage`)}; None for any other client."""
+    {"deployment": the client's azure_deployment, or None}; None for any other client."""
     from .engines import azure_host
-    from .proxy import azure_version_has_usage
     name = type(client).__name__
     try:
         base = str(getattr(client, "base_url", "") or "")
@@ -706,9 +705,7 @@ def _azure_client(client) -> dict | None:
             and not azure_host(base):
         return None
     deployment = getattr(client, "_azure_deployment", None)
-    version = getattr(client, "_api_version", None)
-    usage = "/openai/v1" in base or (isinstance(version, str) and azure_version_has_usage(version))
-    return {"deployment": deployment if isinstance(deployment, str) and deployment else None, "usage": usage}
+    return {"deployment": deployment if isinstance(deployment, str) and deployment else None}
 
 
 def wrap(client, *, recorder: Recorder | None = None, agent_id: str | None = None):

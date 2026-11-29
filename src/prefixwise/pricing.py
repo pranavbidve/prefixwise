@@ -221,6 +221,12 @@ class PriceTable:
             return None, None, False
         return key, rates, approx
 
+    def row_of(self, model: str) -> tuple[str | None, dict | None]:
+        """(table id, row) a model id resolves to (see `resolve`: a dated or cloud id is its model's row),
+        whatever the row's validity dates; (None, None) for an id the table has no row for."""
+        key, rates, _ = self.resolve(model, date.min)
+        return key, rates
+
     def _nearest_in_family(self, model: str) -> str | None:
         # A bare family id only (a cloud prefix, a dated snapshot or a version suffix allowed): a variant
         # such as -fast or -pro is another product at another price, and stays unpriced.
@@ -507,9 +513,9 @@ def parse_azure_deployments(text: str | None, name: str = AZURE_SETTING,
     """PREFIXWISE_AZURE_DEPLOYMENTS: a comma-separated list of `<deployment>=<zone>` or
     `<deployment>=<model>@<zone>`, the zone one of global, us, eu, apac; `*` as the deployment sets
     the zone (and model) of every deployment not named. <model> is the model behind the deployment,
-    priced when the model the response names is not in the price table, and must be one of the
-    table's rows (`prices`, when given). Returns {deployment: (zone, model or None)}; ValueError,
-    naming the entry, for anything else."""
+    priced when the model the response names is not in the price table, and must resolve to one of
+    the table's rows (`prices`, when given; a dated id resolves to its model's row). Returns
+    {deployment: (zone, model or None)}; ValueError, naming the entry, for anything else."""
     out: dict[str, tuple[str, str | None]] = {}
     for entry in (text or "").split(","):
         entry = entry.strip()
@@ -526,7 +532,7 @@ def parse_azure_deployments(text: str | None, name: str = AZURE_SETTING,
                              f"(zone: {', '.join(AZURE_ZONES)}; * for every deployment not named)")
         if deployment in out:
             raise ValueError(f"{name}: deployment {deployment!r} is named twice")
-        if model and prices is not None and model not in prices.models:
+        if model and prices is not None and prices.row_of(model)[1] is None:
             raise ValueError(f"{name}: {entry!r} declares {model!r}, which is not a model in the price table "
                              "(`prefixwise prices` lists them; add yours with PREFIXWISE_PRICES)")
         out[deployment] = (zone, model)
@@ -558,7 +564,7 @@ def priced_as(asked: str | None, answered: str | None, location: str | None = No
     zone = azure_zone(azure_zone_of)
     if zone is not None:
         model = answered or asked
-        row = prices.models.get(azure_model) if (prices is not None and azure_model) else None
+        row = prices.row_of(azure_model)[1] if (prices is not None and azure_model) else None
         if row is not None and provider is not None and row.get("provider") not in (None, provider):
             azure_model = None  # another provider's rates: never priced on this request
         if azure_model and (not model or (prices is not None and prices.rates_for(f"azure/{zone}/{model}") is None)):

@@ -1077,13 +1077,22 @@ def test_wrap_records_azure_openai_priced_in_the_deployment_s_zone(azure, monkey
                                                         T.request_cost(GPT, "openai", RESP_USAGE) * 1.2])
 
 
-def test_wrap_does_not_ask_azure_for_usage_on_a_version_that_does_not_document_it(azure, monkeypatch):
-    rec = recorder(monkeypatch, "")
-    c = prefixwise.wrap(azure_openai(azure, version="2024-10-21"), recorder=rec)
-    for _ in c.chat.completions.create(model="my-gpt", messages=MESSAGES, stream=True):
-        pass
-    assert "stream_options" not in azure.requests[0]["body"]
-    assert rows(rec.ledger)[0][1] is None  # no usage streamed: no cost
+@pytest.mark.parametrize("version", ["2024-10-21", "2024-06-01"])
+def test_wrap_asks_azure_for_usage_on_every_version_as_it_always_has(azure, monkeypatch, version):
+    """Unlike the proxy: wrap asks whatever the api-version, and a refusal that names the field costs no call."""
+    rec = recorder(monkeypatch, "my-gpt=eu")
+    c = prefixwise.wrap(azure_openai(azure, version=version), recorder=rec)
+    chunks = list(c.chat.completions.create(model="my-gpt", messages=MESSAGES, stream=True))
+    assert azure.requests[0]["body"]["stream_options"] == {"include_usage": True}
+    assert all(not getattr(ch, "usage", None) for ch in chunks)  # the caller's stream is the one it asked for
+    assert rows(rec.ledger)[0][1] == pytest.approx(GPT_COST * 1.2)  # priced, in its zone
+    # a server that refuses the field by name: the call is made again without it, and not asked again
+    azure.refuse = NAMED
+    azure.requests.clear()
+    list(c.chat.completions.create(model="my-gpt", messages=MESSAGES, stream=True))
+    list(c.chat.completions.create(model="my-gpt", messages=MESSAGES, stream=True))
+    assert [("stream_options" in r["body"]) for r in azure.requests] == [True, False, False]
+    assert all(r["path"].endswith(f"?api-version={version}") for r in azure.requests)
 
 
 def test_wrap_takes_the_client_s_azure_deployment_on_chat_completions(azure, monkeypatch):
@@ -1161,13 +1170,12 @@ def test_wrap_records_the_async_anthropic_foundry_client(azure, monkeypatch):
 def test_which_clients_are_azure_s():
     def client(**kw):
         return openai.AzureOpenAI(azure_endpoint="https://r.openai.azure.com", api_key="k", **kw)
-    assert _azure_client(client(api_version="2024-10-21")) == {"deployment": None, "usage": False}
-    assert _azure_client(client(api_version="2024-09-01-preview", azure_deployment="d")) == \
-        {"deployment": "d", "usage": True}
-    assert _azure_client(anthropic.AnthropicFoundry(resource="r", api_key="k"))["deployment"] is None
+    assert _azure_client(client(api_version="2024-10-21")) == {"deployment": None}
+    assert _azure_client(client(api_version="2024-09-01-preview", azure_deployment="d")) == {"deployment": "d"}
+    assert _azure_client(anthropic.AnthropicFoundry(resource="r", api_key="k")) == {"deployment": None}
     # the v1 API with the plain OpenAI client, by its base URL
     assert _azure_client(openai.OpenAI(base_url="https://r.openai.azure.com/openai/v1/", api_key="k")) == \
-        {"deployment": None, "usage": True}
+        {"deployment": None}
     assert _azure_client(openai.OpenAI(api_key="k")) is None
     assert _azure_client(anthropic.Anthropic(api_key="k")) is None
     assert _azure_client(openai.OpenAI(base_url="https://openai.azure.com.example.org/v1", api_key="k")) is None
@@ -1226,3 +1234,44 @@ def test_a_collector_never_prices_a_record_s_declared_model_of_another_provider(
                      usage=CHAT_USAGE, response_model="gpt-4o-2024-08-06", azure_zone="us", azure_model=CLAUDE)
     _, entry = c.ingest(TurnRecord.from_dict(rec.to_dict()))
     assert entry.cost is None  # the answer is not in the table, and Claude's rates are not an OpenAI request's
+
+
+def test_a_declared_model_may_be_any_id_the_table_resolves_to_a_row():
+    assert parse_azure_deployments("d=gpt-6-sol-2026-11-01@us,c=claude-haiku-4-5-20251001@us", prices=T) == {
+        "d": ("us", "gpt-6-sol-2026-11-01"), "c": ("us", "claude-haiku-4-5-20251001")}
+    for unknown in ("d=gpt-6-sool@us", "d=gpt-6-sol-pro@us", "d=my-deployment@us"):
+        with pytest.raises(ValueError, match="not a model in the price table"):
+            parse_azure_deployments(unknown, prices=T)
+    # priced as its row, in the zone; and the provider check reads the row it resolves to
+    assert T.rates_for(priced_as("d", "d", azure_zone_of="us", azure_model="gpt-6-sol-2026-11-01", prices=T,
+                                 provider="openai"))["input"] == pytest.approx(2.2)
+    proxy = PrefixwiseProxy(mock=True, ledger_path=":memory:", azure_deployments="*=claude-haiku-4-5-20251001@us")
+    assert proxy.azure_pricing("d", "anthropic") == {"azure_zone": "us", "azure_model": "claude-haiku-4-5-20251001"}
+    assert proxy.azure_pricing("d", "openai") == {"azure_zone": "us"}
+    assert priced_as("d", "gpt-4o", azure_zone_of="us", azure_model="claude-haiku-4-5-20251001", prices=T,
+                     provider="openai") == "azure/us/gpt-4o"
+
+
+def test_a_declared_model_of_the_other_provider_is_warned_of_once_per_deployment(capsys):
+    proxy = PrefixwiseProxy(mock=True, ledger_path=":memory:", azure_deployments=f"*={CLAUDE}@us")
+    for deployment in ("d1", "d1", "d2", "d1", "d2"):
+        assert proxy.azure_pricing(deployment, "openai") == {"azure_zone": "us"}
+    proxy.azure_pricing("d3", "anthropic")  # its own provider's: no warning
+    err = capsys.readouterr().err
+    assert err.count(f"prefixwise: {SETTING}:") == 2
+    assert "'d1'" in err and "'d2'" in err and "'d3'" not in err and CLAUDE in err
+
+
+def test_the_api_version_is_matched_whatever_its_case():
+    assert azure_version_has_usage("2024-10-01-Preview") and azure_version_has_usage("2024-10-01-PREVIEW")
+    assert azure_documents_usage(DEPLOYMENT, "api-version=2024-10-01-Preview")
+    assert not azure_version_has_usage("2024-08-01-Preview")
+
+
+def test_a_declared_model_whose_price_has_lapsed_still_starts(tmp_path):
+    """Validity dates (a promotional price) make a request unpriced, not the setting malformed."""
+    prices = tmp_path / "p.json"
+    prices.write_text(json.dumps({"models": {"promo-model": {"provider": "openai", "input": 1, "output": 2,
+                                                             "cache_read": 0.1, "valid_until": "2020-01-01"}}}))
+    proxy = PrefixwiseProxy(mock=True, ledger_path=":memory:", prices=str(prices), azure_deployments="d=promo-model@us")
+    assert proxy.azure_deployments == {"d": ("us", "promo-model")}

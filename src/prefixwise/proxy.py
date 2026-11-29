@@ -801,6 +801,7 @@ class PrefixwiseProxy:
         self.azure_deployments = parse_azure_deployments(
             azure_deployments if azure_deployments is not None else os.environ.get(AZURE_SETTING),
             prices=self.collector.prices)
+        self._azure_dropped: set = set()  # deployments warned of a declared model of the other provider
         self.mock = mock if mock is not None else (
             not (self.upstream_url or self.upstreams) or os.environ.get("PREFIXWISE_MOCK_UPSTREAM") == "1")
         if not self.mock:  # a bad upstream would otherwise fail on every request, with a bare 500
@@ -1680,13 +1681,22 @@ class PrefixwiseProxy:
         or declared `global` with no model, which is priced at the Global rate as any request whose
         endpoint is not known (and so the record stays one an older collector reads). A declared
         model is kept only when its row is the provider's (Azure OpenAI to an OpenAI row, Foundry to
-        an Anthropic one)."""
+        an Anthropic one); one of the other provider's is dropped, with one warning per deployment."""
         declared = azure_declared(self.azure_deployments, deployment)
         if declared is None:
             return {}
         zone, model = declared
-        row = self.collector.prices.models.get(model) if model else None
+        row = self.collector.prices.row_of(model)[1] if model else None
         if row is not None and row.get("provider") not in (None, provider):
+            with self._lock:
+                warn = deployment not in self._azure_dropped
+                self._azure_dropped.add(deployment)
+                while len(self._azure_dropped) > 10_000:  # (bounded: deployment names come from requests)
+                    self._azure_dropped.pop()
+            if warn:
+                print(f"prefixwise: {AZURE_SETTING}: the model declared for deployment {deployment!r} ({model}) is "
+                      f"priced as {row.get('provider')}'s, and this deployment is called as {provider}'s: its "
+                      "requests are priced by the model their response names, not the declared one", file=sys.stderr)
             model = None
         if zone == "global" and model is None:
             return {}
@@ -2381,8 +2391,14 @@ _AZURE_DEPLOYMENT_PATH = re.compile(r"/openai/deployments/(?P<deployment>[^/]+)/
 #   "POST {endpoint}/openai/v1/chat/completions") lists stream_options in its request body;
 # - dated versions: the API version changelog (/en-us/azure/foundry/openai/api-version-lifecycle) says
 #   "Changes between 2024-09-01-preview and 2024-08-01-preview: ... stream_options & include_usage added".
-#   So a preview version from 2024-09-01-preview on. No page found says which GA version (2024-10-21 or
-#   another) has it, so no GA version is taken to: those streams are forwarded as received.
+#   So a preview version from 2024-09-01-preview on.
+# - GA versions: Azure's OpenAPI spec (Azure/azure-rest-api-specs,
+#   specification/cognitiveservices/data-plane/AzureOpenAI/inference/stable/2024-10-21/inference.json) has no
+#   stream_options on the chat request (createChatCompletionRequest), where
+#   preview/2024-09-01-preview/inference.json adds it. So no GA version is taken to document it, and those
+#   streams are forwarded as received. A live service might accept the field anyway; that was not tested.
+# (prefixwise.wrap asks on every Azure stream, as it always has: its retry without a refused field
+# makes asking safe there; the proxy keeps to the documented versions.)
 _AZURE_V1_CHAT = re.compile(r"(?:.*/)?openai/v1/chat/completions")
 _AZURE_DEPLOYMENT_CHAT = re.compile(r"(?:.*/)?openai/deployments/[^/]+/chat/completions")
 _AZURE_USAGE_PREVIEW_FROM = "2024-09-01"
@@ -2402,7 +2418,7 @@ def azure_documents_usage(path: str, query: str = "") -> bool:
 
 def azure_version_has_usage(version: str | None) -> bool:
     """An Azure OpenAI api-version that documents stream_options on Chat Completions (see above)."""
-    m = re.fullmatch(r"(\d{4}-\d{2}-\d{2})-preview", version or "")
+    m = re.fullmatch(r"(\d{4}-\d{2}-\d{2})-preview", (version or "").strip().lower())
     return bool(m) and m.group(1) >= _AZURE_USAGE_PREVIEW_FROM
 
 
