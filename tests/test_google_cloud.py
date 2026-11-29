@@ -5,6 +5,7 @@ No request reaches Google or Anthropic: the SDK is pointed at a local server wit
 token, and the proxy at a scripted upstream."""
 
 import json
+import time
 import threading
 import urllib.parse
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -91,6 +92,17 @@ def vertex():
 def rows(ledger):
     with ledger.reader() as c:
         return c.execute("SELECT model, cost, cause, error FROM entries ORDER BY id").fetchall()
+
+
+def rows_when(ledger, n=1, timeout=5.0):
+    """The rows once there are `n`. The proxy ends a stream for the client first and records it right
+    after (the client never waits on classification), so a streamed row can lag the client's read."""
+    deadline = time.monotonic() + timeout
+    while True:
+        got = rows(ledger)
+        if len(got) >= n or time.monotonic() > deadline:
+            return got
+        time.sleep(0.02)
 
 
 def client(vertex, region, cls=None):
@@ -302,7 +314,7 @@ def test_serve_records_streamrawpredict_by_its_path():
         assert "message_stop" in text
         [sent] = up.requests
         assert sent["path"] == vertex_path("eu", "streamRawPredict") and sent["body"] == VERTEX_BODY
-        [(model, cost, _, error)] = rows(proxy.ledger)
+        [(model, cost, _, error)] = rows_when(proxy.ledger)
         assert model == MODEL and error is None and cost == pytest.approx(BASE_COST * 1.1)
     finally:
         server.shutdown()
