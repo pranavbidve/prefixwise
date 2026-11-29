@@ -291,6 +291,14 @@ class PriceTable:
         found = self._family_version(model)
         return found is not None and key in self._family_rows(found[0])
 
+    def covers_in_family(self, model: str, key: str | None) -> bool:
+        """`in_family_of(model, key)`, and row `key`'s version is at least `model`'s (major, minor), as
+        the family approximation reads both: the row is the same model written another way, or a newer
+        one. A `model` newer than the row is likely a newer model than the one the row prices."""
+        found = self._family_version(model)
+        rows = self._family_rows(found[0]) if found is not None else {}
+        return key in rows and rows[key] >= found[1]
+
     def _nearest_in_family(self, model: str) -> str | None:
         found = self._family_version(model)
         if not found:
@@ -639,11 +647,16 @@ def azure_passed_over_warning(deployment, declared, answered) -> str:
             f"response names {str(answered)!r}: priced as the model the response names")
 
 
-def azure_substitution_warning(deployment, answered, declared) -> str:
-    """A response of the declared model's family that the table has no row for, priced as the declared
-    model (`azure_priced_as`, 3): the report does not list it as approximate, so this says it, once."""
-    return (f"prefixwise: {AZURE_SETTING}: deployment {str(deployment)!r}: the response names {str(answered)!r}, "
-            f"which the price table has no row for; priced as the declared model {declared!r}, of the same family")
+def azure_substitution_warning(deployment, answered, declared, priced: bool = True) -> str:
+    """A response of the declared model's family that the table has no row for, taken as the declared
+    model (`azure_priced_as`, 3): the report does not list it as approximate, so this says it, once.
+    priced=False: the declared model's row has no rate today (a promotion that ended), so the request
+    is not priced."""
+    head = (f"prefixwise: {AZURE_SETTING}: deployment {str(deployment)!r}: the response names {str(answered)!r}, "
+            "which the price table has no row for; ")
+    if priced:
+        return head + f"priced as the declared model {declared!r}, of the same family"
+    return head + f"taken as the declared model {declared!r}, of the same family, which has no rate today: not priced"
 
 
 def azure_declared(deployments: dict, deployment: str | None) -> tuple[str, str | None] | None:
@@ -671,12 +684,14 @@ def azure_priced_as(asked: str | None, answered: str | None, zone: str | None, a
     2. the response names a model the table has a row for (exact, dated or cloud id): that row, and
        unpriced when the row has no rate today (a promotion that ended);
     3. it names a model of a family the table lists but has no row for: the declared model's price, when
-       its row is of that same family (one of the rows `PriceTable.in_family_of` says the family
-       approximation chooses among; #210), and the third value is True so the caller can warn of the
-       substitution (`azure_substitution_warning`) once per deployment. The report's "priced at a related
-       model's rate" note does not list such a row: the id priced is the declared model's exact row, and
-       the ledger does not keep the model the response named. Otherwise that family's nearest row, which
-       the report does flag;
+       its row is of that same family at the response's version or newer (`PriceTable.covers_in_family`:
+       one of the rows the family approximation chooses among; #210), and the third value is True so
+       the caller can warn of the substitution (`azure_substitution_warning`) once per deployment. The
+       report's "priced at a related model's rate" note does not list such a row: the id priced is the
+       declared model's exact row, and the ledger does not keep the model the response named (a declared
+       row with no rate today leaves the request unpriced, as in 1 and 4). Otherwise, a response newer
+       than the declared model included (likely a newer model than the deployment was declared with, one
+       the table does not list yet), that family's nearest row, which the report does flag;
     4. the table cannot place it at all, or there is no response model: the declared model.
     The response's model is the request's when the response names none. A declared model whose row is
     another provider's than `provider` is never used. A declared model priced in 3 is not passed over."""
@@ -693,8 +708,9 @@ def azure_priced_as(asked: str | None, answered: str | None, zone: str | None, a
     elif azure_model and prices is not None:
         declared_key = prices.row_of(azure_model)[0]
         if (prices.row_of(model)[0] is None and declared_key is not None
-                and prices.in_family_of(model, declared_key)):
-            model, substituted = azure_model, True  # only the family matched, and the declared model is of it
+                and prices.covers_in_family(model, declared_key)):
+            # only the family matched, and the declared model is of it, at the response's version or newer
+            model, substituted = azure_model, True
         else:
             passed_over = prices.resolve(model, date.min)[0] != declared_key
     return (f"azure/{zone}/{model}" if model else None), passed_over, substituted

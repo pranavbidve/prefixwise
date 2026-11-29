@@ -551,7 +551,8 @@ class Collector:
             if passed and self._azure_warned.first(("passed over", deployment)):
                 print(azure_passed_over_warning(deployment, declared, rec.response_model or rec.model), file=sys.stderr)
             if substituted and self._azure_warned.first(("same family", deployment)):
-                print(azure_substitution_warning(deployment, rec.response_model or rec.model, declared),
+                print(azure_substitution_warning(deployment, rec.response_model or rec.model, declared,
+                                                 priced=self.prices.rates_for(priced_model) is not None),
                       file=sys.stderr)
         else:
             priced_model = str(priced_as(rec.model, rec.response_model, rec.vertex_location) or rec.model)

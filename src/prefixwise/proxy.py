@@ -1684,15 +1684,17 @@ class PrefixwiseProxy:
         """An edge sending its records to a remote collector says, once per deployment, when the model
         declared behind a deployment is passed over for a different model the response names, or priced in
         place of a response of its family that the table has no row for (the collector, which prices it,
-        says so too)."""
+        says so too). Each says what this version's pricing does with the edge's own table: the edge
+        cannot tell which version the collector is, and an older one prices as its own version does."""
         deployment = rec.azure_deployment or rec.model
-        _, passed, substituted = azure_priced_as(rec.model, rec.response_model, rec.azure_zone, rec.azure_model,
-                                                 self.collector.prices, rec.provider, deployment)
+        priced, passed, substituted = azure_priced_as(rec.model, rec.response_model, rec.azure_zone,
+                                                      rec.azure_model, self.collector.prices, rec.provider, deployment)
         if passed and self._azure_warned.first(("passed over", deployment)):
             print(azure_passed_over_warning(deployment, rec.azure_model, rec.response_model or rec.model),
                   file=sys.stderr)
         if substituted and self._azure_warned.first(("same family", deployment)):
-            print(azure_substitution_warning(deployment, rec.response_model or rec.model, rec.azure_model),
+            print(azure_substitution_warning(deployment, rec.response_model or rec.model, rec.azure_model,
+                                             priced=self.collector.prices.rates_for(priced) is not None),
                   file=sys.stderr)
 
     def azure_pricing(self, deployment, provider: str, sent_model=None) -> dict:
