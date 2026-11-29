@@ -540,7 +540,7 @@ with three times its capacity ([record](../experiments/e_evict/runs/2026-11-07-c
 
 Measured by [`benchmarks/bench.py`](../benchmarks/README.md) (results in [`benchmarks/runs/`](../benchmarks/runs/)); rerun it on your own hardware.
 
-- **Added latency** (version 0.12.1, [record](../benchmarks/runs/2026-11-14-vm.md)): about 3 ms per request at a 2k-token prompt, 8 ms at 30k, 22 ms at 120k, not streamed (p50; p95 under 33 ms); streamed requests cost about half, and streaming adds the same to time to first byte. A model call takes seconds, so this is well under 1%. The per-request work has grown since the 0.3.0 run (3 ms, 6 ms, 13 ms): three fingerprints per block, keyed hashes for short blocks, the detail rules.
+- **Added latency** (version 0.12.1, [record](../benchmarks/runs/2026-11-14-vm.md)): about 3 ms per request at a 2k-token prompt, 8 ms at 30k, 22 ms at 120k, not streamed (p50; p95 under 33 ms); streamed requests cost about half, and streaming adds the same to time to first byte. A model call takes seconds, so this is well under 1%. The per-request work has grown since the 0.3.0 run (3 ms, 6 ms, 13 ms): three fingerprints per block, keyed hashes, the detail rules.
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="https://raw.githubusercontent.com/tejachavali/prefixwise/main/docs/figures/overhead-dark.svg">
@@ -587,7 +587,7 @@ The flowcharts are drawn by code: when the request flow or the classifier's orde
 
 ```bash
 pip install -e ".[dev]"
-python -m pytest tests -q                              # about 2,700 tests, 3 min
+python -m pytest tests -q                              # about 3,400 tests, 5 min
 python experiments/e1_open/e1_open.py --mock           # harness smoke test
 ```
 
