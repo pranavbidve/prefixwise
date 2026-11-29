@@ -220,7 +220,7 @@ def _same(a: BlockFingerprint, b: BlockFingerprint) -> bool:
         # with every value, and a tool call's input key order, exactly as written.
         if a.rendered and b.rendered:
             return a.rendered == b.rendered
-        # (A copy with no rendered hash, from a request outside a thread's session and model: by
+        # (A copy with no rendered hash, from a request not known to be of a thread's conversation: by
         # content, so no edit is claimed that a key order alone would make.)
         return a.canonical == b.canonical and a.masked == b.masked
     return a.raw == b.raw and a.canonical == b.canonical and a.masked == b.masked

@@ -252,7 +252,9 @@ class ThreadStore:
         if thread.size > self.max_bytes:  # larger than the whole budget by itself: not kept
             self._drop(root)
         while len(self.threads) > self.limit or self.bytes > self.max_bytes:
-            if self.orphans:  # orphans go first: a live thread is worth more than one that may never join
+            if self.bytes > self.max_bytes and self.orphans:
+                # Over the byte budget, orphans go first: a live thread is worth more than one that may
+                # never join. (They are not counted among the threads: over the count, a thread goes.)
                 self.orphan_bytes -= self.orphans.popitem(last=False)[1][3]
                 continue
             oldest = next(iter(self.threads), None)

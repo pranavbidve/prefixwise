@@ -303,7 +303,7 @@ class BlockFingerprint:
     # fields in the client's order. Such a block is compared by `rendered`, not bytes.
     rebuilt: bool = False
     # An assistant message as the provider renders it (rendered_bytes): set on the assistant messages of
-    # requests in a session and model that use message threads; "" elsewhere.
+    # requests of a conversation that uses a message thread; "" elsewhere.
     rendered: str = ""
 
 

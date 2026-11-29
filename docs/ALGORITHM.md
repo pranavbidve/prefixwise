@@ -124,15 +124,20 @@ model. The prompt the cache sees is that conversation, so that is the request co
   it, so a thread gets the verdicts the same conversation sent in full would get.
 - **A reply the edge rebuilt is compared as rendered.** Its bytes are the API's JSON; a client sends
   its own copy back (in a replay create after a 404, a fallback or a refusal, which the SDK's thread
-  helper sends by itself) with each block's fields in its own order. In a session and model that use
-  threads (a thread request within the last hour), each assistant message gets a *rendered* hash: the
+  helper sends by itself) with each block's fields in its own order. In a conversation that uses a
+  thread (one of its requests carried `thread` within the last hour; a conversation is known by its
+  session, model and opening message), each assistant message gets a *rendered* hash: the
   keys of the message, of its blocks and of the API's other objects in one order, every value as given
   (no normalization), and a tool call's `input` exactly as written, its key order included, since that
   order is rendered into the prompt and a change to it breaks the cache. A rebuilt block, marked so in
-  the record, is the same block as another when their rendered hashes are equal (2.2). (With no
-  rendered hash on the other side, a request outside such a session, it is compared by its canonical
-  and masked hashes.) The message digests the details compare are made the same way for those
-  assistant messages; every other hash and digest is as for any request.
+  the record, is the same block as another when their rendered hashes are equal (2.2), so a client
+  that sends a tool call's input back with its keys reordered is still named, as in full requests, on
+  the edge that saw the thread. (With no rendered hash on the other side, it is compared by its
+  canonical and masked hashes, which hides such a reorder: a request through another edge, or after
+  this edge restarted, that the edge did not know belongs to a thread's conversation, such as the SDK
+  helper's `continue_unthreaded` request.) The message digests the details compare are made the same
+  way for those assistant messages. Every other conversation, of the same session included, is hashed
+  as for any request.
 - This is prompt text and completions, kept in memory on the edge only, as compact JSON, and never in
   a record, the ledger, a sink, a span or a log. A thread is dropped one hour after its last use
   (`PREFIXWISE_THREAD_SECONDS`; the API deletes a thread at most an hour after its last use, and it

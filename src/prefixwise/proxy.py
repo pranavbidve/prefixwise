@@ -849,9 +849,10 @@ class PrefixwiseProxy:
         # Thread responses whose stream has ended for the client and that are not recorded yet, by response
         # id: a continue request naming one waits for it (and for nothing else).
         self._announced: dict[str, threading.Event] = {}
-        # Sessions and models that used a message thread, and when: their assistant messages get a
-        # rendered hash, so a reply the edge rebuilt and the client's copy of it can be compared.
-        self._thread_lanes: dict[tuple, float] = _SessionMap(MAX_SESSIONS)
+        # Conversations (session, model, opening message) that used a message thread, and when: their
+        # assistant messages get a rendered hash, so a reply the edge rebuilt and the client's copy of
+        # it can be compared. Every other conversation is hashed as it always was.
+        self._thread_conversations: dict[tuple, float] = _SessionMap(MAX_SESSIONS)
 
     def close(self, timeout: float = 5.0) -> None:
         """Flush records still on their way to a remote collector; stop the log consumer and the
@@ -1220,7 +1221,6 @@ class PrefixwiseProxy:
         # the whole conversation it stands for (blocks, facts, parameters, its conversation and lane).
         judge_body, thread_ctx = (None, None) if thread is None else self._thread_view(thread, forward_body, lane)
         judged = judge_body if judge_body is not None else forward_body
-        thread_lane = provider == "anthropic" and self._thread_lane(lane, thread is not None)
         # Only the system blocks and the opening message are fingerprinted here (cheap; a block's
         # hash does not depend on its position), to find this request's conversation.
         raw_blocks = extract_blocks(judged, provider)
@@ -1229,6 +1229,7 @@ class PrefixwiseProxy:
         identity = _identity(self.fingerprinter.fingerprint_blocks(
             [blk for blk in raw_blocks if blk[0] in ("system", "system_dynamic")]
             + [blk for blk in raw_blocks if blk[0] in _CONVERSATION][:1]))
+        thread_lane = provider == "anthropic" and self._thread_conversation((lane, identity[0]), thread is not None)
         stitched = api == "responses" and bool(body.get("previous_response_id"))
         # The conversation this request continues (a stitched Responses turn sends only its new
         # input: its conversation is its parent response's), and wait for that conversation's
@@ -1346,15 +1347,16 @@ class PrefixwiseProxy:
             "ttl_seconds": cache_ttl_seconds(provider, judge_body if judge_body is not None else body, headers),
         }
 
-    def _thread_lane(self, lane: tuple, is_thread: bool) -> bool:
-        """Does this session and model use message threads (this request, or one within the time a
-        thread is kept)? Its assistant messages are then hashed as rendered too."""
-        now = time.time()
+    def _thread_conversation(self, key: tuple, is_thread: bool) -> bool:
+        """Does this request's conversation (session, model, opening message) use message threads: this
+        request, or one of the conversation's within the time a thread is kept? Its assistant
+        messages are then hashed as rendered too. Another conversation of the session is not."""
+        now = time.monotonic()
         with self._lock:
             if is_thread:
-                self._thread_lanes[lane] = now
+                self._thread_conversations[key] = now
                 return True
-            seen = self._thread_lanes.get(lane)
+            seen = self._thread_conversations.get(key)
         return seen is not None and now - seen <= self.threads.ttl
 
     def _thread_view(self, thread: dict, forward_body: dict, lane: tuple) -> tuple[dict, dict]:

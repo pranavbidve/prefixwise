@@ -1136,7 +1136,7 @@ def test_a_replay_create_is_judged_as_the_same_change_in_full_requests(upstream,
     (the replay tests above). A tool call's input sent back with its keys reordered, or a value edited,
     is a change, named as it is when the conversation is sent in full: the input is compared as
     written. Also when the replay is sent without a thread (the SDK helper's continue_unthreaded): the
-    session and model use threads, so its replies are hashed as rendered too."""
+    conversation uses a thread, so its replies are hashed as rendered too."""
     cause = "history_edit"
     replies = [THINKING, REPLIES[1], text("msg_t3", "c")]
     usages = [MARKED[0], MARKED[1], claude(read=0, write=2600, fresh=10)]
@@ -1230,3 +1230,107 @@ def test_one_sweep_for_every_store_and_a_store_no_one_holds_is_let_go():
     del stores, store
     gc.collect()
     assert gone() is None  # what it held went with it, though its hour is not over
+
+
+# -- review round 3 -------------------------------------------------------------------------------
+
+def test_at_the_thread_count_limit_orphans_stay():
+    """Orphans do not count among the threads: at the count limit a thread goes, the orphans stay, and a
+    parent recorded late is still joined."""
+    m = lambda t: {"messages": [{"role": "user", "content": t}]}  # noqa: E731
+    store = ThreadStore(limit=3)
+    for i in range(3):
+        store.remember(f"msg_c{i}", None, m(f"task {i}"), None)
+    store.remember("msg_x2", "msg_x1", m("continue of x1, recorded before x1"), None)
+    store.remember("msg_c9", None, m("another thread starts"), None)  # at the limit: one thread goes
+    assert len(store.orphans) == 1 and "msg_c0" not in store and len(store) == 3
+    store.remember("msg_x1", None, m("x1's create, recorded late"), None)
+    assert "msg_x2" in store and store.expand("msg_x2", {"messages": []}) is not None
+
+
+def test_another_conversation_of_the_session_is_hashed_as_before_when_a_thread_starts():
+    """The rendered hashes are per conversation: a thread started by another conversation of the session
+    and model changes nothing for this one (here `lookback_exceeded`, which compares message digests)."""
+    from test_classifier_verdicts import scripted, shift
+    hour = lambda write: {**claude(write=write), "cache_creation": {"ephemeral_1h_input_tokens": write}}  # noqa: E731
+    cc = {"type": "ephemeral", "ttl": "1h"}
+
+    def run(between):
+        proxy = scripted([hour(3000)] + ([hour(1000)] if between else []) + [hour(3600)])
+        opening = {"role": "user", "content": [{"type": "text", "text": "start", "cache_control": cc}]}
+        first = [opening, {"role": "assistant", "content": "step 0"}, {"role": "user", "content": "go 0"},
+                 {"role": "assistant", "content": "step 1"}, {"role": "user", "content": "go 1"}]
+        proxy.handle("anthropic", {"model": OPUS, "max_tokens": 9, "system": SYS, "messages": first}, S)
+        if between:
+            side = {"model": OPUS, "max_tokens": 9, "system": SYS, "messages": [{"role": "user", "content": "side task"}]}
+            if between == "thread":
+                side["thread"] = {"type": "create"}
+            proxy.handle("anthropic", side, S)
+        shift(proxy, sent=60, done=55)
+        later = [{"role": "user", "content": [{"type": "text", "text": "start"}]}]
+        for i in range(17):
+            later += [{"role": "assistant", "content": f"step {i}"}, {"role": "user", "content": f"go {i}"}]
+        later[-1] = {"role": "user", "content": [{"type": "text", "text": "go 16", "cache_control": cc}]}
+        entry = proxy.handle("anthropic", {"model": OPUS, "max_tokens": 9, "system": SYS, "messages": later}, S)[1]
+        return entry.cause, entry.detail
+    alone = run(None)
+    assert alone == ("breakpoint_misplaced", "lookback_exceeded")
+    assert run("full") == alone and run("thread") == alone
+
+
+def test_a_conversation_is_hashed_as_rendered_only_while_its_thread_is_kept():
+    proxy = PrefixwiseProxy(mock=True)
+    headers = {"x-prefixwise-session-id": "c"}
+    proxy.handle("anthropic", {**head(), "messages": [U1], "thread": {"type": "create"}}, headers)
+    plain = {**head(), "messages": [U1, {"role": "assistant", "content": REPLIES[0]["content"]}, TR]}
+    assert proxy.prepare("anthropic", plain, headers)["thread_lane"]
+    other = {**head(), "messages": [{"role": "user", "content": "another conversation"}]}
+    assert not proxy.prepare("anthropic", other, headers)["thread_lane"]
+    for key in list(proxy._thread_conversations):  # an hour and a second later
+        proxy._thread_conversations[key] -= proxy.threads.ttl + 1
+    assert not proxy.prepare("anthropic", plain, headers)["thread_lane"]
+
+
+def test_a_reply_sent_back_in_another_unicode_normalization_is_a_change(upstream):
+    """The cache needs identical text: a reply whose text comes back NFD where the API wrote NFC is not
+    the same reply, though canonical hashes (NFC) would call it so."""
+    nfc = text("msg_t1", "Café is open.")
+    up = upstream()
+    up.script([nfc, REPLIES[1], text("msg_t3", "c")], [MARKED[0], MARKED[1], claude(read=0, write=2600, fresh=10)])
+    proxy = proxy_for(up)
+    first = proxy.handle("anthropic", {**head(), "messages": [U1], "thread": {"type": "create"}}, S)[0]["response"]
+    second = proxy.handle("anthropic", {"model": OPUS, "max_tokens": 1024, "cache_control": TOP, "messages": [U3],
+                                        "thread": {"type": "continue", "previous_message_id": first["id"]}},
+                          S)[0]["response"]
+    nfd = [{"type": "text", "text": "Café is open."}]
+    _, entry = proxy.handle("anthropic", {**head(), "thread": {"type": "create"}, "messages": [
+        U1, {"role": "assistant", "content": nfd}, U3, {"role": "assistant", "content": second["content"]}, U4]}, S)
+    assert (entry.cause, entry.divergence_index) == ("history_edit", 3)
+
+
+def test_litellm_does_not_order_two_threads_continues_by_their_new_messages():
+    """Two threads' continues that start with the same message ("continue") are not one conversation:
+    one does not wait for the other's callback."""
+    c = PrefixwiseCallback(recorder=Recorder(":memory:"))
+    go_on = [{"role": "user", "content": "continue"}]
+
+    def kw(call, prev):
+        body = {"model": OPUS, "max_tokens": 9, "cache_control": TOP, "messages": go_on,
+                "thread": {"type": "continue", "previous_message_id": prev}}
+        return {**litellm_kw(1), "litellm_call_id": call, "messages": go_on, "additional_args": {"complete_input_dict": body}}
+    c.log_pre_api_call(OPUS, go_on, kw("a", "msg_thread_a"))  # thread A's continue, still in flight
+    c.log_pre_api_call(OPUS, go_on, kw("b", "msg_thread_b"))
+    started = time.perf_counter()
+    c.log_success_event(kw("b", "msg_thread_b"), {**text("msg_b2", "ok"), "usage": claude(fresh=30)}, None, None)
+    assert time.perf_counter() - started < 1.0
+
+
+def test_a_record_with_a_malformed_rendered_hash_is_refused():
+    from prefixwise.fingerprint import Fingerprinter
+    from prefixwise.records import RecordError, TurnRecord
+    block = Fingerprinter().fingerprint_block("messages", 0, {"role": "assistant", "content": "ok"})
+    d = TurnRecord(provider="anthropic", api="chat", model=OPUS, session_id="s", agent_id="a", request_id="r",
+                   blocks=[block]).to_dict()
+    for bad in ({"rendered": 123}, {"rendered": "short"}, {"rebuilt": "yes"}):
+        with pytest.raises(RecordError):
+            TurnRecord.from_dict({**d, "blocks": [{**d["blocks"][0], **bad}]})

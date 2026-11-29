@@ -217,7 +217,7 @@ def body_facts(provider: str, body: dict, model: str = "", credential: str = "",
                hmac_key: bytes | None = None, rendered: bool = False) -> Facts:
     """The request-side facts (the response fills in the rest). hmac_key: the per-install key; with
     it every digest made here (of a message, the tools and system prompt, a cache key, a salt) is
-    keyed, like the block hashes. rendered: the request is in a session and model that use message
+    keyed, like the block hashes. rendered: the request is of a conversation that uses message
     threads, whose assistant messages are digested as rendered."""
     f = Facts(provider=provider, model=model or str(body.get("model") or ""))
     tools = body.get("tools") or []
@@ -274,7 +274,7 @@ def body_facts(provider: str, body: dict, model: str = "", credential: str = "",
             if isinstance(b, dict) and "cache_control" in b:
                 f.breakpoints.append(pos - 1)
         if rendered and m.get("role") == "assistant":
-            # In a session and model that use message threads: as rendered (rendered_bytes), since the
+            # In a conversation that uses a message thread: as rendered (rendered_bytes), since the
             # edge rebuilds replies in the API's key order and a client sends its copy in its own.
             f.msgs.append(_digest(rendered_bytes(_strip_markers(m)), hmac_key, 16))
             f.nothink.append(_digest(rendered_bytes([m.get("role"), m.get("type"), kept]), hmac_key, 16))

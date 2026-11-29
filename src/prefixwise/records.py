@@ -173,6 +173,9 @@ class TurnRecord:
                 raise RecordError("a block's volatile kinds must be a list of strings")
             if not all(isinstance(getattr(b, h), str) and len(getattr(b, h)) == 64 for h in ("raw", "canonical", "masked")):
                 raise RecordError("a block hash is not a 64-character digest")
+            if not isinstance(b.rebuilt, bool) or not (b.rendered == "" or (isinstance(b.rendered, str)
+                                                                             and len(b.rendered) == 64)):
+                raise RecordError("a block's rebuilt must be a boolean and its rendered hash a 64-character digest")
         rest = {k: v for k, v in d.items() if k not in ("blocks", "facts")}
         if not isinstance(rest.get("usage", {}), dict) or not isinstance(rest.get("params", {}), dict):
             raise RecordError("usage and params must be objects")
