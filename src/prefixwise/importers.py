@@ -445,7 +445,7 @@ def import_claude_code(root: str | os.PathLike | None = None, ledger: Ledger | N
                     legit=legit, request_id=r.request_id, completion_tokens=_int(u.get("output_tokens")),
                     **prices.cost_fields(r.model, "anthropic", u), api="messages",
                     uncached_tokens=parts.uncached_input,
-                    cache_write_tokens=parts.cache_write_5m + parts.cache_write_1h + parts.cache_write,
+                    cache_write_tokens=parts.writes,
                     gap_seconds=gap, evidence=f"from the log: {why}", detail=detail, native_reason=r.native,
                     cache_ttl_seconds=own_ttl,
                     classifier_version=CLASSIFIER_VERSION)
@@ -643,7 +643,7 @@ def import_codex(root: str | os.PathLike | None = None, ledger: Ledger | None = 
                 prompt_tokens=r.prompt, cached_tokens=r.cached, avoidable_tokens=avoidable, avoidable_cost=None,
                 legit=legit, request_id=r.request_id, completion_tokens=_int(r.usage.get("output_tokens")),
                 **prices.cost_fields(r.model, "openai", r.usage), api="responses",
-                uncached_tokens=parts.uncached_input, cache_write_tokens=parts.cache_write,
+                uncached_tokens=parts.uncached_input, cache_write_tokens=parts.writes,
                 gap_seconds=gap, evidence=f"from the log: {why}", classifier_version="codex-log-2")
             entry.avoidable_cost = prices.avoidable_cost(r.model, avoidable, r.prompt, "openai", r.usage)
             if entry.cost is None:  # no rates, or no usage: no dollar figure of any kind

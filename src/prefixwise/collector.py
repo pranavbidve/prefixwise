@@ -412,7 +412,7 @@ class Collector:
         curr.block_size = rec.engine_block
         curr.cache_reported = cache_reported(provider, usage)
         parts = breakdown(provider, usage)
-        curr.cache_written = parts.cache_write_5m + parts.cache_write_1h + parts.cache_write
+        curr.cache_written = parts.writes
         curr.write_reported = write_reported(provider, usage)
         curr.sent_at = started
         curr.new_thread, curr.interleaved = new_thread, interleaved
@@ -565,7 +565,7 @@ class Collector:
             fixes=",".join(rec.fixes_applied) or None,
             status=rec.status, api=rec.api, stream=rec.stream,
             uncached_tokens=parts.uncached_input,
-            cache_write_tokens=parts.cache_write_5m + parts.cache_write_1h + parts.cache_write,
+            cache_write_tokens=parts.writes,
             latency_ms=rec.latency_ms, gap_seconds=gap_seconds,
             evidence=result.evidence,
             secondary_causes=",".join(c.value for c in result.secondary) or None,

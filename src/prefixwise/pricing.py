@@ -11,8 +11,11 @@ Rates are USD per 1M tokens. Per model:
   input, output, cache_read           required to price a request
   cache_write_5m, cache_write_1h      Anthropic cache writes (5-minute / 1-hour TTL)
   cache_write                         one write rate (providers that report a single
-                                      write count); the string "input" means writes are
-                                      billed at the input rate, as an explicit choice
+                                      write count; OpenAI's 30-minute write)
+  cache_write_12h                     OpenAI's 12-hour cache write, for the writes its usage
+                                      reports as 12-hour (absent: the cache_write rate)
+  Any write rate may be the string "input": writes billed at the input rate, as an
+  explicit choice. No other rate may.
   long_prompt                         {"above_prompt_tokens": N, <same rate fields>}:
                                       rates for requests whose whole prompt exceeds N
 
@@ -33,7 +36,7 @@ from datetime import date
 from dataclasses import dataclass, field
 from importlib import resources
 
-RATE_FIELDS = ("input", "output", "cache_read", "cache_write", "cache_write_5m", "cache_write_1h")
+RATE_FIELDS = ("input", "output", "cache_read", "cache_write", "cache_write_5m", "cache_write_1h", "cache_write_12h")
 
 
 @dataclass
@@ -44,13 +47,18 @@ class Breakdown:
     cache_read: int = 0
     cache_write_5m: int = 0
     cache_write_1h: int = 0
-    cache_write: int = 0  # single write count (providers that do not split by TTL)
+    cache_write: int = 0  # single write count (providers that do not split by TTL; OpenAI's 30-minute writes)
     output: int = 0
+    cache_write_12h: int = 0  # OpenAI's writes with 12-hour retention, when its usage splits them out
+
+    @property
+    def writes(self) -> int:
+        """Every prompt token written to the cache, whatever its lifetime."""
+        return self.cache_write_5m + self.cache_write_1h + self.cache_write + self.cache_write_12h
 
     @property
     def prompt(self) -> int:
-        return (self.uncached_input + self.cache_read + self.cache_write_5m
-                + self.cache_write_1h + self.cache_write)
+        return self.uncached_input + self.cache_read + self.writes
 
 
 def _vendor_cached(usage: dict) -> int | None:
@@ -97,8 +105,36 @@ def breakdown(provider: str, usage: dict) -> Breakdown:
         out = int(usage.get("completion_tokens", 0) or 0)
     cached = _chat_cached(usage, details)
     write = int(details.get("cache_write_tokens", 0) or 0)
+    w12h = _ttl_12h(details, write)
     return Breakdown(uncached_input=max(0, prompt - cached - write), cache_read=cached,
-                     cache_write=write, output=out)
+                     cache_write=write - w12h, cache_write_12h=w12h, output=out)
+
+
+def _ttl_12h(details: dict, write: int) -> int:
+    """Of `write` tokens written, those OpenAI's usage reports as written with 12-hour retention:
+    cache_write_tokens_details.ttl_12h_tokens (beside ttl_30m_tokens), under input_tokens_details on the
+    Responses API, as the openai SDK types it. Its Chat Completions usage has no such split; one a
+    compatible server sends under prompt_tokens_details is read the same way. 0 when there is no split:
+    every write is then a 30-minute one, as before. Never more than the writes reported."""
+    split = details.get("cache_write_tokens_details")
+    if not isinstance(split, dict):
+        return 0
+    try:
+        w12h = int(split.get("ttl_12h_tokens") or 0)
+    except (TypeError, ValueError):
+        return 0
+    return max(0, min(w12h, write))
+
+
+def _rate_12h(r: dict):
+    """The rate for 12-hour cache writes: the row's cache_write_12h. A row without one (a price file's own
+    row, say) prices them at its 30-minute rate (cache_write), the rate every write was priced at before
+    the 12-hour split was read: low when the 12-hour rate is higher, but never invented. Like every
+    rate, the long-prompt tier's comes from the tier when the tier sets it, else from the row (`_tier`):
+    a row whose long_prompt sets cache_write but not cache_write_12h prices long prompts' 12-hour writes
+    at the short tier's 12-hour rate. Every built-in row sets both."""
+    rate = r.get("cache_write_12h")
+    return r.get("cache_write") if rate is None else rate
 
 
 def normalize_usage(provider: str, usage: dict) -> tuple[int, int]:
@@ -298,7 +334,8 @@ class PriceTable:
                  ("output", b.output, r.get("output")),
                  ("cache_write", b.cache_write_5m, r.get("cache_write_5m", r.get("cache_write"))),
                  ("cache_write", b.cache_write_1h, r.get("cache_write_1h")),
-                 ("cache_write", b.cache_write, r.get("cache_write"))]
+                 ("cache_write", b.cache_write, r.get("cache_write")),
+                 ("cache_write", b.cache_write_12h, _rate_12h(r))]
         out = {"cache_read": 0.0, "input": 0.0, "cache_write": 0.0, "output": 0.0}
         for part, tokens, rate in parts:
             if not tokens:
@@ -342,7 +379,8 @@ class PriceTable:
         """USD an expiry paid for `missed_tokens` above reading them from the cache. They are the
         front of the prompt, so they were written to the cache again before anything else was: they
         are priced at what this request wrote, front first (a 1-hour write comes before a 5-minute
-        one in a prompt, by Anthropic's rule), and as uncached input beyond what it wrote. (Not the
+        one in a prompt, by Anthropic's rule; OpenAI's 12-hour write is taken before its 30-minute one,
+        an assumption that makes the figure an upper bound), and as uncached input beyond what it wrote. (Not the
         blended rate `avoidable_cost` uses: a long uncached tail, or a 5-minute tail, would dilute
         the rate the re-sent prefix actually paid.) None when a rate is not known."""
         rates = self.rates_for(model)
@@ -356,9 +394,12 @@ class PriceTable:
             return None
         b = breakdown(provider, usage) if provider and usage else None
         left, cost = missed_tokens, 0.0
+        # The 12-hour write before the 30-minute one is an assumption: OpenAI does not say where in the
+        # prompt each lifetime's writes fall. Taking the dearer write first makes the figure an upper bound.
         for n, rate in (() if b is None else (
                 (b.cache_write_1h, r.get("cache_write_1h")),
                 (b.cache_write_5m, r.get("cache_write_5m", r.get("cache_write"))),
+                (b.cache_write_12h, _rate_12h(r)),
                 (b.cache_write, r.get("cache_write")))):
             if not n or not left:
                 continue
@@ -416,7 +457,8 @@ class PriceTable:
         cache (uncached input and cache writes, at their own rates); None if it read them all or
         a rate is unknown."""
         parts = [(b.uncached_input, r.get("input")), (b.cache_write_5m, r.get("cache_write_5m", r.get("cache_write"))),
-                 (b.cache_write_1h, r.get("cache_write_1h")), (b.cache_write, r.get("cache_write"))]
+                 (b.cache_write_1h, r.get("cache_write_1h")), (b.cache_write, r.get("cache_write")),
+                 (b.cache_write_12h, _rate_12h(r))]
         tokens = cost = 0
         for n, rate in parts:
             if not n:
@@ -670,9 +712,9 @@ def _older_than_row(model: str, key: str | None) -> bool:
 
 
 def _scaled(rates: dict, factor: float) -> dict:
-    """The rates multiplied by `factor`, the long-prompt tier too; a string rate ("input") kept. The
-    12-hour cache write (recorded, not yet applied to a cost) is scaled with the rest."""
-    scaled = (*RATE_FIELDS, "cache_write_12h")
+    """The rates multiplied by `factor`, the long-prompt tier too (the 12-hour cache write included); a
+    string rate ("input") kept."""
+    scaled = RATE_FIELDS
     out = {k: (round(v * factor, 6) if k in scaled and isinstance(v, (int, float)) and not isinstance(v, bool) else v)
            for k, v in rates.items()}
     lp = rates.get("long_prompt")
@@ -686,10 +728,14 @@ def _scaled(rates: dict, factor: float) -> dict:
 def _validate(name: str, rates: object, path: str) -> None:
     if not isinstance(rates, dict):
         raise ValueError(f"{path}: rates for {name!r} must be an object")
-    for k in RATE_FIELDS:
-        v = rates.get(k)
-        if v is not None and not (isinstance(v, (int, float)) and v >= 0) and not (k == "cache_write" and v == "input"):
-            raise ValueError(f"{path}: {name}.{k} must be a non-negative number")
+    lp = rates.get("long_prompt")
+    for where, fields in ((name, rates), (f"{name}.long_prompt", lp if isinstance(lp, dict) else {})):
+        for k in RATE_FIELDS:
+            v = fields.get(k)
+            # the string "input" (writes billed at the input rate) is any write rate's explicit choice
+            if v is not None and not (isinstance(v, (int, float)) and v >= 0) \
+                    and not (k.startswith("cache_write") and v == "input"):
+                raise ValueError(f"{path}: {where}.{k} must be a non-negative number")
     for field_name in ("regional_premium", "govcloud_premium", "vertex_premium"):
         premium = rates.get(field_name)
         if premium is not None and (isinstance(premium, bool) or not isinstance(premium, (int, float)) or premium < 1):

@@ -860,7 +860,7 @@ def test_gpt_6_by_hand():
     assert long_four(at("us", "gpt-6-sol")) == pytest.approx((4.40, 0.44, 5.50, 16.50))
     assert four(at("apac", "gpt-6.2-sol")) == pytest.approx((2.40, 0.12, 3.00, 12.00))
     assert long_four(at("apac", "gpt-6.2-sol")) == pytest.approx((4.80, 0.24, 6.00, 18.00))
-    # the 12-hour write (recorded, not applied) is scaled with the rest
+    # the 12-hour write is scaled with the rest
     assert at("us", "gpt-6-sol")["cache_write_12h"] == pytest.approx(5.5)
     assert at("eu", "gpt-6-sol")["long_prompt"]["cache_write_12h"] == pytest.approx(12.0)
     # one long request, by hand: 200,000 uncached at 4.80, 100,000 read at 0.48, 1,000 out at 18.00 (EU)
