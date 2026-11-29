@@ -392,3 +392,29 @@ def test_openai_gpt6_family_and_the_long_context_tier():
                                                         "cache_write": 5.0, "cache_write_12h": 10.0, "output": 18.0}
     # one model is not another's dated snapshot: gpt-6-sol and gpt-6.1-sol are separate rows
     assert T.resolve("gpt-6-sol")[0] == "gpt-6-sol" and T.resolve("gpt-6.1-sol")[0] == "gpt-6.1-sol"
+
+
+# OpenAI's Standard table (developers.openai.com/api/docs/pricing, read 2026-11-29): short context
+# input, output, cached input, 30m write, 12h write; then the same five for long context (>272K).
+OPENAI_STANDARD = {
+    "gpt-6.2-astra": (8.0, 40.0, 0.4, 10.0, 20.0, 16.0, 60.0, 0.8, 20.0, 40.0),
+    "gpt-6.2-sol": (2.0, 10.0, 0.1, 2.5, 5.0, 4.0, 15.0, 0.2, 5.0, 10.0),
+    "gpt-6-astra": (10.0, 50.0, 1.0, 12.5, 25.0, 20.0, 75.0, 2.0, 25.0, 50.0),
+    "gpt-6.1-sol": (2.0, 10.0, 0.1, 2.5, 5.0, 4.0, 15.0, 0.2, 5.0, 10.0),
+    "gpt-6.1-terra": (1.0, 5.0, 0.05, 1.25, 2.5, 2.0, 7.5, 0.1, 2.5, 5.0),
+    "gpt-6-luna": (0.1, 0.5, 0.01, 0.125, 0.25, 0.2, 0.75, 0.02, 0.25, 0.5),
+    "gpt-6-sol": (2.0, 10.0, 0.2, 2.5, 5.0, 4.0, 15.0, 0.4, 5.0, 10.0),
+    "gpt-5.6-sol": (4.0, 20.0, 0.4, 5.0, 10.0, 8.0, 30.0, 0.8, 10.0, 20.0),
+    "gpt-5.6-terra": (2.0, 12.0, 0.2, 2.5, 5.0, 4.0, 18.0, 0.4, 5.0, 10.0),
+    "gpt-5.6-luna": (0.2, 1.2, 0.02, 0.25, 0.5, 0.4, 1.8, 0.04, 0.5, 1.0),
+}
+
+
+@pytest.mark.parametrize("model", sorted(OPENAI_STANDARD))
+def test_every_openai_rate_is_the_page_s(model):
+    si, so, sc, s30, s12, li, lo, lc, l30, l12 = OPENAI_STANDARD[model]
+    r = T.models[model]
+    assert (r["input"], r["output"], r["cache_read"], r["cache_write"], r["cache_write_12h"]) == (si, so, sc, s30, s12)
+    lp = r["long_prompt"]
+    assert lp["above_prompt_tokens"] == 272000
+    assert (lp["input"], lp["output"], lp["cache_read"], lp["cache_write"], lp["cache_write_12h"]) == (li, lo, lc, l30, l12)

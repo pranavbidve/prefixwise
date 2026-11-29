@@ -2,7 +2,7 @@
   "as_of": "2026-11-29",
   "currency": "USD",
   "unit": "per 1M tokens",
-  "note": "Only rates read from a provider's own pricing page (OpenAI's read by Muse in a browser, since Claude's environment cannot reach it). Each row's source says whether its API model id was confirmed. Anthropic's rows were checked against its page again on 2026-11-26; OpenAI's are as read on 2026-11-07. priced_since: the date a model got its own row; before it, the model was priced at a related model's rate. Batch and fast-mode multipliers are not modelled; Bedrock's regional and GovCloud prices are (regional_premium_note). Override or extend with your own file: PREFIXWISE_PRICES=/path/prices.json or --prices.",
+  "note": "Only rates read from a provider's own pricing page; each row's source says where and when. Anthropic's rows were checked against its page on 2026-11-26 (Claude Opus 4 and Sonnet 4 on 2026-11-28); OpenAI's on 2026-11-29 from developers.openai.com. priced_since: the date a model got its own row; before it, the model was priced at a related model's rate or not at all. Batch and fast-mode multipliers are not modelled; Bedrock's regional and GovCloud prices are (regional_premium_note). Override or extend with your own file: PREFIXWISE_PRICES=/path/prices.json or --prices.",
   "models": {
     "claude-haiku-5-5": {
       "provider": "anthropic",
