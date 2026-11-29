@@ -111,6 +111,28 @@ def _int(v) -> int:
         return 0
 
 
+def _openai_details(details: dict, usage: dict) -> dict:
+    """An OpenAI-format call's prompt-token details, as the provider reported them through LiteLLM: the
+    cached tokens, and the tokens written to the cache when it gives a count. LiteLLM (1.108) puts
+    OpenAI's write count in prompt_tokens_details.cache_write_tokens on Chat Completions and on the
+    Responses API alike, mirrored as cache_creation_tokens; without it the writes were priced as
+    uncached input. It keeps a chat completion's cache_write_tokens_details (the 12-hour split) when one
+    is sent, and drops the Responses API's when it converts that usage, so those writes are priced at
+    the 30-minute rate (`pricing.breakdown`)."""
+    out = {"cached_tokens": _int(details.get("cached_tokens") or usage.get("cached_tokens"))}
+    write = details.get("cache_write_tokens")
+    if write is None:
+        write = details.get("cache_creation_tokens")
+    if write is not None:
+        out["cache_write_tokens"] = _int(write)
+        split = details.get("cache_write_tokens_details")
+        split = split if isinstance(split, dict) else _dump(split) if split is not None else {}
+        kept = {k: _int(split[k]) for k in ("ttl_30m_tokens", "ttl_12h_tokens") if split.get(k) is not None}
+        if kept:
+            out["cache_write_tokens_details"] = kept
+    return out
+
+
 def _eval_labels(kwargs) -> dict:
     """The labels LiteLLM's agent_eval puts on each model call of an evaluation run
     (agent_eval_run, agent_eval_task, agent_eval_target, agent_eval_trial): in the call's metadata,
@@ -673,8 +695,7 @@ class PrefixwiseCallback(_Base):
                 body.setdefault("model", model)
                 shaped = {"input_tokens": prompt, "output_tokens": completion}
                 if details or usage.get("cached_tokens") is not None:
-                    shaped["input_tokens_details"] = {"cached_tokens": _int(details.get("cached_tokens")
-                                                                            or usage.get("cached_tokens"))}
+                    shaped["input_tokens_details"] = _openai_details(details, usage)
                 self.recorder.record("openai", body, {"id": response.get("id"), "model": returned, "usage": shaped},
                                      api="responses", **common)
             else:
@@ -690,8 +711,7 @@ class PrefixwiseCallback(_Base):
                 shaped = {"prompt_tokens": prompt, "completion_tokens": completion}
                 # only when the backend reported one: LiteLLM in front of Ollama sends no count
                 if details or usage.get("cached_tokens") is not None:
-                    shaped["prompt_tokens_details"] = {"cached_tokens": _int(details.get("cached_tokens")
-                                                                             or usage.get("cached_tokens"))}
+                    shaped["prompt_tokens_details"] = _openai_details(details, usage)
                 self.recorder.record("openai", body, {"id": response.get("id"), "model": returned, "usage": shaped},
                                      **common)
         except Exception as exc:  # noqa: BLE001 - never break LiteLLM's logging

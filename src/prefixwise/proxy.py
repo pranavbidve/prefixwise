@@ -1538,7 +1538,7 @@ class PrefixwiseProxy:
         parts = breakdown(provider, usage)
         facts = ctx.get("facts") or Facts(provider=provider)
         if usage:
-            facts = usage_facts(facts, usage, parts.cache_write_5m + parts.cache_write_1h + parts.cache_write)
+            facts = usage_facts(facts, usage, parts.writes)
         facts.done_at = ctx.get("span_end") or time.time()  # when the response completed
         payload = payload if isinstance(payload, dict) else {}
         verdict = None  # (evicted, resident[, routed]) from the engine join, as a list on the wire

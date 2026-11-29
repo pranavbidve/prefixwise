@@ -113,7 +113,7 @@ def _snapshot(turn: Turn, provider: str, fp: Fingerprinter) -> RequestSnapshot:
     if turn.usage is not None:
         prompt, cached = normalize_usage(provider, turn.usage)
         parts = breakdown(provider, turn.usage)
-        written = parts.cache_write_5m + parts.cache_write_1h + parts.cache_write
+        written = parts.writes
         min_prefix = None
     else:
         # Offline: pretend the shared prefix was fully served, so only a
