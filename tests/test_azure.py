@@ -1277,7 +1277,8 @@ def test_a_declared_model_whose_price_has_lapsed_still_starts(tmp_path):
     assert proxy.azure_deployments == {"d": ("us", "promo-model")}
 
 
-@pytest.mark.parametrize("model", ["claude-haiku-3", "claude-opus-1", "claude-opus-9-9", "claude-opus-5-6"])
+@pytest.mark.parametrize("model", ["claude-haiku-3", "claude-opus-1", "claude-opus-9-9", "claude-opus-5-6",
+                                   "claude-haiku-5"])
 def test_a_declared_model_is_never_the_nearest_of_its_family(monkeypatch, model):
     """A model of a listed family that has no row of its own is refused, not priced as a neighbour."""
     entry = f"mini={model}@us"
@@ -1547,3 +1548,95 @@ def test_wrap_tells_an_echo_by_the_client_s_azure_deployment(azure, monkeypatch)
     c.chat.completions.create(model="ignored", messages=MESSAGES)
     [(model, cost, _, _)] = rows(rec.ledger)
     assert model == "ignored" and cost == pytest.approx(GPT_COST * 1.1)
+
+
+# -- #210: a response of the declared model's family that the table has no row for ------------------------
+
+HAIKU = "claude-haiku-5-5"
+
+
+def test_a_response_of_the_declared_model_s_family_is_priced_as_the_declared_model(capsys):
+    """claude-haiku-5 has no row; the family approximation alone would price it as Haiku 4.5, ten times
+    Haiku 5.5's rates. Declared Haiku 5.5, of the same family, it is priced as Haiku 5.5 in its zone,
+    and the declaration was not passed over."""
+    assert T.row_of("claude-haiku-5") == (None, None) and T.resolve("claude-haiku-5")[0] == "claude-haiku-4-5"
+    assert priced_as("depH", "claude-haiku-5", azure_zone_of="us", azure_model=HAIKU, prices=T,
+                     provider="anthropic", deployment="depH") == f"azure/us/{HAIKU}"
+    c = Collector(Ledger(":memory:"), T)
+    for i in range(2):
+        entry = _foundry(c, i, "depH", "claude-haiku-5", HAIKU)  # through to_dict/from_dict, as a remote one gets it
+        assert entry.priced_model == f"azure/us/{HAIKU}"
+        assert entry.cost == pytest.approx(T.request_cost(f"azure/us/{HAIKU}", "anthropic", FOUNDRY_USAGE))
+        assert entry.cost == pytest.approx(T.request_cost(HAIKU, "anthropic", FOUNDRY_USAGE) * 1.1)  # the US zone
+    old = T.request_cost("azure/us/claude-haiku-5", "anthropic", FOUNDRY_USAGE)  # what it was priced at before
+    assert old == pytest.approx(entry.cost * 10 / 1.1)
+    # any id the table reads as that family: dated, cloud-prefixed; and a declared id that is a dated one
+    for answered in ("claude-haiku-5-20261001", "us.anthropic.claude-haiku-5-v1:0"):
+        assert priced_as("d", answered, azure_zone_of="us", azure_model=HAIKU, prices=T) == f"azure/us/{HAIKU}"
+    assert priced_as("d", "claude-haiku-5", azure_zone_of="eu", azure_model="claude-haiku-4-5-20251001",
+                     prices=T) == "azure/eu/claude-haiku-4-5-20251001"
+    assert "is declared" not in capsys.readouterr().err
+
+
+def test_the_other_cases_on_a_deployment_declared_in_a_family_are_unchanged(capsys):
+    c = Collector(Ledger(":memory:"), T)
+    # an echo of the deployment: the declared model
+    assert _foundry(c, 0, "claude-haiku-5", "claude-haiku-5", HAIKU).priced_model == f"azure/us/{HAIKU}"
+    # a row of its own, even of the same family: that row, and the declaration is passed over
+    assert _foundry(c, 1, "depS", "claude-haiku-4-5", HAIKU).priced_model == "azure/us/claude-haiku-4-5"
+    # nothing the table can place: the declared model
+    assert _foundry(c, 2, "depN", "my-own-name", HAIKU).priced_model == f"azure/us/{HAIKU}"
+    # another family that the table lists: that family's nearest row, as before (an Opus is not a Sonnet)
+    opus = _foundry(c, 3, "depB", "claude-opus-5-6", "claude-sonnet-5")
+    assert opus.priced_model == "azure/us/claude-opus-5-6"
+    assert opus.cost == pytest.approx(T.request_cost("azure/us/claude-opus-5-5", "anthropic", FOUNDRY_USAGE))
+    # a variant (-fast) is no bare family id: the table cannot place it, so the declared model (step 4)
+    assert T.resolve("claude-haiku-5-fast")[0] is None
+    assert _foundry(c, 4, "depV", "claude-haiku-5-fast", HAIKU).priced_model == f"azure/us/{HAIKU}"
+    err = capsys.readouterr().err
+    assert "'depS' is declared 'claude-haiku-5-5', but its response names 'claude-haiku-4-5'" in err
+    assert "'depB' is declared 'claude-sonnet-5', but its response names 'claude-opus-5-6'" in err
+    assert err.count("is declared") == 2
+
+
+def test_the_family_is_the_table_s_family_approximation():
+    """`in_family_of` reads the rows the family approximation picks from: Claude's families only."""
+    assert T.in_family_of("claude-haiku-5", HAIKU) and T.in_family_of("claude-haiku-5", "claude-haiku-4-5")
+    assert not T.in_family_of("claude-haiku-5", "claude-sonnet-5")
+    assert not T.in_family_of("claude-haiku-5-fast", HAIKU)  # not a bare id: no family
+    assert not T.in_family_of("claude-haiku-5", None)
+    # OpenAI's ids have no family approximation: GPT-6's rows are not grouped, so an unknown GPT-6 id is
+    # placed by nothing and priced as the declared model (step 4), as before, with no warning
+    assert T.resolve("gpt-6-nova") == (None, None, False) and not T.in_family_of("gpt-6-nova", "gpt-6-sol")
+    assert priced_as("d", "gpt-6-nova", azure_zone_of="eu", azure_model="gpt-6-sol", prices=T,
+                     provider="openai") == "azure/eu/gpt-6-sol"
+    # and an OpenAI id the table has a row for is priced as itself, never as the declared model
+    assert priced_as("d", "gpt-6-luna", azure_zone_of="eu", azure_model="gpt-6-sol", prices=T,
+                     provider="openai") == "azure/eu/gpt-6-luna"
+
+
+def test_the_edge_and_a_remote_collector_price_a_family_response_the_same_way(monkeypatch, capsys):
+    """The edge warns from its own table; the collector prices from its own: both read `azure_priced_as`."""
+    from test_transport import collector_server, wait_for
+    monkeypatch.delenv(SETTING, raising=False)
+    coll, srv, url = collector_server()
+    body = {"model": "depH", "max_tokens": 8, "messages": MESSAGES}
+    try:
+        edge = PrefixwiseProxy(upstream_url="https://r.services.ai.azure.com", api_key="k", collector_url=url,
+                               azure_deployments=f"depH={HAIKU}@us")
+        edge._forward = lambda *a, **k: (200, claude_reply("claude-haiku-5"))
+        result, _ = edge.handle("anthropic", dict(body), {}, azure=azure_route("/anthropic/v1/messages"))
+        assert result["queued"]
+        wait_for(lambda: coll.collector.stats["records"] == 1)
+        edge.close()
+        local = PrefixwiseProxy(upstream_url="https://r.services.ai.azure.com", mock=False, ledger_path=":memory:",
+                                azure_deployments=f"depH={HAIKU}@us", collector_url="")
+        local._forward = edge._forward
+        _, entry = local.handle("anthropic", dict(body), {}, azure=azure_route("/anthropic/v1/messages"))
+        [(model, cost, _, error)] = rows(coll.ledger)
+        expected = T.request_cost(f"azure/us/{HAIKU}", "anthropic", CLAUDE_USAGE)
+        assert model == "depH" and error is None and cost == pytest.approx(expected)
+        assert entry.cost == pytest.approx(expected) and entry.priced_model == f"azure/us/{HAIKU}"
+    finally:
+        srv.shutdown()
+    assert "is declared" not in capsys.readouterr().err  # neither the edge nor either collector warns

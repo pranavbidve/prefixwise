@@ -266,21 +266,38 @@ class PriceTable:
         key, rates, _ = self.resolve(model, date.min, family=False)
         return key, rates
 
-    def _nearest_in_family(self, model: str) -> str | None:
+    @staticmethod
+    def _family_version(model: str) -> tuple[str, tuple[int, int]] | None:
         # A bare family id only (a cloud prefix, a dated snapshot or a version suffix allowed): a variant
         # such as -fast or -pro is another product at another price, and stays unpriced.
         # The minor is at most three digits: a dated snapshot (claude-opus-4-20250514) is not a minor.
         m = re.fullmatch(r"(?:.*[./:])?claude-(opus|sonnet|haiku|fable|mythos)-(\d+)(?:-(\d{1,3}))?(?:-\d{8}|@\d{8}|@default)?"
-                         r"(?:-v\d+(?::\d+)?)?", model)
-        if not m:
-            return None
-        family, want = m.group(1), (int(m.group(2)), int(m.group(3) or 0))
-        best = None
+                         r"(?:-v\d+(?::\d+)?)?", model or "")
+        return (m.group(1), (int(m.group(2)), int(m.group(3) or 0))) if m else None
+
+    def _family_rows(self, family: str) -> dict[str, tuple[int, int]]:
+        """{table id: (major, minor)} of the rows `_nearest_in_family` picks from for a family."""
+        out = {}
         for k in self.models:
             mk = re.fullmatch(rf"claude-{family}-(\d+)(?:-(\d+))?", k)
-            if not mk:
-                continue
-            have = (int(mk.group(1)), int(mk.group(2) or 0))
+            if mk:
+                out[k] = (int(mk.group(1)), int(mk.group(2) or 0))
+        return out
+
+    def in_family_of(self, model: str, key: str | None) -> bool:
+        """Whether table id `key` is one of the rows the family approximation (`resolve`) would choose
+        among for `model`: `model` is a bare id of a family the table lists, and `key` is a row of
+        that family."""
+        found = self._family_version(model)
+        return found is not None and key in self._family_rows(found[0])
+
+    def _nearest_in_family(self, model: str) -> str | None:
+        found = self._family_version(model)
+        if not found:
+            return None
+        family, want = found
+        best = None
+        for k, have in self._family_rows(family).items():
             # the newest at or below the asked version first; else the nearest above
             rank = (0, (-have[0], -have[1])) if have <= want else (1, have)
             if best is None or rank < best[0]:
@@ -645,10 +662,13 @@ def azure_priced_as(asked: str | None, answered: str | None, zone: str | None, a
        sent): the declared model, when one is;
     2. the response names a model the table has a row for (exact, dated or cloud id): that row, and
        unpriced when the row has no rate today (a promotion that ended);
-    3. it names a model of a family the table lists: that family's nearest row (the report says so);
+    3. it names a model of a family the table lists but has no row for: the declared model, when its
+       row is of that same family (one of the rows `PriceTable.in_family_of` says the family
+       approximation chooses among; #210), else that family's nearest row (the report says so either
+       way: the response's own model has no rate);
     4. the table cannot place it at all, or there is no response model: the declared model.
     The response's model is the request's when the response names none. A declared model whose row is
-    another provider's than `provider` is never used."""
+    another provider's than `provider` is never used. A declared model priced in 3 is not passed over."""
     zone = azure_zone(zone)
     model = answered or asked
     row = prices.row_of(azure_model)[1] if (prices is not None and azure_model) else None
@@ -660,7 +680,12 @@ def azure_priced_as(asked: str | None, answered: str | None, zone: str | None, a
     elif azure_model and (not model or (prices is not None and prices.resolve(model, date.min)[0] is None)):
         model = azure_model
     elif azure_model and prices is not None:
-        passed_over = prices.resolve(model, date.min)[0] != prices.row_of(azure_model)[0]
+        declared_key = prices.row_of(azure_model)[0]
+        if (prices.row_of(model)[0] is None and declared_key is not None
+                and prices.in_family_of(model, declared_key)):
+            model = azure_model  # only the family matched, and the declared model is of it: a nearer guess
+        else:
+            passed_over = prices.resolve(model, date.min)[0] != declared_key
     return (f"azure/{zone}/{model}" if model else None), passed_over
 
 
