@@ -105,7 +105,7 @@ class Recorder:
                 from .pricing import vertex_location as _location
                 ctx["vertex_location"] = _location(vertex_location)
             if azure_deployment is not None:
-                ctx.update(self.proxy.azure_pricing(azure_deployment or None))
+                ctx.update(self.proxy.azure_pricing(azure_deployment or None, provider))
             ctx["session_is_user"] = bool(session_is_user) or bool(ctx.get("session_is_user"))
             if genai_provider:
                 ctx["genai_provider"] = genai_provider
@@ -434,13 +434,10 @@ def _ask_for_usage(kwargs: dict) -> tuple[dict, bool]:
     return {**kwargs, "stream_options": {**base, "include_usage": True}}, True
 
 
-def _refused_usage(exc: Exception, kwargs: dict, azure: bool = False) -> bool:
+def _refused_usage(exc: Exception, kwargs: dict) -> bool:
     """A server that rejects stream_options (some OpenAI-compatible ones do): 400 naming it. Retried
-    only when the caller sent none, so the retry is the caller's own request and can succeed. On
-    Azure, any 400 or 422 is retried so: the wording of its errors is Azure's, and the field must
-    never turn the caller's working request into an error (it is asked for again on the next call
-    unless the error named it)."""
-    return (getattr(exc, "status_code", None) in (400, 422) and (azure or "stream_options" in str(exc))
+    only when the caller sent none, so the retry is the caller's own request and can succeed."""
+    return (getattr(exc, "status_code", None) in (400, 422) and "stream_options" in str(exc)
             and not isinstance(kwargs.get("stream_options"), dict))
 
 
@@ -492,7 +489,8 @@ def _patch(resource, name: str, provider: str, api: str, recorder: Recorder, age
 
     def sent(kwargs):
         """The call's arguments as sent, and whether Prefixwise asked for usage."""
-        if kwargs.get("stream") is True and provider == "openai" and api == "chat" and not refused:
+        if (kwargs.get("stream") is True and provider == "openai" and api == "chat" and not refused
+                and (azure is None or azure.get("usage"))):  # Azure: only where it documents the field
             return _ask_for_usage(kwargs)
         return kwargs, False
 
@@ -514,10 +512,9 @@ def _patch(resource, name: str, provider: str, api: str, recorder: Recorder, age
             try:
                 result = original(*args, **out)
             except Exception as exc:
-                if not injected or not _refused_usage(exc, kwargs, azure is not None):
+                if not injected or not _refused_usage(exc, kwargs):
                     raise
-                if "stream_options" in str(exc):
-                    refused.append(True)
+                refused.append(True)
                 out, injected = kwargs, False
                 result = original(*args, **out)
             if inspect.isawaitable(result):
@@ -536,10 +533,9 @@ async def _await_stream(awaitable, kwargs, call, injected, original, args, refus
     try:
         result = await awaitable
     except Exception as exc:
-        if not injected or not _refused_usage(exc, kwargs, call.azure is not None):
+        if not injected or not _refused_usage(exc, kwargs):
             raise
-        if "stream_options" in str(exc):
-            refused.append(True)
+        refused.append(True)
         injected = False
         result = await original(*args, **kwargs)
     return tapped(result, call, injected)
@@ -696,18 +692,23 @@ def _azure_client(client) -> dict | None:
     """An Azure client: openai's AzureOpenAI / AsyncAzureOpenAI, anthropic's AnthropicFoundry /
     AsyncAnthropicFoundry (Claude in Microsoft Foundry), or a plain OpenAI / Anthropic client whose
     base URL is an Azure resource (Azure OpenAI's v1 API is used with the plain OpenAI client).
-    {"deployment": the client's azure_deployment, or None}; None for any other client."""
+    {"deployment": the client's azure_deployment, or None, "usage": whether Azure documents
+    stream_options for its Chat Completions calls (the v1 API, or an api-version from
+    2024-09-01-preview on: `proxy.azure_documents_usage`)}; None for any other client."""
     from .engines import azure_host
+    from .proxy import azure_version_has_usage
     name = type(client).__name__
-    if name not in ("AzureOpenAI", "AsyncAzureOpenAI", "AnthropicFoundry", "AsyncAnthropicFoundry"):
-        try:
-            base = str(getattr(client, "base_url", "") or "")
-        except Exception:  # noqa: BLE001 - a client we cannot read is not taken for Azure's
-            return None
-        if not azure_host(base):
-            return None
+    try:
+        base = str(getattr(client, "base_url", "") or "")
+    except Exception:  # noqa: BLE001 - a client we cannot read is not taken for Azure's
+        base = ""
+    if name not in ("AzureOpenAI", "AsyncAzureOpenAI", "AnthropicFoundry", "AsyncAnthropicFoundry") \
+            and not azure_host(base):
+        return None
     deployment = getattr(client, "_azure_deployment", None)
-    return {"deployment": deployment if isinstance(deployment, str) and deployment else None}
+    version = getattr(client, "_api_version", None)
+    usage = "/openai/v1" in base or (isinstance(version, str) and azure_version_has_usage(version))
+    return {"deployment": deployment if isinstance(deployment, str) and deployment else None, "usage": usage}
 
 
 def wrap(client, *, recorder: Recorder | None = None, agent_id: str | None = None):
@@ -754,6 +755,6 @@ def wrap(client, *, recorder: Recorder | None = None, agent_id: str | None = Non
             # model names the deployment there.
             for name in ("create", "parse"):
                 _patch(client.responses, name, "openai", "responses", recorder, agent_id,
-                       azure=None if azure is None else {"deployment": None})
+                       azure=None if azure is None else {**azure, "deployment": None})
             _patch_helper(client.responses)
     return client

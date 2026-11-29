@@ -1,34 +1,42 @@
 """Azure: Azure OpenAI and Claude in Microsoft Foundry, recorded through `prefixwise serve` and
 `prefixwise.wrap`, and priced in the zone each deployment is declared in (PREFIXWISE_AZURE_DEPLOYMENTS).
 
+A request is Azure's only when the upstream for its provider is an Azure host; an /openai/... or
+/anthropic/... path to any other upstream is handled as it always was.
+
 No request reaches Azure, OpenAI or Anthropic: the SDKs and the proxy are pointed at a local server
-with dummy keys, and the tests of what is sent to an Azure host capture the requests instead of
-sending them."""
+with dummy keys (the proxy told that server is an Azure host where the test says so), and the tests of
+what is sent to a real Azure host name capture the requests instead of sending them."""
 
 import email.message
 import io
 import json
+import os
+import subprocess
+import sys
 import threading
 import time
 import urllib.error
 import urllib.parse
 import urllib.request
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
 
 import pytest
 
 import prefixwise
 from prefixwise.collector import Collector
+from prefixwise.engines import azure_host, url_host
 from prefixwise.ledger import Ledger
 from prefixwise.pricing import PriceTable, azure_endpoint, parse_azure_deployments, priced_as
-from prefixwise.proxy import PrefixwiseProxy, azure_route
+from prefixwise.proxy import PrefixwiseProxy, azure_documents_usage, azure_route, azure_version_has_usage
 from prefixwise.records import RecordError, TurnRecord
 from prefixwise.sdk import Recorder, _azure_client
 from test_proxy import post, run_proxy
 
 T = PriceTable.load()
 SETTING = "PREFIXWISE_AZURE_DEPLOYMENTS"
-PROXY_KEY = "sk-proxy-own-not-for-azure"  # PREFIXWISE_API_KEY: never sent to Azure
+PROXY_KEY = "sk-proxy-own-dummy"  # PREFIXWISE_API_KEY (on Azure: the user's Azure key)
 CLIENT_KEY = "azure-client-own-key"  # a dummy Azure key, the client's own
 ENTRA = "Bearer dummy-entra-token"
 MESSAGES = [{"role": "user", "content": "hi"}]
@@ -44,6 +52,11 @@ GPT = "gpt-6-sol"
 CLAUDE = "claude-opus-5-5"
 GPT_COST = T.request_cost(GPT, "openai", CHAT_USAGE)
 CLAUDE_COST = T.request_cost(CLAUDE, "anthropic", CLAUDE_USAGE)
+AZURE_HOSTS = ["https://my-resource.openai.azure.com", "https://my-resource.services.ai.azure.com",
+               "https://my-resource.cognitiveservices.azure.com", "https://MY-RESOURCE.OPENAI.AZURE.COM.",
+               "https://my-resource.openai.azure.us", "https://my-resource.services.ai.azure.us",
+               "https://my-resource.cognitiveservices.azure.cn", "https://my-resource.openai.azure.cn",
+               "https://my-resource.openai.azure。com", "https://my-resource.openai.azure．com"]
 
 
 def chat_reply(model):
@@ -136,7 +149,7 @@ class Azure:
                 path = self.path.partition("?")[0]
                 if outer.refuse and "stream_options" in body:
                     return self.send(400, json.dumps({"error": {"code": "BadRequest", "message": outer.refuse}}).encode())
-                anthropic = path.startswith("/anthropic/")
+                anthropic = path.startswith(("/anthropic/", "/v1/messages"))
                 model = outer.answer or (CLAUDE if anthropic else GPT)
                 if path.endswith("/messages") and anthropic:
                     reply, lines = claude_reply(model), claude_sse(model)
@@ -162,6 +175,8 @@ class Azure:
         self.url = f"http://127.0.0.1:{self.server.server_address[1]}"
 
 
+
+
 @pytest.fixture
 def azure():
     a = Azure()
@@ -171,11 +186,15 @@ def azure():
 
 @pytest.fixture
 def proxied(azure):
-    """A proxy in front of the fake Azure resource, with a key of its own (never to be sent there)."""
+    """A proxy in front of the fake resource. on_azure: the proxy takes it for an Azure host (it is
+    127.0.0.1; host recognition itself is tested against real names below)."""
     made = []
 
-    def make(**kw):
-        proxy, server, port = run_proxy(upstream_url=azure.url, api_key=PROXY_KEY, mock=False, **kw)
+    def make(on_azure=True, **kw):
+        kw.setdefault("mock", False)
+        proxy, server, port = run_proxy(upstream_url=azure.url, **kw)
+        if on_azure:
+            proxy._azure_upstream = lambda provider: True
         made.append(server)
         return proxy, port
     yield make
@@ -199,9 +218,10 @@ def rows_when(ledger, n=1, timeout=5.0):
         time.sleep(0.02)
 
 
-def send(port, path, body, headers=None):
-    """POST, streamed or not: (status, raw body text, response headers)."""
-    req = urllib.request.Request(f"http://127.0.0.1:{port}{path}", method="POST", data=json.dumps(body).encode(),
+def send(port, path, body, headers=None, method="POST"):
+    """A request, streamed or not: (status, raw body text, response headers)."""
+    req = urllib.request.Request(f"http://127.0.0.1:{port}{path}", method=method,
+                                 data=json.dumps(body).encode() if body is not None else None,
                                  headers={"Content-Type": "application/json", **(headers or {})})
     try:
         with urllib.request.urlopen(req, timeout=10) as r:
@@ -210,17 +230,42 @@ def send(port, path, body, headers=None):
         return e.code, e.read().decode(), e.headers
 
 
-# -- the paths -------------------------------------------------------------------------------------------
+def low(headers):
+    return {k.lower(): v for k, v in headers.items()}
+
+
+# -- the hosts ---------------------------------------------------------------------------------------------
+
+@pytest.mark.parametrize("url", AZURE_HOSTS)
+def test_azure_s_hosts_are_recognised_in_every_spelling(url):
+    assert azure_host(url) and azure_host(url + "/openai/v1")
+
+
+@pytest.mark.parametrize("url", ["https://api.openai.com/v1", "https://api.groq.com", "https://gw.azure-api.net",
+                                 "http://litellm:4000", "https://openai.azure.com.example.org",
+                                 "https://evil.com/x.openai.azure.com", "https://notopenai.azure.com", ""])
+def test_other_hosts_are_not_azure_s(url):
+    assert not azure_host(url)
+
+
+def test_url_host_normalises_as_the_network_does():
+    assert url_host("https://R.OpenAI.Azure.com./x") == "r.openai.azure.com"
+    assert url_host("https://r.openai.azure。com") == "r.openai.azure.com"
+    assert url_host("not a url") == ""
+
+
+# -- the paths ---------------------------------------------------------------------------------------------
 
 DEPLOYMENT = "/openai/deployments/my-gpt/chat/completions"
-PATHS = {  # path the client sends -> (body, provider)
+PATHS = {
     "/openai/v1/chat/completions": {"model": "my-gpt", "messages": MESSAGES},
     "/openai/v1/responses": {"model": "my-gpt", "input": "hi"},
     "/openai/responses": {"model": "my-gpt", "input": "hi"},  # AzureOpenAI's Responses path
     DEPLOYMENT: {"model": "my-gpt", "messages": MESSAGES},
     "/anthropic/v1/messages": {"model": "my-claude", "max_tokens": 64, "system": SYSTEM, "messages": MESSAGES},
 }
-QUERY = "?api-version=2024-10-21"
+GA = "?api-version=2024-10-21"
+PREVIEW = "?api-version=2024-09-01-preview"
 
 
 def test_azure_route():
@@ -239,21 +284,36 @@ def test_azure_route():
         assert azure_route(other) is None, other
 
 
+def test_an_azure_path_is_azure_s_only_when_the_upstream_is():
+    azure = PrefixwiseProxy(upstream_url="https://r.openai.azure.com", mock=False, ledger_path=":memory:")
+    assert azure.azure_route(DEPLOYMENT)["deployment"] == "my-gpt"
+    assert azure.azure_route("/anthropic/v1/messages") is not None
+    for other in ("https://api.groq.com", "https://api.deepseek.com", "https://gw.azure-api.net", "http://litellm:4000"):
+        proxy = PrefixwiseProxy(upstream_url=other, mock=False, ledger_path=":memory:")
+        assert proxy.azure_route("/openai/v1/chat/completions") is None and \
+            proxy.azure_route("/anthropic/v1/messages") is None, other
+    # one provider's upstream on Azure, the other's not (prefixwise run): each path by its own provider's
+    mixed = PrefixwiseProxy(upstreams={"openai": "https://r.openai.azure.com/openai/v1",
+                                       "anthropic": "https://api.anthropic.com"}, mock=False, ledger_path=":memory:")
+    assert mixed.azure_route(DEPLOYMENT) is not None and mixed.azure_route("/anthropic/v1/messages") is None
+
+
 @pytest.mark.parametrize("stream", [False, True], ids=["sync", "stream"])
 @pytest.mark.parametrize("path", list(PATHS))
 def test_serve_records_every_azure_path_and_forwards_it_to_the_same_path(proxied, azure, path, stream):
     proxy, port = proxied()
     body = {**PATHS[path], "stream": True} if stream else PATHS[path]
-    status, text, headers = send(port, path + QUERY, body, {"api-key": CLIENT_KEY})
+    query = GA if path == DEPLOYMENT else ""
+    status, text, headers = send(port, path + query, body, {"api-key": CLIENT_KEY})
     assert status == 200
     [sent] = azure.requests
-    assert sent["path"] == path + QUERY  # the same path, its query string with it
-    chat = path.endswith("/chat/completions")
-    if stream and chat:  # the one field Prefixwise adds on Azure: usage on a Chat Completions stream
+    assert sent["path"] == path + query  # the same path, its query string with it
+    v1_chat = path == "/openai/v1/chat/completions"
+    if stream and v1_chat:  # the one field added on Azure, where Azure documents it
         assert sent["body"] == {**body, "stream_options": {"include_usage": True}}
         assert '"usage"' not in text and "[DONE]" in text  # the client gets the stream it asked for
     else:
-        assert sent["body"] == body
+        assert sent["body"] == body  # as received (the GA deployment path's stream too)
     if stream:
         assert ("message_stop" if "anthropic" in path else "response.completed" if "responses" in path
                 else "[DONE]") in text
@@ -262,8 +322,11 @@ def test_serve_records_every_azure_path_and_forwards_it_to_the_same_path(proxied
         assert headers["X-Prefixwise-Cause"]
     [(model, cost, cause, error)] = rows_when(proxy.ledger)
     assert model == body["model"] and error is None and cause  # the model column keeps the id as sent
+    if stream and path == DEPLOYMENT:
+        assert cost is None  # usage not asked for, none streamed: no cost, never a guess
+        return
     want = CLAUDE_COST if "anthropic" in path else (
-        GPT_COST if chat else T.request_cost(GPT, "openai", RESP_USAGE))
+        GPT_COST if path.endswith("chat/completions") else T.request_cost(GPT, "openai", RESP_USAGE))
     assert cost == pytest.approx(want)  # undeclared: the Global rate
 
 
@@ -271,7 +334,7 @@ def test_the_deployment_path_names_the_model_when_the_body_does_not(proxied, azu
     monkeypatch.setenv(SETTING, "my-gpt=eu")
     proxy, port = proxied()
     body = {"messages": MESSAGES}  # curl to a deployment: no model in the body
-    status, _, _ = send(port, DEPLOYMENT + QUERY, body)
+    status, _, _ = send(port, DEPLOYMENT + GA, body)
     assert status == 200 and azure.requests[0]["body"] == body  # still none upstream
     [(model, cost, _, error)] = rows(proxy.ledger)
     assert model == "my-gpt" and error is None
@@ -281,15 +344,15 @@ def test_the_deployment_path_names_the_model_when_the_body_does_not(proxied, azu
 def test_the_deployment_on_the_path_prices_the_request_not_the_body_model(proxied, monkeypatch):
     monkeypatch.setenv(SETTING, "my-gpt=us,whatever=eu")
     proxy, port = proxied()
-    send(port, DEPLOYMENT + QUERY, {"model": "whatever", "messages": MESSAGES})
+    send(port, DEPLOYMENT + GA, {"model": "whatever", "messages": MESSAGES})
     [(model, cost, _, _)] = rows(proxy.ledger)
     assert model == "whatever" and cost == pytest.approx(GPT_COST * 1.1)  # my-gpt's zone, not whatever's
 
 
-def test_mock_answers_an_azure_path():
-    proxy, server, port = run_proxy()
+def test_mock_answers_an_azure_path_of_an_azure_upstream():
+    proxy, server, port = run_proxy(upstream_url="https://my-resource.openai.azure.com", mock=True)
     try:
-        status, resp, _ = post(port, DEPLOYMENT + QUERY, {"messages": MESSAGES})
+        status, resp, _ = post(port, DEPLOYMENT + GA, {"messages": MESSAGES})
         assert status == 200 and resp["model"] == "my-gpt"
         status, resp, _ = post(port, "/anthropic/v1/messages", {**PATHS["/anthropic/v1/messages"]})
         assert status == 200 and resp["model"] == "my-claude"
@@ -300,98 +363,119 @@ def test_mock_answers_an_azure_path():
 
 def test_count_tokens_and_other_azure_paths_pass_through_unrecorded(proxied, azure):
     proxy, port = proxied()
-    proxy._azure_upstream = lambda provider: True  # the fake stands in for an Azure host
-    for path in ("/anthropic/v1/messages/count_tokens", "/openai/deployments/my-gpt/embeddings" + QUERY,
+    for path in ("/anthropic/v1/messages/count_tokens", "/openai/deployments/my-gpt/embeddings" + GA,
                  "/openai/v1/embeddings"):
         status, text, _ = send(port, path, {"model": "m", "input": "hi"}, {"api-key": CLIENT_KEY})
         assert status == 200 and json.loads(text) == {"input_tokens": 12}
     assert [r["path"] for r in azure.requests] == ["/anthropic/v1/messages/count_tokens",
-                                                   "/openai/deployments/my-gpt/embeddings" + QUERY,
+                                                   "/openai/deployments/my-gpt/embeddings" + GA,
                                                    "/openai/v1/embeddings"]
     assert rows(proxy.ledger) == []
 
 
-# -- headers ---------------------------------------------------------------------------------------------
+def test_pass_through_on_a_foundry_path_is_anthropic_s(proxied, azure):
+    """count_tokens on /anthropic/... to an Azure host: Anthropic's API, so it gets anthropic-version."""
+    proxy, port = proxied()
+    send(port, "/anthropic/v1/messages/count_tokens", {"model": "m", "messages": MESSAGES}, {"api-key": CLIENT_KEY})
+    assert azure.requests[0]["headers"]["anthropic-version"]
+
+
+# -- the same paths to another upstream: as on main ------------------------------------------------------
+
+FOUNDRY_SDK = {"api-key": CLIENT_KEY, "x-api-key": CLIENT_KEY}  # what AnthropicFoundry sends
+
+
+@pytest.mark.parametrize("path,headers", [
+    ("/openai/v1/chat/completions", {"Authorization": ENTRA}),  # Groq serves this path
+    (DEPLOYMENT + GA, {"Authorization": ENTRA}),
+    ("/anthropic/v1/messages", FOUNDRY_SDK),  # DeepSeek, Moonshot and MiniMax serve this one
+    ("/anthropic/v1/messages/count_tokens", FOUNDRY_SDK)])
+def test_an_azure_shaped_path_to_another_upstream_is_handled_as_on_main(proxied, azure, path, headers):
+    """Passed through unrecorded, with the proxy's key in place of the client's credentials: no Azure
+    key or Entra token reaches another provider."""
+    proxy, port = proxied(on_azure=False, api_key=PROXY_KEY)
+    body = PATHS["/anthropic/v1/messages"] if "anthropic" in path else PATHS["/openai/v1/chat/completions"]
+    status, _, _ = send(port, path, {**body, "stream": False}, headers)
+    assert status == 200
+    [sent] = azure.requests
+    h = sent["headers"]
+    assert sent["path"] == path and sent["body"] == {**body, "stream": False}
+    assert CLIENT_KEY not in json.dumps(h) and "dummy-entra-token" not in json.dumps(h)
+    if "anthropic" in path:
+        assert h["x-api-key"] == PROXY_KEY and "authorization" not in h
+    else:
+        assert h["authorization"] == f"Bearer {PROXY_KEY}"
+    assert "api-key" not in h
+    assert rows(proxy.ledger) == []  # not recorded, as on main
+
+
+def test_without_a_proxy_key_another_upstream_gets_the_client_s_headers_as_on_main(proxied, azure):
+    proxy, port = proxied(on_azure=False)
+    send(port, "/openai/v1/chat/completions", PATHS["/openai/v1/chat/completions"], {"Authorization": ENTRA,
+                                                                                    "api-key": CLIENT_KEY})
+    h = azure.requests[0]["headers"]
+    assert h["authorization"] == ENTRA and "api-key" not in h  # api-key is not a header main passes
+
+
+@pytest.mark.parametrize("path", ["/v1/chat/completions", DEPLOYMENT + GA, "/v1/messages/count_tokens"])
+def test_pass_headers_api_key_is_honoured_for_any_upstream(proxied, azure, path, monkeypatch):
+    """PREFIXWISE_PASS_HEADERS=api-key (a gateway that reads it: API Management, LiteLLM), as on main."""
+    monkeypatch.setenv("PREFIXWISE_PASS_HEADERS", "api-key")
+    proxy, port = proxied(on_azure=False, api_key=PROXY_KEY)
+    body = PATHS["/anthropic/v1/messages"] if "messages" in path else PATHS["/openai/v1/chat/completions"]
+    send(port, path, body, {"api-key": CLIENT_KEY})
+    assert azure.requests[0]["headers"]["api-key"] == CLIENT_KEY
+
+
+# -- credentials to an Azure upstream --------------------------------------------------------------------
 
 AUTH = {"api-key": CLIENT_KEY, "x-api-key": CLIENT_KEY, "Authorization": ENTRA}
 
 
-@pytest.mark.parametrize("path", ["/openai/v1/chat/completions", DEPLOYMENT + QUERY, "/anthropic/v1/messages",
+@pytest.mark.parametrize("path", ["/openai/v1/chat/completions", DEPLOYMENT + PREVIEW, "/anthropic/v1/messages",
                                   "/v1/chat/completions", "/v1/messages"])
 @pytest.mark.parametrize("stream", [False, True], ids=["sync", "stream"])
-def test_an_azure_upstream_gets_the_client_s_own_keys_and_never_the_proxy_s(proxied, azure, path, stream):
+def test_with_no_proxy_key_an_azure_upstream_gets_the_client_s_own_credentials(proxied, azure, path, stream):
     proxy, port = proxied()
-    proxy._azure_upstream = lambda provider: True  # the fake stands in for <resource>.openai.azure.com
     body = PATHS.get(path.partition("?")[0], PATHS["/anthropic/v1/messages" if "messages" in path
                                                   else "/openai/v1/chat/completions"])
     status, _, _ = send(port, path, {**body, "stream": stream}, AUTH)
     assert status == 200
-    [sent] = azure.requests
-    h = sent["headers"]
+    h = azure.requests[0]["headers"]
     assert (h["api-key"], h["x-api-key"], h["authorization"]) == (CLIENT_KEY, CLIENT_KEY, ENTRA)
-    assert PROXY_KEY not in json.dumps(h)
     assert len(rows_when(proxy.ledger)) == 1
 
 
-@pytest.mark.parametrize("path", ["/v1/chat/completions", "/v1/messages", "/v1/messages/count_tokens"])
-def test_a_non_azure_upstream_never_gets_the_api_key_header(azure, path):
-    """The control: another upstream still gets the proxy's own key, and never a client's api-key."""
-    proxy, server, port = run_proxy(upstream_url=azure.url, api_key=PROXY_KEY, mock=False)
-    proxy.pass_headers = {"api-key"}  # not even when PREFIXWISE_PASS_HEADERS names it
-    try:
-        body = PATHS["/anthropic/v1/messages"] if "messages" in path else PATHS["/openai/v1/chat/completions"]
-        status, _, _ = send(port, path, body, {"api-key": CLIENT_KEY, "Authorization": ENTRA})
-        assert status == 200
-        h = azure.requests[0]["headers"]
-        assert "api-key" not in h
-        assert (h.get("x-api-key") if "messages" in path else h["authorization"]) in (PROXY_KEY, f"Bearer {PROXY_KEY}")
-    finally:
-        server.shutdown()
-
-
-def test_an_azure_path_to_another_upstream_gets_neither_the_api_key_nor_the_proxy_s_key(proxied, azure):
-    proxy, port = proxied()  # a local upstream: not an Azure host
-    for path in ("/openai/v1/chat/completions", "/anthropic/v1/messages", "/anthropic/v1/messages/count_tokens"):
-        body = PATHS["/anthropic/v1/messages"] if "anthropic" in path else PATHS[path]
-        send(port, path, body, {"api-key": CLIENT_KEY, "Authorization": ENTRA})
-    for sent in azure.requests:
-        h = sent["headers"]
-        assert "api-key" not in h and PROXY_KEY not in json.dumps(h), sent["path"]
-        assert h["authorization"] == ENTRA, sent["path"]
-
-
-def test_pass_through_to_an_azure_upstream_keeps_the_header_rules(proxied, azure):
-    proxy, port = proxied()
-    proxy._azure_upstream = lambda provider: True
-    req = urllib.request.Request(f"http://127.0.0.1:{port}/openai/v1/models", headers=AUTH)
-    with urllib.request.urlopen(req, timeout=10) as r:
-        assert r.status == 200
-    send(port, "/anthropic/v1/messages/count_tokens", {"model": "m", "messages": MESSAGES}, AUTH)
-    send(port, "/openai/deployments/d/embeddings" + QUERY, {"input": "x"}, AUTH)
-    assert len(azure.requests) == 3
-    for sent in azure.requests:
-        h = sent["headers"]
-        assert (h["api-key"], h["x-api-key"], h["authorization"]) == (CLIENT_KEY, CLIENT_KEY, ENTRA), sent["path"]
-        assert PROXY_KEY not in json.dumps(h), sent["path"]
+@pytest.mark.parametrize("path", ["/openai/v1/chat/completions", DEPLOYMENT + PREVIEW, "/anthropic/v1/messages",
+                                  "/v1/chat/completions", "/v1/messages"])
+@pytest.mark.parametrize("stream", [False, True], ids=["sync", "stream"])
+def test_the_proxy_key_replaces_the_client_s_credentials_on_azure(proxied, azure, path, stream):
+    """PREFIXWISE_API_KEY on an Azure upstream is the user's Azure key: sent as api-key, alone."""
+    proxy, port = proxied(api_key=PROXY_KEY)
+    body = PATHS.get(path.partition("?")[0], PATHS["/anthropic/v1/messages" if "messages" in path
+                                                  else "/openai/v1/chat/completions"])
+    status, _, _ = send(port, path, {**body, "stream": stream}, AUTH)
+    assert status == 200
+    h = azure.requests[0]["headers"]
+    assert h["api-key"] == PROXY_KEY and "authorization" not in h and "x-api-key" not in h
+    assert CLIENT_KEY not in json.dumps(h)
 
 
 def test_two_azure_keys_are_two_caches():
     """Azure shares no prompt cache between subscriptions: a request's prefix is keyed by its api-key too."""
-    proxy = PrefixwiseProxy(mock=True, ledger_path=":memory:")
+    proxy = PrefixwiseProxy(upstream_url="https://r.openai.azure.com", mock=True, ledger_path=":memory:")
     body = {"model": "my-gpt", "messages": [{"role": "system", "content": SYSTEM}, *MESSAGES]}
     keys = [proxy.prepare_route("openai", dict(body), {"api-key": k}, azure=azure_route("/openai/v1/chat/completions"))
             ["facts"].prefix_key for k in ("key-of-one-subscription", "key-of-another", "key-of-another")]
     assert keys[0] != keys[1] and keys[1] == keys[2]
 
 
-# -- no key of the proxy's to Azure, on every outbound path -----------------------------------------------
-
 class Captured:
     """urllib.request.urlopen, replaced: keeps every request and answers it (or refuses the first
-    `refuse` with a 400), so nothing leaves the machine."""
+    `refuse` with a 400 carrying `message`), so nothing leaves the machine."""
 
-    def __init__(self, refuse=0):
-        self.requests, self.refuse = [], refuse
+    def __init__(self, refuse=0, message="Bad request."):
+        self.requests, self.refuse, self.message = [], refuse, message
 
     def __call__(self, req, timeout=None):
         self.requests.append(req)
@@ -402,7 +486,7 @@ class Captured:
             self.refuse -= 1
             hdrs["Content-Type"] = "application/json"
             raise urllib.error.HTTPError(req.full_url, 400, "Bad Request", hdrs,
-                                         io.BytesIO(b'{"error": {"message": "Bad request."}}'))
+                                         io.BytesIO(json.dumps({"error": {"message": self.message}}).encode()))
         anthropic = "messages" in path
         if body.get("stream"):
             hdrs["Content-Type"] = "text/event-stream"
@@ -415,101 +499,133 @@ class Captured:
         return resp
 
     def headers(self):
-        return [{k.lower(): v for k, v in r.header_items()} for r in self.requests]
+        return [low(dict(r.header_items())) for r in self.requests]
 
 
-@pytest.mark.parametrize("upstream", ["https://my-resource.openai.azure.com", "https://my-resource.services.ai.azure.com",
-                                      "https://my-resource.cognitiveservices.azure.com",
-                                      "https://MY-RESOURCE.OPENAI.AZURE.COM."])
-def test_no_key_of_the_proxy_s_reaches_azure_on_any_path(monkeypatch, upstream):
+NAMED = "Unrecognized request argument supplied: stream_options"
+
+
+@pytest.mark.parametrize("upstream", AZURE_HOSTS)
+def test_the_proxy_key_goes_to_azure_as_api_key_alone_on_every_path(monkeypatch, upstream):
     sent = Captured()
     monkeypatch.setattr(urllib.request, "urlopen", sent)
     proxy = PrefixwiseProxy(upstream_url=upstream, api_key=PROXY_KEY, mock=False, ledger_path=":memory:")
-    client = {"api-key": CLIENT_KEY}
+    client = AUTH
     gpt, claude = PATHS["/openai/v1/chat/completions"], PATHS["/anthropic/v1/messages"]
-    # recorded, by an Azure path and by the client's own path to the Azure host; both providers
+    # recorded, by an Azure path and by the client's own path; both providers
     for provider, body, route in (("openai", gpt, azure_route("/openai/v1/chat/completions")),
                                   ("openai", gpt, None), ("anthropic", claude, azure_route("/anthropic/v1/messages")),
                                   ("anthropic", claude, None)):
-        result, _ = proxy.handle(provider, dict(body), dict(client), azure=route)
+        result, _ = proxy.handle(provider, dict(body), low(client), azure=route)
         assert result["status"] == 200
-    # streamed, and resent after a 400 (the stream_options Prefixwise added, taken back)
+    # streamed, and resent after a 400 that names the field Prefixwise added
     for refuse in (0, 1):
-        sent.refuse = refuse
-        for provider, body in (("openai", gpt), ("anthropic", claude)):
-            ctx = proxy.prepare_route(provider, {**body, "stream": True}, dict(client))
+        sent.refuse, sent.message = refuse, NAMED
+        for provider, body, path in (("openai", gpt, "/openai/v1/chat/completions"),
+                                     ("anthropic", claude, "/anthropic/v1/messages")):
+            ctx = proxy.prepare_route(provider, {**body, "stream": True}, low(client), azure=azure_route(path))
             status, lines, _, err = proxy.open_stream(ctx)
             assert status == 200 and lines is not None, err
             list(lines)
-    # pass-through, both kinds
-    assert proxy.passthrough("POST", "/anthropic/v1/messages/count_tokens", b"{}", dict(client))[0] == 200
-    assert proxy.passthrough("GET", "/openai/v1/models", None, dict(client))[0] == 200
-    # the engine endpoint readers (an engine named for an Azure URL)
-    assert proxy._engine_auth() == {}
-    for read in (proxy._discover_vllm, proxy._check_sglang, proxy._check_sglang_cache):
-        try:
-            read()
-        except Exception:  # noqa: BLE001 - the canned answers are not an engine's
-            pass
-    assert len(sent.requests) >= 12
-    for h in sent.headers():
-        assert PROXY_KEY not in json.dumps(h)
-    for h, req in zip(sent.headers(), sent.requests):  # each request carries the client's own key instead
-        if "/kv_event_sources" not in req.full_url and "server_info" not in req.full_url:
-            assert h["api-key"] == CLIENT_KEY, req.full_url
+    # pass-through: an Azure path, and the usual paths (GET /v1/models, count_tokens) to the Azure host
+    for method, path, body in (("POST", "/anthropic/v1/messages/count_tokens", b"{}"), ("GET", "/openai/v1/models", None),
+                               ("GET", "/v1/models", None), ("POST", "/v1/messages/count_tokens", b"{}")):
+        assert proxy.passthrough(method, path, body, low(client))[0] == 200
+    assert len(sent.requests) == 13
     assert any(json.loads(r.data or b"{}").get("stream_options") for r in sent.requests)  # the resend was exercised
+    for h, req in zip(sent.headers(), sent.requests):
+        assert h["api-key"] == PROXY_KEY, req.full_url
+        assert "authorization" not in h and "x-api-key" not in h and CLIENT_KEY not in json.dumps(h), req.full_url
+
+
+@pytest.mark.parametrize("upstream,path,provider,url", [
+    ("https://r.openai.azure.com/openai/v1", "/v1/chat/completions", "openai",
+     "https://r.openai.azure.com/openai/v1/chat/completions"),
+    ("https://r.services.ai.azure.com/anthropic", "/v1/messages", "anthropic",
+     "https://r.services.ai.azure.com/anthropic/v1/messages")])
+def test_the_key_in_the_environment_still_authenticates_an_azure_upstream(monkeypatch, upstream, path, provider, url):
+    """Setups that worked on main: the resource as the upstream, the Azure key in PREFIXWISE_API_KEY,
+    clients sending no key."""
+    sent = Captured()
+    monkeypatch.setattr(urllib.request, "urlopen", sent)
+    monkeypatch.setenv("PREFIXWISE_API_KEY", PROXY_KEY)
+    proxy = PrefixwiseProxy(upstream_url=upstream, mock=False, ledger_path=":memory:")
+    body = PATHS["/anthropic/v1/messages"] if provider == "anthropic" else PATHS["/openai/v1/chat/completions"]
+    assert proxy.handle(provider, dict(body), {})[0]["status"] == 200
+    ctx = proxy.prepare_route(provider, {**body, "stream": True}, {})
+    list(proxy.open_stream(ctx)[1])
+    assert [r.full_url for r in sent.requests] == [url, url]
+    for h in sent.headers():
+        assert h["api-key"] == PROXY_KEY and "authorization" not in h and "x-api-key" not in h
+        assert (h.get("anthropic-version") is not None) == (provider == "anthropic")
 
 
 @pytest.mark.parametrize("provider", ["openai", "anthropic"])
-def test_a_request_built_for_an_azure_upstream_with_no_route_carries_no_key_of_the_proxy_s(provider):
+def test_a_request_built_for_an_azure_upstream_with_no_route_takes_its_rules(provider):
     proxy = PrefixwiseProxy(upstream_url="https://my-resource.openai.azure.com/openai/v1", api_key=PROXY_KEY,
                             mock=False, ledger_path=":memory:")
-    req = proxy._upstream_request(provider, {"model": "m"}, "rid", "s", {"api-key": CLIENT_KEY, "authorization": ENTRA})
-    sent = {k.lower(): v for k, v in req.header_items()}
-    assert PROXY_KEY not in json.dumps(sent)
-    assert sent["api-key"] == CLIENT_KEY and sent["authorization"] == ENTRA
+    req = proxy._upstream_request(provider, {"model": "m"}, "rid", "s", low(AUTH))
+    sent = low(dict(req.header_items()))
+    assert sent["api-key"] == PROXY_KEY and "authorization" not in sent and "x-api-key" not in sent
+    bare = PrefixwiseProxy(upstream_url="https://my-resource.openai.azure.com/openai/v1", mock=False,
+                           ledger_path=":memory:")
+    sent = low(dict(bare._upstream_request(provider, {"model": "m"}, "rid", "s", low(AUTH)).header_items()))
+    assert (sent["api-key"], sent["x-api-key"], sent["authorization"]) == (CLIENT_KEY, CLIENT_KEY, ENTRA)
 
 
-def test_pass_through_on_a_foundry_path_is_anthropic_s(proxied, azure):
-    """count_tokens on /anthropic/...: Anthropic's API, so it gets anthropic-version when the client sent none."""
-    proxy, port = proxied()
-    send(port, "/anthropic/v1/messages/count_tokens", {"model": "m", "messages": MESSAGES}, {"api-key": CLIENT_KEY})
-    assert azure.requests[0]["headers"]["anthropic-version"]
+def test_a_mixed_setup_sends_the_foundry_headers_to_the_other_provider_as_on_main(monkeypatch):
+    """prefixwise run style: the OpenAI upstream on Azure, the Anthropic one Anthropic's. A Foundry client's
+    request to the Anthropic one is Anthropic's, as on main: the proxy's key replaces the client's."""
+    sent = Captured()
+    monkeypatch.setattr(urllib.request, "urlopen", sent)
+    proxy = PrefixwiseProxy(upstreams={"openai": "https://r.openai.azure.com/openai/v1",
+                                       "anthropic": "https://api.anthropic.com"}, api_key=PROXY_KEY, mock=False,
+                            ledger_path=":memory:")
+    proxy.passthrough("POST", "/anthropic/v1/messages/count_tokens", b"{}", low(FOUNDRY_SDK))
+    proxy.handle("anthropic", dict(PATHS["/anthropic/v1/messages"]), low(FOUNDRY_SDK))
+    for h, req in zip(sent.headers(), sent.requests):
+        assert req.full_url.startswith("https://api.anthropic.com/")
+        assert h["x-api-key"] == PROXY_KEY and "api-key" not in h and CLIENT_KEY not in json.dumps(h)
 
 
-def test_a_non_azure_upstream_still_gets_the_proxy_s_key(monkeypatch):
-    """The control for the test above: the same calls to another hosted API carry the proxy's key."""
+def test_a_non_azure_upstream_still_gets_the_proxy_s_key_as_before(monkeypatch):
     sent = Captured()
     monkeypatch.setattr(urllib.request, "urlopen", sent)
     proxy = PrefixwiseProxy(upstream_url="https://api.example.com", api_key=PROXY_KEY, mock=False,
                             ledger_path=":memory:")
-    client = {"api-key": CLIENT_KEY}
-    proxy.handle("openai", dict(PATHS["/openai/v1/chat/completions"]), dict(client))
-    proxy.handle("anthropic", dict(PATHS["/anthropic/v1/messages"]), dict(client))
-    ctx = proxy.prepare_route("openai", {**PATHS["/openai/v1/chat/completions"], "stream": True}, dict(client))
-    list(proxy.open_stream(ctx)[1])
-    proxy.passthrough("POST", "/v1/messages/count_tokens", b"{}", dict(client))
-    assert proxy._engine_auth() == {"Authorization": f"Bearer {PROXY_KEY}"}
+    proxy.handle("openai", dict(PATHS["/openai/v1/chat/completions"]), {"api-key": CLIENT_KEY})
+    proxy.handle("anthropic", dict(PATHS["/anthropic/v1/messages"]), {"api-key": CLIENT_KEY})
     hs = sent.headers()
-    assert len(hs) == 4
-    assert all(PROXY_KEY in json.dumps(h) and "api-key" not in h for h in hs)
+    assert hs[0]["authorization"] == f"Bearer {PROXY_KEY}" and hs[1]["x-api-key"] == PROXY_KEY
+    assert all("api-key" not in h for h in hs)
+    assert proxy._engine_auth() == {"Authorization": f"Bearer {PROXY_KEY}"}
 
 
-@pytest.mark.parametrize("url", ["https://my-resource.openai.azure.com/openai/v1", "https://r.services.ai.azure.com/anthropic",
-                                 "https://r.cognitiveservices.azure.com", "https://R.OpenAI.Azure.com."])
-def test_the_engine_probe_never_contacts_azure_with_the_key(monkeypatch, url):
+@pytest.mark.parametrize("url", [u + "/openai/v1" for u in AZURE_HOSTS])
+def test_the_engine_probe_and_readers_never_contact_azure(monkeypatch, url):
     from prefixwise import engines
     asked = []
 
     def urlopen(req, timeout=None):
-        asked.append(req.full_url)
+        asked.append(req.full_url if hasattr(req, "full_url") else req)
         raise OSError("no network in tests")
 
     monkeypatch.setattr(urllib.request, "urlopen", urlopen)
     info = engines.probe_upstream(url, api_key=PROXY_KEY)
     assert asked == [] and info["engine"] is None
+    proxy = PrefixwiseProxy(upstream_url=url, api_key=PROXY_KEY, mock=False, ledger_path=":memory:")
+    assert proxy._engine_auth() == {}
     engines.probe_upstream("http://127.0.0.1:9/v1", api_key="k")  # the control: a local upstream is asked
     assert asked
+
+
+@pytest.mark.parametrize("url", ["https://us-east5-aiplatform.googleapis.com.", "https://AIPLATFORM.GOOGLEAPIS.COM",
+                                 "https://claude.googleapis。com/v1/projects/p/locations/global/workspaces/w/invoke"])
+def test_google_s_hosts_are_normalised_the_same_way(url):
+    proxy = PrefixwiseProxy(upstream_url=url, api_key=PROXY_KEY, mock=False, ledger_path=":memory:")
+    assert proxy._google_upstream("anthropic") and proxy._engine_auth() == {}
+    req = proxy._upstream_request("anthropic", {"model": "m"}, "rid", "s", {"authorization": "Bearer g"})
+    assert req.get_header("X-api-key") is None and req.get_header("Authorization") == "Bearer g"
 
 
 # -- bodies as received ------------------------------------------------------------------------------------
@@ -523,8 +639,8 @@ def test_azure_bodies_are_forwarded_as_received_under_optimize(proxied, azure):
     bodies = {
         "/openai/v1/chat/completions": {"model": GPT, "messages": [{"role": "system", "content": SYSTEM}, *MESSAGES],
                                         "tools": tools_openai},
-        DEPLOYMENT + QUERY: {"model": GPT, "messages": [{"role": "system", "content": SYSTEM}, *MESSAGES],
-                             "tools": tools_openai},
+        DEPLOYMENT + GA: {"model": GPT, "messages": [{"role": "system", "content": SYSTEM}, *MESSAGES],
+                          "tools": tools_openai},
         "/openai/v1/responses": {"model": GPT, "instructions": SYSTEM, "input": "hi", "tools": [
             {"type": "function", "name": "zeta", "parameters": {"type": "object", "properties": {"b": {}, "a": {}}}},
             {"name": "alpha", "type": "function", "parameters": {"type": "object"}}]},
@@ -541,36 +657,68 @@ def test_azure_bodies_are_forwarded_as_received_under_optimize(proxied, azure):
     assert len(rows_when(proxy.ledger, 12)) == 12
 
 
-def test_the_same_bodies_elsewhere_are_changed_under_optimize(azure):
+def test_the_same_bodies_elsewhere_are_changed_under_optimize(proxied, azure):
     """The control: to another upstream, by its own paths, the fixes and fields do apply."""
-    proxy, server, port = run_proxy(upstream_url=azure.url, mock=False, fixes="optimize,cache_key")
-    try:
-        body = {"model": CLAUDE, "max_tokens": 64, "system": SYSTEM, "messages": MESSAGES,
-                "tools": [{"name": "zeta", "input_schema": {"type": "object"}}, {"name": "alpha", "input_schema": {}}]}
-        send(port, "/v1/messages", body)
-        assert azure.requests[0]["body"] != body and "diagnostics" in azure.requests[0]["body"]
-    finally:
-        server.shutdown()
+    proxy, port = proxied(on_azure=False, fixes="optimize,cache_key")
+    body = {"model": CLAUDE, "max_tokens": 64, "system": SYSTEM, "messages": MESSAGES,
+            "tools": [{"name": "zeta", "input_schema": {"type": "object"}}, {"name": "alpha", "input_schema": {}}]}
+    send(port, "/v1/messages", body)
+    assert azure.requests[0]["body"] != body and "diagnostics" in azure.requests[0]["body"]
 
 
-def test_a_refusal_of_stream_options_is_resent_as_the_client_sent_it(proxied, azure):
-    """Azure's wording of the error is not known: whatever it says, the stream is resent without the field."""
-    azure.refuse = "Bad request."  # names no field
+# -- usage on a Chat Completions stream ----------------------------------------------------------------------
+
+@pytest.mark.parametrize("path,asked", [
+    ("/openai/v1/chat/completions", True),
+    ("/openai/v1/chat/completions?api-version=preview", True),
+    (DEPLOYMENT + "?api-version=2024-09-01-preview", True),
+    (DEPLOYMENT + "?api-version=2025-04-01-preview", True),
+    (DEPLOYMENT + "?api-version=2024-08-01-preview", False),
+    (DEPLOYMENT + GA, False),
+    (DEPLOYMENT + "?api-version=2024-06-01", False),
+    (DEPLOYMENT, False)])
+def test_usage_is_asked_for_only_where_azure_documents_stream_options(proxied, azure, path, asked):
+    proxy, port = proxied()
+    body = {"model": GPT, "messages": MESSAGES, "stream": True}
+    status, text, _ = send(port, path, body)
+    assert status == 200 and '"usage"' not in text  # the client's own stream either way
+    assert ("stream_options" in azure.requests[0]["body"]) is asked
+    [(_, cost, _, _)] = rows_when(proxy.ledger)
+    assert (cost is not None) is asked
+
+
+def test_where_azure_documents_usage():
+    assert azure_documents_usage("/openai/v1/chat/completions")
+    assert azure_documents_usage("/some/base/openai/v1/chat/completions")
+    assert azure_documents_usage(DEPLOYMENT, "api-version=2024-09-01-preview")
+    assert azure_documents_usage(DEPLOYMENT, "api-version=2026-01-01-preview")
+    for query in ("api-version=2024-10-21", "api-version=2024-08-01-preview", "", "api-version=preview"):
+        assert not azure_documents_usage(DEPLOYMENT, query), query
+    assert not azure_documents_usage("/openai/v1/responses") and not azure_documents_usage("/openai/responses")
+    assert azure_version_has_usage("2024-09-01-preview") and not azure_version_has_usage("2024-10-21")
+    # the client's usual path to a v1 upstream is the v1 API's
+    proxy = PrefixwiseProxy(upstream_url="https://r.openai.azure.com/openai/v1", mock=False, ledger_path=":memory:")
+    ctx = proxy.prepare_route("openai", {"model": GPT, "messages": MESSAGES, "stream": True}, {})
+    assert proxy._azure_usage_documented(ctx)
+
+
+def test_an_error_that_does_not_name_stream_options_is_returned_and_sent_once(proxied, azure):
+    azure.refuse = "Bad request."
+    proxy, port = proxied()
+    body = {"model": GPT, "messages": MESSAGES, "stream": True}
+    status, text, _ = send(port, "/openai/v1/chat/completions", body)
+    assert status == 400 and "Bad request." in text  # Azure's own error, as Azure sent it
+    assert len(azure.requests) == 1
+
+
+def test_an_error_that_names_stream_options_is_resent_as_the_client_sent_it(proxied, azure):
+    azure.refuse = NAMED
     proxy, port = proxied()
     body = {"model": GPT, "messages": MESSAGES, "stream": True}
     status, text, _ = send(port, "/openai/v1/chat/completions", body)
     assert status == 200 and "[DONE]" in text
     assert [r["body"] for r in azure.requests] == [{**body, "stream_options": {"include_usage": True}}, body]
-    [(_, cost, _, error)] = rows_when(proxy.ledger)
-    assert error is None and cost is None  # no usage was streamed: no cost, never a guess
-    # asked again next time: an error that did not name the field does not count against it
-    send(port, "/openai/v1/chat/completions", body)
-    assert azure.requests[2]["body"].get("stream_options") == {"include_usage": True}
-    # one that names it twice stops it being asked for
-    azure.refuse = "Unrecognized request argument supplied: stream_options"
-    for _ in range(2):
-        send(port, "/openai/v1/chat/completions", body)
-    assert ("openai", "stream_options") in proxy.rejected_fields
+    send(port, "/openai/v1/chat/completions", body)  # the second time, it is no longer added
     azure.requests.clear()
     send(port, "/openai/v1/chat/completions", body)
     assert [r["body"] for r in azure.requests] == [body]
@@ -579,7 +727,7 @@ def test_a_refusal_of_stream_options_is_resent_as_the_client_sent_it(proxied, az
 def test_a_client_that_asks_for_usage_gets_it(proxied, azure):
     proxy, port = proxied()
     body = {"model": GPT, "messages": MESSAGES, "stream": True, "stream_options": {"include_usage": True}}
-    _, text, _ = send(port, "/openai/v1/chat/completions", body)
+    _, text, _ = send(port, DEPLOYMENT + GA, body)
     assert azure.requests[0]["body"] == body and '"usage"' in text
     [(_, cost, _, _)] = rows_when(proxy.ledger)
     assert cost == pytest.approx(GPT_COST)
@@ -589,22 +737,33 @@ def test_a_client_that_asks_for_usage_gets_it(proxied, azure):
 
 def test_the_setting_is_parsed():
     assert parse_azure_deployments(None) == {} and parse_azure_deployments("") == {}
-    assert parse_azure_deployments(" my-gpt = eu , my-claude=claude-opus-5-5@US,*=global,mini=gpt-6-luna@apac ") == {
+    assert parse_azure_deployments(" my-gpt = eu , my-claude=claude-opus-5-5@US,*=global,mini=gpt-6.2-sol@apac ",
+                                   prices=T) == {
         "my-gpt": ("eu", None), "my-claude": ("us", "claude-opus-5-5"), "*": ("global", None),
-        "mini": ("apac", "gpt-6-luna")}
+        "mini": ("apac", "gpt-6.2-sol")}
 
 
 @pytest.mark.parametrize("bad", ["my-gpt", "my-gpt=", "=eu", "my-gpt=mars", "my-gpt=regional", "my-gpt=@eu",
                                  "my-gpt=gpt-6-sol@", "my-gpt=gpt 6@eu", "my gpt=eu", "my-gpt=a/b@eu",
-                                 "a=eu,a=us", "my-gpt=eu=us", "my-gpt=gpt-6-sol@eu@us"])
+                                 "a=eu,a=us", "my-gpt=eu=us", "my-gpt=gpt-6-sol@eu@us",
+                                 "x=gpt-6.2-sool@apac", "*=gpt-4o@us"])
 def test_a_malformed_setting_is_refused_at_startup(monkeypatch, bad):
     with pytest.raises(ValueError, match=SETTING):
-        parse_azure_deployments(bad)
+        parse_azure_deployments(bad, prices=T)
     monkeypatch.setenv(SETTING, bad)
     with pytest.raises(ValueError, match=SETTING):
         PrefixwiseProxy(mock=True, ledger_path=":memory:")
     with pytest.raises(ValueError, match=SETTING):
         Recorder(":memory:")
+
+
+def test_a_declared_model_is_checked_against_the_table_with_the_user_s_rows(monkeypatch, tmp_path):
+    prices = tmp_path / "p.json"
+    prices.write_text(json.dumps({"models": {"gpt-4o": {"provider": "openai", "input": 2.5, "output": 10,
+                                                        "cache_read": 1.25}}}))
+    monkeypatch.setenv(SETTING, "old=gpt-4o@us")
+    assert PrefixwiseProxy(mock=True, ledger_path=":memory:", prices=str(prices)).azure_deployments == \
+        {"old": ("us", "gpt-4o")}
 
 
 def test_a_gateway_log_replay_reads_no_setting_of_a_live_deployment(monkeypatch, tmp_path):
@@ -615,21 +774,48 @@ def test_a_gateway_log_replay_reads_no_setting_of_a_live_deployment(monkeypatch,
     assert replay([entry], str(tmp_path / "g.db"))["imported"] == 1
 
 
-def test_serve_refuses_a_malformed_setting_before_it_starts(monkeypatch, tmp_path, capsys):
-    from prefixwise import cli
+def test_serve_refuses_a_malformed_setting_before_it_starts(monkeypatch, tmp_path):
+    from prefixwise import cli, engines
     monkeypatch.setenv(SETTING, "my-gpt=mars")
     with pytest.raises(SystemExit) as exc:
         cli.main(["serve", "--port", "0", "--ledger", str(tmp_path / "l.db"), "--upstream",
                   "https://my-resource.openai.azure.com"])
     assert SETTING in str(exc.value) and "'my-gpt=mars'" in str(exc.value)
     # before anything is contacted: the engine probe of a non-Azure upstream is not sent
-    from prefixwise import engines
     probed = []
     monkeypatch.setattr(engines, "probe_upstream", lambda *a, **k: probed.append(a) or {
         "engine": None, "version": None, "publishes_events": None, "cache_report": None, "notes": []})
     with pytest.raises(SystemExit):
         cli.main(["serve", "--port", "0", "--ledger", str(tmp_path / "l.db"), "--upstream", "http://127.0.0.1:9"])
     assert probed == []
+    monkeypatch.setenv(SETTING, "my-gpt=gpt-6.2-sool@eu")  # a declared model the table does not have
+    with pytest.raises(SystemExit) as exc:
+        cli.main(["serve", "--port", "0", "--ledger", str(tmp_path / "l.db"), "--upstream", "http://127.0.0.1:9"])
+    assert "gpt-6.2-sool" in str(exc.value) and probed == []
+
+
+class _Started(Exception):
+    pass
+
+
+def test_collect_starts_whatever_the_azure_setting(monkeypatch, tmp_path):
+    """A collector prices by the zone each record carries: an edge's setting is not its to refuse."""
+    from prefixwise.proxy import serve
+    monkeypatch.setenv(SETTING, "not a setting")
+
+    def ready(port):
+        raise _Started
+
+    with pytest.raises(_Started):
+        serve(port=0, ledger_path=str(tmp_path / "c.db"), collect_only=True, quiet=True, ready=ready)
+
+
+def test_check_starts_whatever_the_azure_setting(tmp_path):
+    env = {k: v for k, v in os.environ.items() if not k.startswith("PREFIXWISE_")}
+    env.update({SETTING: "not a setting", "PYTHONPATH": str(Path(prefixwise.__file__).resolve().parents[1])})
+    out = subprocess.run([sys.executable, "-m", "prefixwise", "check", "--allow-empty", "--", sys.executable, "-c",
+                          "pass"], capture_output=True, text=True, cwd=tmp_path, env=env, timeout=120)
+    assert out.returncode == 0, out.stdout + out.stderr
 
 
 # -- prices ------------------------------------------------------------------------------------------------
@@ -657,9 +843,10 @@ def at(zone, model):
 
 
 def test_gpt_6_by_hand():
-    """GPT-6 Sol, Global 2.00 / 0.20 / 2.50 / 10.00, >272K 4.00 / 0.40 / 5.00 / 15.00 (the table's row, which
-    equals Azure's Global Standard meters); Data Zone US 1.1x, EU 1.2x, and no APAC Data Zone. GPT-6.2 Sol,
-    Global 2.00 / 0.10 / 2.50 / 10.00, >272K 4.00 / 0.20 / 5.00 / 15.00: APAC 1.2x."""
+    """GPT-6 Sol, Global 2.00 / 0.20 / 2.50 / 10.00 (12-hour write 5.00), >272K 4.00 / 0.40 / 5.00 / 15.00
+    (12-hour 10.00): the table's row, which equals Azure's Global Standard meters; Data Zone US 1.1x, EU 1.2x,
+    no APAC Data Zone. GPT-6.2 Sol, Global 2.00 / 0.10 / 2.50 / 10.00, >272K 4.00 / 0.20 / 5.00 / 15.00:
+    APAC 1.2x."""
     def four(r):
         return r["input"], r["cache_read"], r["cache_write"], r["output"]
     def long_four(r):
@@ -673,6 +860,9 @@ def test_gpt_6_by_hand():
     assert long_four(at("us", "gpt-6-sol")) == pytest.approx((4.40, 0.44, 5.50, 16.50))
     assert four(at("apac", "gpt-6.2-sol")) == pytest.approx((2.40, 0.12, 3.00, 12.00))
     assert long_four(at("apac", "gpt-6.2-sol")) == pytest.approx((4.80, 0.24, 6.00, 18.00))
+    # the 12-hour write (recorded, not applied) is scaled with the rest
+    assert at("us", "gpt-6-sol")["cache_write_12h"] == pytest.approx(5.5)
+    assert at("eu", "gpt-6-sol")["long_prompt"]["cache_write_12h"] == pytest.approx(12.0)
     # one long request, by hand: 200,000 uncached at 4.80, 100,000 read at 0.48, 1,000 out at 18.00 (EU)
     usage = {"prompt_tokens": 300_000, "completion_tokens": 1000, "prompt_tokens_details": {"cached_tokens": 100_000}}
     assert T.request_cost("azure/eu/gpt-6-sol", "openai", usage) == pytest.approx(0.96 + 0.048 + 0.018)
@@ -710,7 +900,9 @@ def test_priced_as_on_azure():
     assert priced_as("my-gpt", GPT) == GPT  # undeclared: as anywhere else, the Global rate
     assert priced_as("my-gpt", GPT, azure_zone_of="mars") == GPT
     assert azure_endpoint("azure/apac/gpt-6-sol") == "apac" and azure_endpoint("azure/gpt-6-sol") is None
-    assert azure_endpoint("azure/us/a/b") is None
+    # a model id with a "/" of its own keeps its zone
+    assert azure_endpoint("azure/us/openai/gpt-6-sol") == "us"
+    assert T.rates_for("azure/us/openai/gpt-6-sol")["input"] == pytest.approx(2.2)
     assert T.rates_for("azure/gpt-6-sol") is T.models[GPT]  # LiteLLM's azure/<deployment>: as before
     # an older version priced at a newer row does not take that row's premium
     newer = PriceTable(models={"claude-opus-5-5": T.models["claude-opus-5-5"]}, as_of="x", sources=["t"])
@@ -726,6 +918,19 @@ def test_the_declared_model_stands_in_for_an_answer_the_table_does_not_price():
     assert priced_as("my-gpt", "gpt-6-sol-2026-10-15", azure_zone_of="eu", azure_model="gpt-6-luna",
                      prices=T) == "azure/eu/gpt-6-sol-2026-10-15"  # an approximated snapshot still resolves
     assert priced_as(None, None, azure_zone_of="eu", azure_model=GPT, prices=T) == f"azure/eu/{GPT}"
+
+
+def test_a_declared_model_of_another_provider_is_never_priced():
+    assert priced_as("d", "gpt-4o-2024-08-06", azure_zone_of="us", azure_model=CLAUDE, prices=T,
+                     provider="openai") == "azure/us/gpt-4o-2024-08-06"  # unpriced, not Claude's rates
+    assert priced_as("d", "my-claude", azure_zone_of="us", azure_model=GPT, prices=T,
+                     provider="anthropic") == "azure/us/my-claude"
+    assert priced_as("d", "my-claude", azure_zone_of="us", azure_model=CLAUDE, prices=T,
+                     provider="anthropic") == f"azure/us/{CLAUDE}"
+    # and the edge does not carry one onto the record
+    proxy = PrefixwiseProxy(mock=True, ledger_path=":memory:", azure_deployments=f"*={CLAUDE}@us")
+    assert proxy.azure_pricing("d", "openai") == {"azure_zone": "us"}
+    assert proxy.azure_pricing("d", "anthropic") == {"azure_zone": "us", "azure_model": CLAUDE}
 
 
 def test_the_declared_model_through_the_proxy(azure, proxied, monkeypatch):
@@ -787,6 +992,14 @@ def test_the_record_carries_the_zone_and_an_older_collector_still_reads_the_rest
             TurnRecord.from_dict({**d, name: 5})
 
 
+def test_a_global_deployment_with_no_model_puts_nothing_on_the_record():
+    """It changes no price, so the record stays one an older collector reads."""
+    proxy = PrefixwiseProxy(mock=True, ledger_path=":memory:", azure_deployments=f"*=global,g={GPT}@global,u=us")
+    assert proxy.azure_pricing("any", "openai") == {}
+    assert proxy.azure_pricing("g", "openai") == {"azure_zone": "global", "azure_model": GPT}
+    assert proxy.azure_pricing("u", "openai") == {"azure_zone": "us"}
+
+
 def test_a_remote_collector_prices_the_zone_the_edge_declared(monkeypatch):
     """The edge knows the setting, the collector does not: the record carries the zone and the model."""
     from test_transport import collector_server, wait_for
@@ -794,7 +1007,7 @@ def test_a_remote_collector_prices_the_zone_the_edge_declared(monkeypatch):
     coll, srv, url = collector_server()
     try:
         monkeypatch.setenv(SETTING, f"my-gpt={GPT}@eu")
-        edge = PrefixwiseProxy(upstream_url="http://unused", api_key="k", collector_url=url)
+        edge = PrefixwiseProxy(upstream_url="https://my-resource.openai.azure.com", api_key="k", collector_url=url)
         edge._forward = lambda *a, **k: (200, chat_reply("my-gpt"))  # the answer names the deployment
         result, _ = edge.handle("openai", dict(PATHS["/openai/v1/chat/completions"]), {},
                                 azure=azure_route("/openai/v1/chat/completions"))
@@ -815,6 +1028,21 @@ def test_a_collector_prices_a_record_by_its_zone():
     assert entry.model == "my-claude" and entry.cost == pytest.approx(CLAUDE_COST * 1.1)
 
 
+def test_a_fallback_s_declined_attempts_are_priced_in_the_zone_too():
+    declined = {"type": "message", "model": "claude-opus-5", "input_tokens": 1000, "output_tokens": 50}
+    usage = {**CLAUDE_USAGE, "iterations": [declined]}
+    costs = []
+    for zone in (None, "us"):
+        c = Collector(Ledger(":memory:"), T)
+        rec = TurnRecord(provider="anthropic", api="chat", model=CLAUDE, session_id="s", agent_id="a",
+                         request_id="r1", usage=usage, response_model=CLAUDE, fallback_from="claude-opus-5",
+                         azure_zone=zone)
+        costs.append(c.ingest(rec)[1].cost)
+    attempt = T.request_cost("claude-opus-5", "anthropic", declined)
+    assert costs[0] == pytest.approx(CLAUDE_COST + attempt)
+    assert costs[1] == pytest.approx((CLAUDE_COST + attempt) * 1.1)
+
+
 # -- prefixwise.wrap ----------------------------------------------------------------------------------------
 
 openai = pytest.importorskip("openai")
@@ -826,27 +1054,41 @@ def recorder(monkeypatch, setting):
     return Recorder(":memory:")
 
 
+def azure_openai(azure, cls=None, version="2024-09-01-preview", **kw):
+    return (cls or openai.AzureOpenAI)(azure_endpoint=azure.url, api_key=CLIENT_KEY, api_version=version,
+                                       max_retries=0, **kw)
+
+
 def test_wrap_records_azure_openai_priced_in_the_deployment_s_zone(azure, monkeypatch):
     rec = recorder(monkeypatch, "my-gpt=eu,fixed=us")
-    c = prefixwise.wrap(openai.AzureOpenAI(azure_endpoint=azure.url, api_key=CLIENT_KEY, api_version="2024-10-21",
-                                           max_retries=0), recorder=rec)
+    c = prefixwise.wrap(azure_openai(azure), recorder=rec)
     out = c.chat.completions.create(model="my-gpt", messages=MESSAGES)
     assert out.model == GPT
     for _ in c.chat.completions.create(model="my-gpt", messages=MESSAGES, stream=True):
         pass
     c.responses.create(model="my-gpt", input="hi")
-    assert [r["path"] for r in azure.requests] == ["/openai/deployments/my-gpt/chat/completions?api-version=2024-10-21"] * 2 \
-        + ["/openai/responses?api-version=2024-10-21"]
+    q = "?api-version=2024-09-01-preview"
+    assert [r["path"] for r in azure.requests] == [f"/openai/deployments/my-gpt/chat/completions{q}"] * 2 \
+        + [f"/openai/responses{q}"]
+    assert azure.requests[1]["body"]["stream_options"] == {"include_usage": True}  # a version that documents it
     got = rows(rec.ledger)
     assert [m for m, *_ in got] == ["my-gpt"] * 3
     assert [c for _, c, _, _ in got] == pytest.approx([GPT_COST * 1.2, GPT_COST * 1.2,
                                                         T.request_cost(GPT, "openai", RESP_USAGE) * 1.2])
 
 
+def test_wrap_does_not_ask_azure_for_usage_on_a_version_that_does_not_document_it(azure, monkeypatch):
+    rec = recorder(monkeypatch, "")
+    c = prefixwise.wrap(azure_openai(azure, version="2024-10-21"), recorder=rec)
+    for _ in c.chat.completions.create(model="my-gpt", messages=MESSAGES, stream=True):
+        pass
+    assert "stream_options" not in azure.requests[0]["body"]
+    assert rows(rec.ledger)[0][1] is None  # no usage streamed: no cost
+
+
 def test_wrap_takes_the_client_s_azure_deployment_on_chat_completions(azure, monkeypatch):
     rec = recorder(monkeypatch, "fixed=us,ignored=eu")
-    c = prefixwise.wrap(openai.AzureOpenAI(azure_endpoint=azure.url, azure_deployment="fixed", api_key=CLIENT_KEY,
-                                           api_version="2024-10-21", max_retries=0), recorder=rec)
+    c = prefixwise.wrap(azure_openai(azure, azure_deployment="fixed"), recorder=rec)
     c.chat.completions.create(model="ignored", messages=MESSAGES)
     c.responses.create(model="ignored", input="hi")  # AzureOpenAI sends Responses by the body's model
     assert azure.requests[0]["path"].startswith("/openai/deployments/fixed/chat/completions")
@@ -860,8 +1102,7 @@ def test_wrap_takes_the_client_s_azure_deployment_on_chat_completions(azure, mon
 def test_wrap_records_the_async_azure_openai_client(azure, monkeypatch):
     import asyncio
     rec = recorder(monkeypatch, "*=us")
-    c = prefixwise.wrap(openai.AsyncAzureOpenAI(azure_endpoint=azure.url, api_key=CLIENT_KEY, api_version="2024-10-21",
-                                                max_retries=0), recorder=rec)
+    c = prefixwise.wrap(azure_openai(azure, openai.AsyncAzureOpenAI), recorder=rec)
 
     async def go():
         await c.chat.completions.create(model="my-gpt", messages=MESSAGES)
@@ -873,15 +1114,13 @@ def test_wrap_records_the_async_azure_openai_client(azure, monkeypatch):
     assert len(got) == 2 and all(cost == pytest.approx(GPT_COST * 1.1) for _, cost, _, _ in got)
 
 
-def test_wrap_retries_an_azure_stream_without_stream_options_on_any_400(azure, monkeypatch):
+def test_wrap_raises_an_azure_400_that_does_not_name_stream_options_after_one_send(azure, monkeypatch):
     azure.refuse = "Bad request."
     rec = recorder(monkeypatch, "")
-    c = prefixwise.wrap(openai.AzureOpenAI(azure_endpoint=azure.url, api_key=CLIENT_KEY, api_version="2024-10-21",
-                                           max_retries=0), recorder=rec)
-    chunks = list(c.chat.completions.create(model="my-gpt", messages=MESSAGES, stream=True))
-    assert chunks and [("stream_options" in r["body"]) for r in azure.requests] == [True, False]
-    c.chat.completions.create(model="my-gpt", messages=MESSAGES, stream=True)
-    assert "stream_options" in azure.requests[2]["body"]  # asked again: that error did not name the field
+    c = prefixwise.wrap(azure_openai(azure), recorder=rec)
+    with pytest.raises(openai.BadRequestError):
+        c.chat.completions.create(model="my-gpt", messages=MESSAGES, stream=True)
+    assert len(azure.requests) == 1
 
 
 def test_wrap_records_anthropic_foundry_priced_in_the_deployment_s_zone(azure, monkeypatch):
@@ -920,14 +1159,15 @@ def test_wrap_records_the_async_anthropic_foundry_client(azure, monkeypatch):
 
 
 def test_which_clients_are_azure_s():
-    assert _azure_client(openai.AzureOpenAI(azure_endpoint="https://r.openai.azure.com", api_key="k",
-                                            api_version="2024-10-21")) == {"deployment": None}
-    assert _azure_client(openai.AzureOpenAI(azure_endpoint="https://r.openai.azure.com", azure_deployment="d",
-                                            api_key="k", api_version="2024-10-21")) == {"deployment": "d"}
-    assert _azure_client(anthropic.AnthropicFoundry(resource="r", api_key="k")) == {"deployment": None}
+    def client(**kw):
+        return openai.AzureOpenAI(azure_endpoint="https://r.openai.azure.com", api_key="k", **kw)
+    assert _azure_client(client(api_version="2024-10-21")) == {"deployment": None, "usage": False}
+    assert _azure_client(client(api_version="2024-09-01-preview", azure_deployment="d")) == \
+        {"deployment": "d", "usage": True}
+    assert _azure_client(anthropic.AnthropicFoundry(resource="r", api_key="k"))["deployment"] is None
     # the v1 API with the plain OpenAI client, by its base URL
     assert _azure_client(openai.OpenAI(base_url="https://r.openai.azure.com/openai/v1/", api_key="k")) == \
-        {"deployment": None}
+        {"deployment": None, "usage": True}
     assert _azure_client(openai.OpenAI(api_key="k")) is None
     assert _azure_client(anthropic.Anthropic(api_key="k")) is None
     assert _azure_client(openai.OpenAI(base_url="https://openai.azure.com.example.org/v1", api_key="k")) is None
@@ -938,3 +1178,51 @@ def test_wrap_of_a_plain_client_is_priced_as_before(azure, monkeypatch):
     c = prefixwise.wrap(openai.OpenAI(base_url=azure.url + "/openai/v1/", api_key="k", max_retries=0), recorder=rec)
     c.chat.completions.create(model=GPT, messages=MESSAGES)  # a local server: not an Azure host
     assert rows(rec.ledger)[0][1] == pytest.approx(GPT_COST)
+
+
+@pytest.mark.parametrize("path", ["/v1/chat/completions", "/v1/messages"])
+def test_the_usual_paths_to_an_azure_upstream_are_azure_s(proxied, azure, path, monkeypatch):
+    """A client of the usual paths (OpenAI's or Anthropic's base URL) to an Azure upstream: the body as
+    received under --optimize, and the request priced in its deployment's declared zone."""
+    monkeypatch.setenv(SETTING, "*=us")
+    proxy, port = proxied(fixes="optimize,cache_key")
+    anthropic = "messages" in path
+    tools = ([{"name": "zeta", "input_schema": {"type": "object"}}, {"name": "alpha", "input_schema": {}}] if anthropic
+             else [{"type": "function", "function": {"name": "zeta", "parameters": {}}},
+                   {"type": "function", "function": {"name": "alpha", "parameters": {}}}])
+    body = ({"model": CLAUDE, "max_tokens": 64, "system": SYSTEM, "messages": MESSAGES, "tools": tools} if anthropic
+            else {"model": GPT, "messages": [{"role": "system", "content": SYSTEM}, *MESSAGES], "tools": tools})
+    for _ in range(3):
+        assert send(port, path, body, {"X-Prefixwise-Session-Id": "s1"})[0] == 200
+    assert [r["body"] for r in azure.requests] == [body] * 3
+    costs = [c for _, c, _, _ in rows_when(proxy.ledger, 3)]
+    assert costs == pytest.approx([(CLAUDE_COST if anthropic else GPT_COST) * 1.1] * 3)
+
+
+def test_an_azure_route_handed_to_a_proxy_whose_upstream_is_not_azure_is_ignored(monkeypatch):
+    sent = Captured()
+    monkeypatch.setattr(urllib.request, "urlopen", sent)
+    proxy = PrefixwiseProxy(upstream_url="https://api.example.com", api_key=PROXY_KEY, mock=False,
+                            ledger_path=":memory:", azure_deployments="*=eu")
+    result, _ = proxy.handle("openai", dict(PATHS[DEPLOYMENT]), {}, azure=azure_route(DEPLOYMENT))
+    assert result["status"] == 200
+    [req] = sent.requests
+    assert req.full_url == "https://api.example.com/v1/chat/completions"  # the provider's own path
+    assert req.get_header("Authorization") == f"Bearer {PROXY_KEY}"
+    assert rows(proxy.ledger)[0][1] == pytest.approx(GPT_COST)  # no zone: another upstream's price
+
+
+def test_a_foundry_path_to_another_upstream_is_not_taken_for_anthropic_s(proxied, azure):
+    """As on main: /anthropic/... is Anthropic's only by its headers there (no anthropic-version is added)."""
+    proxy, port = proxied(on_azure=False, api_key=PROXY_KEY)
+    send(port, "/anthropic/v1/messages/count_tokens", {"model": "m", "messages": MESSAGES}, {"api-key": CLIENT_KEY})
+    h = azure.requests[0]["headers"]
+    assert "anthropic-version" not in h and h["authorization"] == f"Bearer {PROXY_KEY}" and "x-api-key" not in h
+
+
+def test_a_collector_never_prices_a_record_s_declared_model_of_another_provider():
+    c = Collector(Ledger(":memory:"), T)
+    rec = TurnRecord(provider="openai", api="chat", model="d", session_id="s", agent_id="a", request_id="r1",
+                     usage=CHAT_USAGE, response_model="gpt-4o-2024-08-06", azure_zone="us", azure_model=CLAUDE)
+    _, entry = c.ingest(TurnRecord.from_dict(rec.to_dict()))
+    assert entry.cost is None  # the answer is not in the table, and Claude's rates are not an OpenAI request's

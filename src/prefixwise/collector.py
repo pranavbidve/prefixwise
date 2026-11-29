@@ -526,7 +526,7 @@ class Collector:
         # Google Cloud no id names it: the location the request was sent to does. On Azure, the zone its
         # deployment was declared in.)
         priced_model = str(priced_as(rec.model, rec.response_model, rec.vertex_location, azure_zone_of=rec.azure_zone,
-                                     azure_model=rec.azure_model, prices=self.prices) or rec.model)
+                                     azure_model=rec.azure_model, prices=self.prices, provider=provider) or rec.model)
         held = held_for_turn(prev, result.cause.value, cached)
         entry = LedgerEntry(
             session_id=session_id, agent_id=rec.agent_id,
@@ -555,6 +555,9 @@ class Collector:
             # answering attempt's alone). One declined before any output is billed only in some refusal
             # categories, which the usage does not carry: not priced (the cost is then understated).
             for declined_model, attempt in _declined_attempts(usage):
+                # (on a declared Azure deployment, in its zone too)
+                declined_model = str(priced_as(declined_model, declined_model, azure_zone_of=rec.azure_zone)
+                                     or declined_model)
                 extra = self.prices.cost_fields(declined_model, provider, attempt)
                 if extra["cost"] is None:  # a rate not known: the request's cost is not known
                     entry.cost = entry.cost_cache_read = entry.cost_input = None
