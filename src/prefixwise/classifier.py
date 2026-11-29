@@ -214,7 +214,19 @@ _WALKED = ("messages", "tool_results")  # the conversation, walked in the order 
 
 
 def _same(a: BlockFingerprint, b: BlockFingerprint) -> bool:
+    if a.rebuilt or b.rebuilt:
+        # One side's bytes are the edge's rebuilding of a response (the API's JSON), the other's the
+        # client's copy: the same message as rendered, whatever order the block fields come in, but
+        # with every value, and a tool call's input key order, exactly as written.
+        if a.rendered and b.rendered:
+            return a.rendered == b.rendered
+        # (A copy with no rendered hash, from a request not known to be of a thread's conversation: by
+        # content, so no edit is claimed that a key order alone would make.)
+        return a.canonical == b.canonical and a.masked == b.masked
     return a.raw == b.raw and a.canonical == b.canonical and a.masked == b.masked
+
+
+same_block = _same  # (the collector compares conversations the same way)
 
 
 # Roles that grow by appending turn over turn. For these, the previous
@@ -235,6 +247,11 @@ CACHE_NOT_REPORTED = ("the prompt's reusable part did not change, but the server
 # A Responses turn continuing a response this proxy never saw: nothing to compare, hit or miss.
 UNSEEN_PARENT = ("previous_response_id points to a response this proxy never saw;"
                  " the cached prefix cannot be reconstructed")
+# An Anthropic message thread's continue request whose previous response this edge never saw: the
+# request carries only its new messages, and the conversation the API rebuilt is not known.
+UNSEEN_THREAD = ("a message thread's continue request: the start of its thread was not seen here (another "
+                 "process, a restart, or a thread evicted from memory), so the conversation it continues is "
+                 "not known and nothing about its history is judged")
 
 
 def _min_prefix(curr: RequestSnapshot) -> int | None:
@@ -929,7 +946,7 @@ def first_divergence(prev: list, curr: list, engine: bool = False) -> dict | Non
         i = getattr(a, "index", i)
         if a.role != b.role:
             return {"index": i, "role": f"{a.role} -> {b.role}", "kind": "block order changed"}
-        if a.raw == b.raw:
+        if a.raw == b.raw or ((a.rebuilt or b.rebuilt) and _same(a, b)):
             continue
         if a.canonical == b.canonical:
             kind = "same content, different bytes (key order / whitespace / serialization)"

@@ -96,7 +96,7 @@ import threading
 from collections import OrderedDict
 
 from .classifier import MARKERS_MIN_PROMPT  # twice the largest minimum cacheable prefix of any Claude model
-from .fingerprint import cache_markers, mask_only, mask_volatiles, schema_sets, without_cache_markers
+from .fingerprint import cache_markers, mask_only, mask_volatiles, rendered_bytes, schema_sets, without_cache_markers
 
 LOOKBACK_POSITIONS = 20  # Anthropic: positions checked per breakpoint, the breakpoint itself first
 LOOKBACK_CLAIM = LOOKBACK_POSITIONS + 2  # claim only this far out: block counting may differ slightly
@@ -214,10 +214,11 @@ def _prefix_keys(prefix_key: str, provider: str, model: str, credential: str, to
 
 
 def body_facts(provider: str, body: dict, model: str = "", credential: str = "",
-               hmac_key: bytes | None = None) -> Facts:
+               hmac_key: bytes | None = None, rendered: bool = False) -> Facts:
     """The request-side facts (the response fills in the rest). hmac_key: the per-install key; with
     it every digest made here (of a message, the tools and system prompt, a cache key, a salt) is
-    keyed, like the block hashes."""
+    keyed, like the block hashes. rendered: the request is of a conversation that uses message
+    threads, whose assistant messages are digested as rendered."""
     f = Facts(provider=provider, model=model or str(body.get("model") or ""))
     tools = body.get("tools") or []
     f.server_tools = any(isinstance(t, dict) and t.get("type") and t.get("type") != "custom"
@@ -272,8 +273,14 @@ def body_facts(provider: str, body: dict, model: str = "", credential: str = "",
             last_type = btype
             if isinstance(b, dict) and "cache_control" in b:
                 f.breakpoints.append(pos - 1)
-        f.msgs.append(_h(_strip_markers(m), hmac_key))
-        f.nothink.append(_h([m.get("role"), m.get("type"), kept], hmac_key))
+        if rendered and m.get("role") == "assistant":
+            # In a conversation that uses a message thread: as rendered (rendered_bytes), since the
+            # edge rebuilds replies in the API's key order and a client sends its copy in its own.
+            f.msgs.append(_digest(rendered_bytes(_strip_markers(m)), hmac_key, 16))
+            f.nothink.append(_digest(rendered_bytes([m.get("role"), m.get("type"), kept]), hmac_key, 16))
+        else:
+            f.msgs.append(_h(_strip_markers(m), hmac_key))
+            f.nothink.append(_h([m.get("role"), m.get("type"), kept], hmac_key))
     f.n_pos = pos
     if body.get("cache_control") and pos:  # automatic caching: the breakpoint is the last block
         f.breakpoints.append(pos - 1)

@@ -74,6 +74,7 @@ from .ledger import Ledger, LedgerEntry
 from .collector import (Collector, LANE_THREADS, MAX_SESSIONS, _CONVERSATION, _Lane,  # noqa: F401 (re-exported)
                         _SessionMap, _best_parent, _identity)
 from .records import PARAM_KEYS, TurnRecord, param_fingerprint
+from .threads import ThreadStore, fallback_entry, fallback_of, reply_of, thread_of
 
 
 def extract_blocks(body: dict, provider: str) -> list[tuple[str, object]]:
@@ -455,6 +456,11 @@ def native_type_from(payload: dict) -> str | None:
     return None
 
 
+# A response's token counts, as the answering attempt's fallback_message entry carries them.
+_USAGE_COUNTS = ("input_tokens", "output_tokens", "cache_read_input_tokens", "cache_creation_input_tokens",
+                 "cache_creation")
+
+
 def _error(status: int, message: str) -> dict:
     return {"error": {"type": "prefixwise_proxy_error", "message": message, "status": status}}
 
@@ -470,13 +476,20 @@ class StreamAccumulator:
     the client sees exactly the stream it asked for.
 
     Anthropic: message_start carries id, input and cache usage;
-    message_delta carries output_tokens (and may repeat input fields).
+    message_delta carries output_tokens (and may repeat input fields), and, after a server-side
+    fallback, the `fallback_message` entry of `usage.iterations`. With keep_content (a message
+    thread's response, whose reply is part of the thread's conversation) the content blocks are
+    rebuilt too, as the non-streamed response would carry them.
     """
 
-    def __init__(self, provider: str, suppress_usage_chunk: bool = False, api: str = "chat"):
+    def __init__(self, provider: str, suppress_usage_chunk: bool = False, api: str = "chat",
+                 keep_content: bool = False):
         self.provider = provider
         self.api = api
         self.suppress_usage_chunk = suppress_usage_chunk
+        self.keep_content = keep_content and provider == "anthropic"
+        self._blocks: dict = {}  # index -> content block being rebuilt (keep_content)
+        self._partial: dict = {}  # index -> a tool call's input JSON so far
         self.payload: dict = {"usage": {}}
         self.saw_usage = False
         self.done = False  # the stream's terminal event was seen: the client has the whole answer
@@ -570,10 +583,45 @@ class StreamAccumulator:
             self.payload["usage"] = resp["usage"]
             self.saw_usage = True
 
+    def _feed_content(self, kind: str, event: dict) -> None:
+        """Rebuild the response's content blocks from their events (keep_content)."""
+        index = event.get("index")
+        if kind == "content_block_start" and isinstance(event.get("content_block"), dict):
+            block = dict(event["content_block"])
+            self._blocks[index] = block
+            if block.get("type") in ("tool_use", "server_tool_use", "mcp_tool_use"):
+                self._partial[index] = ""
+            # (the list holds the blocks themselves: the deltas below fill them in place)
+            self.payload["content"] = [self._blocks[i] for i in sorted(self._blocks, key=lambda i: (i is None, i or 0))]
+        elif kind == "content_block_delta" and isinstance(event.get("delta"), dict):
+            block, delta = self._blocks.get(index), event["delta"]
+            if block is None:
+                return
+            dtype = delta.get("type")
+            if dtype == "text_delta":
+                block["text"] = block.get("text", "") + str(delta.get("text", ""))
+            elif dtype == "input_json_delta":
+                self._partial[index] = self._partial.get(index, "") + str(delta.get("partial_json", ""))
+            elif dtype == "thinking_delta":
+                block["thinking"] = block.get("thinking", "") + str(delta.get("thinking", ""))
+            elif dtype == "signature_delta":
+                block["signature"] = block.get("signature", "") + str(delta.get("signature", ""))
+            elif dtype == "citations_delta" and delta.get("citation") is not None:
+                block["citations"] = list(block.get("citations") or []) + [delta["citation"]]
+        elif kind == "content_block_stop" and index in self._partial:
+            text = self._partial.pop(index)
+            try:
+                self._blocks[index]["input"] = json.loads(text) if text else {}
+            except ValueError:
+                pass  # (a tool call's input cut short: kept as it started)
+
     def _feed_anthropic(self, event: dict) -> None:
         kind = event.get("type")
         if kind == "message_stop":
             self.done = True
+        if self.keep_content and kind in ("content_block_start", "content_block_delta", "content_block_stop"):
+            self._feed_content(kind, event)
+            return
         if kind == "error":  # Anthropic's mid-stream error event (overloaded_error, ...)
             err = event.get("error") if isinstance(event.get("error"), dict) else {}
             self.error = str(err.get("type") or "upstream_error")[:80]
@@ -795,6 +843,16 @@ class PrefixwiseProxy:
         self._lock = threading.Lock()  # edge state: requests in flight, recordings pending
         self._upstream = threading.local()  # last upstream response headers, per thread
         self._recording: dict[tuple, threading.Event] = {}  # streams ended for the client, not yet recorded
+        # Anthropic message threads (prefixwise.threads): each thread's conversation, by response id, so a
+        # continue request, which carries only its new messages, is judged as the conversation it stands for.
+        self.threads = ThreadStore()
+        # Thread responses whose stream has ended for the client and that are not recorded yet, by response
+        # id: a continue request naming one waits for it (and for nothing else).
+        self._announced: dict[str, threading.Event] = {}
+        # Conversations (session, model, opening message) that used a message thread, and when: their
+        # assistant messages get a rendered hash, so a reply the edge rebuilt and the client's copy of
+        # it can be compared. Every other conversation is hashed as it always was.
+        self._thread_conversations: dict[tuple, float] = _SessionMap(MAX_SESSIONS)
 
     def close(self, timeout: float = 5.0) -> None:
         """Flush records still on their way to a remote collector; stop the log consumer and the
@@ -807,6 +865,7 @@ class PrefixwiseProxy:
             self.ledger.close_sinks(timeout)
         if self.engine_events is not None:
             self.engine_events.stop()
+        self.threads.close()
 
     # The collector's state and services, as the proxy's own names (the API, the CLI, tests).
     ledger = property(lambda self: self.collector.ledger)
@@ -835,10 +894,15 @@ class PrefixwiseProxy:
         for ev in pending:
             ev.wait(10)
 
-    def begin_recording(self, ctx: dict) -> threading.Event:
+    def begin_recording(self, ctx: dict, response_id=None) -> threading.Event:
         """The client has the whole streamed answer; until it is recorded, this conversation's
-        next request waits (_await_recording)."""
+        next request waits (_await_recording), and so does a thread's continue request that names
+        this response (response_id, from the stream's message_start)."""
         ev = threading.Event()
+        if ctx.get("thread") is not None and response_id:
+            ctx["announced"] = str(response_id)
+            with self._lock:
+                self._announced[str(response_id)] = ev
         if ctx.get("thread_key") is None:  # read by no one: no conversation waits on it
             return ev
         with self._lock:
@@ -851,6 +915,8 @@ class PrefixwiseProxy:
         with self._lock:
             if ctx.get("thread_key") is not None and self._recording.get(ctx["thread_key"]) is ev:
                 del self._recording[ctx["thread_key"]]
+            if ctx.get("announced") and self._announced.get(ctx["announced"]) is ev:
+                del self._announced[ctx["announced"]]
         ev.set()
 
     def _engine_base(self) -> str:
@@ -1088,9 +1154,16 @@ class PrefixwiseProxy:
         # join can attribute blocks to sessions. Hosted APIs reject unknown fields.
         engine_token = None
         injected: dict = {}  # field -> the client's own value (_MISSING if none): undone if rejected
+        # An Anthropic message thread (prefixwise.threads) goes upstream unchanged:
+        # nothing added, nothing rewritten. A create request's system prompt, tools, fixed fields and
+        # markers are kept by the thread for every later turn, which the client sends itself: a marker
+        # placed there counts against the thread's limit of 4 on each of them, and a later request that
+        # fails for it carries nothing Prefixwise could take back. A continue request carries only its
+        # new messages, and a fix there would have to rewrite it into a full request.
+        thread = thread_of(provider, body)
 
         def inject(field: str, value) -> bool:
-            if (provider, field) in self.rejected_fields:
+            if thread is not None or (provider, field) in self.rejected_fields:
                 return False
             injected.setdefault(field, forward_body.get(field, _MISSING))
             forward_body[field] = value
@@ -1139,18 +1212,24 @@ class PrefixwiseProxy:
         # no beta header). OpenAI: prompt_cache_options.comparison_response_id,
         # Responses API only (it does not exist on /v1/chat/completions). A
         # client that sets its own comparison id keeps it.
-        forward_body, fixes_applied = apply_fixes(forward_body, self.fixes)
+        # (No fix on a thread request, for the reasons above.)
+        forward_body, fixes_applied = (forward_body, []) if thread is not None else apply_fixes(forward_body, self.fixes)
         compaction = bool(body.get("prefixwise_compaction_event", False)) \
             or headers.get("x-prefixwise-compaction-event") in ("1", "true")
+        lane = (session_id, _storable(str(body.get("model", "unknown"))))  # as the collector keys it
+        # What is judged: the request as sent, except a thread's continue request, which is judged as
+        # the whole conversation it stands for (blocks, facts, parameters, its conversation and lane).
+        judge_body, thread_ctx = (None, None) if thread is None else self._thread_view(thread, forward_body, lane)
+        judged = judge_body if judge_body is not None else forward_body
         # Only the system blocks and the opening message are fingerprinted here (cheap; a block's
         # hash does not depend on its position), to find this request's conversation.
-        raw_blocks = extract_blocks(forward_body, provider)
+        raw_blocks = extract_blocks(judged, provider)
         if self.request_observer is not None:
             self.request_observer(provider, session_id, raw_blocks)
         identity = _identity(self.fingerprinter.fingerprint_blocks(
             [blk for blk in raw_blocks if blk[0] in ("system", "system_dynamic")]
             + [blk for blk in raw_blocks if blk[0] in _CONVERSATION][:1]))
-        lane = (session_id, _storable(str(body.get("model", "unknown"))))  # as the collector keys it
+        thread_lane = provider == "anthropic" and self._thread_conversation((lane, identity[0]), thread is not None)
         stitched = api == "responses" and bool(body.get("previous_response_id"))
         # The conversation this request continues (a stitched Responses turn sends only its new
         # input: its conversation is its parent response's), and wait for that conversation's
@@ -1193,8 +1272,8 @@ class PrefixwiseProxy:
         credential = hashlib.sha256((headers.get("x-api-key") or headers.get("authorization")
                                      or self.api_key or "").encode()).hexdigest()[:12]
         hmac_key = self.fingerprinter.hmac_key
-        facts = body_facts(provider, forward_body, model=str(body.get("model", "")), credential=credential,
-                           hmac_key=hmac_key)
+        facts = body_facts(provider, judged, model=str(body.get("model", "")), credential=credential,
+                           hmac_key=hmac_key, rendered=thread_lane)
         facts.session_unprotected = unprotected
         facts.no_prefix_cache = self.no_prefix_cache and self.engine_for(provider) == "sglang"
         sent = time.time()
@@ -1202,7 +1281,7 @@ class PrefixwiseProxy:
         # Anthropic's own cache only: a self-hosted engine caches prefixes by itself and may refuse the
         # field (and the in-process middleware has no resend to fall back on).
         if ("auto_breakpoints" in self.fixes and provider == "anthropic" and facts.prefix_key_masked
-                and self.engine_for(provider) is None
+                and thread is None and self.engine_for(provider) is None
                 and (provider, "auto_breakpoints") not in self.rejected_fields):
             # A write pays only when read: place markers only when this edge saw the same tools and
             # system prompt (this session's previous turn, or another session's) within the cache TTL.
@@ -1243,6 +1322,8 @@ class PrefixwiseProxy:
             "provider": provider, "api": api, "body": body, "headers": headers,
             "facts": facts, "sent_at": sent,
             "forward_body": forward_body, "session_id": session_id,
+            # a thread's request as judged (prefixwise.threads), and where it stands in its thread
+            "judge_body": judge_body, "thread": thread_ctx, "thread_lane": thread_lane,
             "upstream_session_id": upstream_session_id, "engine_token": engine_token,
             "injected": injected,
             "unmarked_body": unmarked,  # the client's request before auto_breakpoints: resent on a 400
@@ -1263,8 +1344,43 @@ class PrefixwiseProxy:
             "session_is_user": session_is_user,  # a user id, not a conversation id (OpenTelemetry)
             # no conversation id at all, on an edge whose default session holds many conversations
             "session_shared": not given and self.default_session_shared and not self.check_mode,
-            "ttl_seconds": cache_ttl_seconds(provider, body, headers),
+            "ttl_seconds": cache_ttl_seconds(provider, judge_body if judge_body is not None else body, headers),
         }
+
+    def _thread_conversation(self, key: tuple, is_thread: bool) -> bool:
+        """Does this request's conversation (session, model, opening message) use message threads: this
+        request, or one of the conversation's within the time a thread is kept? Its assistant
+        messages are then hashed as rendered too. Another conversation of the session is not."""
+        now = time.monotonic()
+        with self._lock:
+            if is_thread:
+                self._thread_conversations[key] = now
+                return True
+            seen = self._thread_conversations.get(key)
+        return seen is not None and now - seen <= self.threads.ttl
+
+    def _thread_view(self, thread: dict, forward_body: dict, lane: tuple) -> tuple[dict, dict]:
+        """A thread request as it is judged, and where it stands in its thread. A create request is
+        the full request it is. A continue request is the conversation stored for its previous response
+        plus its own messages, under the thread's system prompt, tools and fixed fields; when that
+        response is not known here (another process saw it, a restart, an evicted thread), it is the
+        request as sent, and its thread's start is marked unseen."""
+        sent = {k: v for k, v in forward_body.items() if k != "thread"}
+        if thread.get("type") == "create":
+            return sent, {"kind": "create", "previous": None, "seen": True, "rebuilt": set()}
+        prev = thread.get("previous_message_id")
+        prev = str(prev) if prev else ""
+        found = self.threads.expand(prev, forward_body) if prev else None
+        if found is None and prev:
+            # The previous response's stream may have ended for the client and not be recorded yet:
+            # wait for that recording (and no other), then look again.
+            with self._lock:
+                pending = self._announced.get(prev)
+            if pending is not None:
+                pending.wait(10)
+                found = self.threads.expand(prev, forward_body)
+        full, rebuilt = found if found is not None else (sent, set())
+        return full, {"kind": "continue", "previous": prev, "seen": found is not None, "rebuilt": rebuilt}
 
     def prepare_safely(self, provider: str, body: dict, headers: dict[str, str] | None = None,
                        api: str = "chat") -> dict:
@@ -1318,8 +1434,37 @@ class PrefixwiseProxy:
         usage = payload.get("usage") or {}
         prompt_tokens, cached = normalize_usage(provider, usage)
         # Fingerprint what the provider actually received: with a fix on,
-        # that is the rewritten request, not the client's original.
-        fps = self.fingerprinter.fingerprint_blocks(extract_blocks(ctx["forward_body"], provider))
+        # that is the rewritten request, not the client's original; for a thread's continue request,
+        # the conversation the provider rebuilt from the thread.
+        judged = ctx.get("judge_body") if ctx.get("judge_body") is not None else ctx["forward_body"]
+        pairs = extract_blocks(judged, provider)
+        fps = self.fingerprinter.fingerprint_blocks(pairs)
+        if ctx.get("thread_lane"):
+            # Assistant messages as rendered (fingerprint.rendered_bytes), to compare a reply the edge
+            # rebuilt from a response with the client's own copy of it.
+            for (role, value), fp in zip(pairs, fps):
+                if role == "messages" and isinstance(value, dict) and value.get("role") == "assistant":
+                    fp.rendered = self.fingerprinter.rendered_hash(value)
+        rebuilt = (ctx.get("thread") or {}).get("rebuilt")
+        if rebuilt:
+            # The replies the edge rebuilt from the API's responses: the client's own copy, sent back in
+            # a later full request, has its block fields in another order (the SDKs serialize blocks
+            # their own way), so these are compared as rendered, not by bytes.
+            conversation = [b for b in fps if b.role in ("messages", "tool_results")]
+            for i in rebuilt:
+                if i < len(conversation):
+                    conversation[i].rebuilt = True
+        if provider == "anthropic":
+            # Server-side fallback: a fallback model wrote this response. It is recorded, and priced, as
+            # that model's, and its cache is that model's own. The answering attempt's own counts are in
+            # its fallback_message entry (on a stream, message_start may carry the declined attempt's).
+            fell_back, answered = fallback_of(payload)
+            ctx["fallback"] = (answered or "") if fell_back else None
+            entry = fallback_entry(payload) if fell_back else None
+            counts = {k: entry[k] for k in _USAGE_COUNTS if entry is not None and k in entry}
+            if counts:  # (for the record: the client's response is left as it came)
+                usage = {**usage, **counts}
+                prompt_tokens, cached = normalize_usage(provider, usage)
         verdict = None
         if ctx.get("engine_token") is not None:  # may wait a few ms for events
             reported = cache_reported(provider, usage)  # vLLM needs --enable-prompt-tokens-details
@@ -1334,11 +1479,33 @@ class PrefixwiseProxy:
         result, entry = self.collector.ingest(rec)
         with self._lock:
             self._release_prefix(ctx, done_session=ctx["session_id"])
+        self._keep_thread_turn(ctx, status, payload)  # (the store has its own lock)
         result["response"] = payload
         if self.spans is not None:  # never raises
             self.spans.export(ctx, entry, payload, default_session=self.default_session,
                               upstream=self._span_upstream(ctx))
         return result, entry
+
+    def _keep_thread_turn(self, ctx: dict, status: int, payload: dict) -> None:
+        """Keep a thread response's place in its conversation, for the continue request that names it.
+        Not a response a fallback model wrote: the API does not store it, and the client starts a new
+        thread from the full conversation. A continue whose thread was not known is kept aside, to be
+        joined to its thread if the previous response is recorded after it (calls recorded out of
+        order); its own turn stays unjudged."""
+        thread = ctx.get("thread")
+        if thread is None or status >= 400 or not isinstance(payload, dict) or not payload.get("id"):
+            return
+        if ctx.get("fallback") is not None:
+            return
+        if thread["kind"] == "create":
+            self.threads.remember(payload["id"], None, ctx["judge_body"], reply_of(payload))
+        elif thread.get("seen") and thread["previous"] not in self.threads:
+            # Its thread was dropped while it was in flight (more threads at once than the store keeps):
+            # the conversation it was judged as is in hand, so the thread starts again from it.
+            self.threads.remember(payload["id"], None, ctx["judge_body"], reply_of(payload),
+                                  rebuilt=thread.get("rebuilt") or ())
+        else:
+            self.threads.remember(payload["id"], thread["previous"], ctx["forward_body"], reply_of(payload))
 
     def _record(self, ctx: dict, status: int, fps: list, *, usage: dict | None = None,
                 payload: dict | None = None, engine_verdict=None, error: str | None = None) -> TurnRecord:
@@ -1358,24 +1525,32 @@ class PrefixwiseProxy:
             from .engines import Restored  # loaded with the engine join
             if isinstance(engine_verdict, Restored):  # a hit's restored blocks, not a miss's removed ones
                 verdict.append(True)
+        judged = ctx.get("judge_body") if ctx.get("judge_body") is not None else body
+        # A fallback model's answer is that model's turn: its lane, its cache, its price.
+        fallback = ctx.get("fallback")
+        model = _storable(fallback) if fallback else ctx["model"]
+        thread = ctx.get("thread") or {}
         return TurnRecord(
-            provider=provider, api=ctx.get("api") or "chat", model=ctx["model"], session_id=ctx["session_id"],
+            provider=provider, api=ctx.get("api") or "chat", model=model, session_id=ctx["session_id"],
             agent_id=ctx["agent_id"], request_id=ctx["request_id"], task_id=ctx["task_id"],
             session_is_user=bool(ctx.get("session_is_user")), session_shared=bool(ctx.get("session_shared")),
             fork_of=ctx.get("fork_of"),
             compaction_event=bool(ctx["compaction_event"]), stream=bool(ctx.get("stream")),
             previous_response_id=(str(body["previous_response_id"]) if ctx.get("api") == "responses"
                                   and body.get("previous_response_id") else None),
-            blocks=fps, params={k: param_fingerprint(body.get(k), self.fingerprinter.hmac_key)
-                                for k in PARAM_KEYS if body.get(k) is not None},
+            blocks=fps, params={k: param_fingerprint(judged.get(k), self.fingerprinter.hmac_key)
+                                for k in PARAM_KEYS if judged.get(k) is not None},
             # the request the provider received: with auto_breakpoints on, the markers Prefixwise placed
-            has_breakpoint=has_cache_breakpoint(ctx.get("forward_body") or body), ttl_seconds=ctx.get("ttl_seconds"), facts=facts,
+            has_breakpoint=has_cache_breakpoint(ctx.get("judge_body") or ctx.get("forward_body") or body),
+            ttl_seconds=ctx.get("ttl_seconds"), facts=facts,
             fixes_applied=list(ctx.get("fixes_applied") or []),
             sent_at=ctx.get("span_start") or ctx.get("sent_at") or facts.done_at,
             engine=self.engine_for(provider), engine_caches=self.engine_caches, engine_verdict=verdict,
             engine_block=getattr(self.engine_events, "block_size", None) if self.engine_for(provider) else None,
-            status=status, error=error, usage=usage, response_model=(str(payload["model"]) if payload.get("model")
-                                                                      else None),
+            status=status, error=error, usage=usage,
+            response_model=(model if fallback else str(payload["model"]) if payload.get("model") else None),
+            fallback_from=ctx["model"] if fallback is not None else None,
+            thread_start_unseen=thread.get("kind") == "continue" and not thread.get("seen"),
             response_id=payload.get("id"), native_reason=native_reason_from(payload) if payload else None,
             latency_ms=ctx.get("upstream_ms"), overhead_ms=self._overhead_ms(ctx), done_at=facts.done_at)
 
@@ -1516,6 +1691,13 @@ class PrefixwiseProxy:
         # previous request on this model had the same tools and system prompt and its messages are
         # a prefix of these (a provider's cache serves everything the previous turn left in it),
         # else nothing read and, on Anthropic with cache_control, the whole prompt written.
+        thread = thread_of(provider, body) if body is not None else None
+        if thread is not None:  # a thread request: the conversation it stands for is what a cache holds
+            full = None
+            if thread.get("type") == "continue":
+                full = self.threads.expand(str(thread.get("previous_message_id") or ""), body)
+            body = full[0] if full is not None else {k: v for k, v in body.items() if k != "thread"}
+            markers = has_cache_breakpoint(body)
         with self._lock:  # the session's latest turn on this model (each model has its own cache)
             lanes = getattr(self.collector, "lane_threads", None)  # none on an edge: the mock never hits there
             lane = lanes.get((session_id, model)) if lanes is not None else None
@@ -1801,7 +1983,8 @@ class PrefixwiseProxy:
                 opts["include_usage"] = True
                 fwd["stream_options"] = opts
                 injected = True
-        acc = StreamAccumulator(provider, suppress_usage_chunk=injected, api=api)
+        keep = ctx.get("thread") is not None  # a thread's reply is part of its conversation
+        acc = StreamAccumulator(provider, suppress_usage_chunk=injected, api=api, keep_content=keep)
         if self.mock:
             return 200, iter(self._mock_stream(ctx)), acc, None
         for attempt in (1, 2):
@@ -1820,7 +2003,7 @@ class PrefixwiseProxy:
                 status, payload = self._http_error(exc)
                 if attempt == 1 and self._undo_rejected(ctx, status, payload):
                     if "stream_options" not in (ctx.get("injected") or {}):
-                        acc = StreamAccumulator(provider, suppress_usage_chunk=False, api=api)
+                        acc = StreamAccumulator(provider, suppress_usage_chunk=False, api=api, keep_content=keep)
                     continue
                 return status, None, acc, payload
             except (urllib.error.URLError, TimeoutError, OSError) as exc:
@@ -2424,7 +2607,7 @@ def make_handler(proxy: PrefixwiseProxy):
                         # The terminal event: the client can act on it at once (the OpenAI SDK
                         # stops at [DONE]), so this conversation's next request must wait for
                         # this record from here on, before the line goes out.
-                        recording = proxy.begin_recording(ctx)
+                        recording = proxy.begin_recording(ctx, acc.payload.get("id"))
                     if keep:
                         try:
                             self.wfile.write(line)
@@ -2454,7 +2637,7 @@ def make_handler(proxy: PrefixwiseProxy):
                 # response like any other, usage or not (no usage: verdict unknown).
                 if failure is None:
                     if recording is None:
-                        recording = proxy.begin_recording(ctx)
+                        recording = proxy.begin_recording(ctx, (payload or {}).get("id"))
                     # HTTP/1.0: the stream ends when the connection does. End it for the client
                     # now, so classifying, the ledger write and any KV-event wait never delay it.
                     try:

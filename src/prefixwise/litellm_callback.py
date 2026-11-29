@@ -181,6 +181,14 @@ def _conversation(model, messages, kwargs) -> tuple | None:
     session = _session_of(kwargs)
     if not session:
         return None
+    sent = _sent_body((kwargs.get("additional_args") or {}).get("complete_input_dict"))
+    thread = sent.get("thread") if isinstance(sent, dict) else None
+    if isinstance(thread, dict) and thread.get("type") == "continue":
+        # An Anthropic message thread's continue request carries only its new messages: its opening is
+        # not its thread's, and which call wrote the response it continues is not known until that
+        # call is recorded. It waits for no other call. Recorded before the turn it continues, it is
+        # unjudged, and its thread goes on from it once that turn is recorded (prefixwise.threads).
+        return None
     opening = next((m.get("content") for m in messages or [] if isinstance(m, dict)
                     and m.get("role") not in ("system", "developer")), None)
     digest = hashlib.sha256(_text(opening).encode("utf-8", "surrogatepass")).hexdigest()
@@ -654,8 +662,12 @@ class PrefixwiseCallback(_Base):
                 if split:
                     shaped["cache_creation"] = {k: _int(split.get(k)) for k in
                                                 ("ephemeral_5m_input_tokens", "ephemeral_1h_input_tokens")}
-                self.recorder.record("anthropic", body, {"id": response.get("id"), "model": returned, "usage": shaped},
-                                     **common)
+                if isinstance(usage.get("iterations"), list):  # a server-side fallback's fallback_message entry
+                    shaped["iterations"] = usage["iterations"]
+                payload = {"id": response.get("id"), "model": returned, "usage": shaped}
+                if isinstance(response.get("content"), list):  # a message thread's reply joins its conversation
+                    payload["content"] = response["content"]
+                self.recorder.record("anthropic", body, payload, **common)
             elif responses:  # OpenAI's Responses API, as LiteLLM sent it
                 body = dict(sent)
                 body.setdefault("model", model)

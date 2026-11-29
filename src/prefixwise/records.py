@@ -89,6 +89,9 @@ class TurnRecord:
     compaction_event: bool = False
     stream: bool = False
     previous_response_id: str | None = None  # OpenAI Responses: a stitched turn
+    # Anthropic message threads: a continue request whose previous response this edge never saw, so
+    # the conversation it stands for is not known (the blocks are only its new messages)
+    thread_start_unseen: bool = False
     # -- the request, as the provider received it (no text) ---------------------------------
     blocks: list[BlockFingerprint] = field(default_factory=list)
     params: dict = field(default_factory=dict)
@@ -107,6 +110,9 @@ class TurnRecord:
     error: str | None = None  # set on a failure record (no verdict)
     usage: dict = field(default_factory=dict)
     response_model: str | None = None  # the model the provider says answered (priced by it)
+    # Server-side fallback: the model the request asked for, when a fallback model answered (then
+    # `model` is the model that answered, whose lane and cache the turn is)
+    fallback_from: str | None = None
     response_id: str | None = None
     native_reason: str | None = None  # the provider's own cache-miss reason, if it gave one
     latency_ms: float | None = None  # upstream time
@@ -131,6 +137,16 @@ class TurnRecord:
         # (it refuses a record that carries it: upgrade the collector before the edges).
         if not d.get("session_shared"):
             d.pop("session_shared", None)
+        # thread_start_unseen and fallback_from (after 0.12.8) likewise.
+        if not d.get("thread_start_unseen"):
+            d.pop("thread_start_unseen", None)
+        if d.get("fallback_from") is None:
+            d.pop("fallback_from", None)
+        for b in d["blocks"]:  # a block's `rebuilt` and `rendered` (after 0.12.8) likewise
+            if not b.get("rebuilt"):
+                b.pop("rebuilt", None)
+            if not b.get("rendered"):
+                b.pop("rendered", None)
         return d
 
     @classmethod
@@ -157,6 +173,9 @@ class TurnRecord:
                 raise RecordError("a block's volatile kinds must be a list of strings")
             if not all(isinstance(getattr(b, h), str) and len(getattr(b, h)) == 64 for h in ("raw", "canonical", "masked")):
                 raise RecordError("a block hash is not a 64-character digest")
+            if not isinstance(b.rebuilt, bool) or not (b.rendered == "" or (isinstance(b.rendered, str)
+                                                                             and len(b.rendered) == 64)):
+                raise RecordError("a block's rebuilt must be a boolean and its rendered hash a 64-character digest")
         rest = {k: v for k, v in d.items() if k not in ("blocks", "facts")}
         if not isinstance(rest.get("usage", {}), dict) or not isinstance(rest.get("params", {}), dict):
             raise RecordError("usage and params must be objects")
