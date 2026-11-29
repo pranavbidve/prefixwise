@@ -151,7 +151,7 @@ and NULL when it is off):
 | column | schema | rows that have a value |
 |---|---|---|
 | `cost_cache_read`, `cost_input`, `cost_cache_write`, `cost_output` | 7 | every priced row: most rows |
-| `lifetime_evidence` | 8 | a turn, on a provider that states no cache lifetime, whose unchanged prefix was or was not still read after its idle gap |
+| `lifetime_evidence` | 8 | almost every turn after a session's first on a provider that states no cache lifetime (OpenAI and others; never Anthropic or a self-hosted engine): whether its unchanged prefix was still read after the gap |
 | `cache_age_seconds` | 9 | every turn after a session's first on its model: most rows |
 | `missed_tokens`, `missed_cost` | 9 | an expiry (`ttl_expired`) that gets a figure: Anthropic rows only today |
 | `priced_model` | 10 | Azure rows of deployments declared in a Data Zone or with a model |
