@@ -482,3 +482,38 @@ def test_the_mythos_models_take_the_google_cloud_premium_off_the_global_endpoint
         base = T.request_cost(model, "anthropic", USAGE)
         assert T.request_cost(priced_as(model, model, "us-east5"), "anthropic", USAGE) == pytest.approx(base * 1.1)
         assert T.request_cost(priced_as(model, model, "global"), "anthropic", USAGE) == pytest.approx(base)
+
+
+@pytest.mark.parametrize("upstream,path,method", [
+    ("", vertex_path("us-east5", "rawPredict", "count-tokens"), "POST"),
+    ("", "/v1/projects/my-project/locations/global/publishers/google/models/gemini-3-pro:generateContent", "POST"),
+    ("", MANAGED + "/count_tokens", "POST"),
+    ("claude", "/v1/messages/count_tokens", "POST"),  # (a GET takes the same _passthrough)
+])
+def test_pass_through_to_google_keeps_the_header_rules(upstream, path, method):
+    up = FakeUpstream(payload={"input_tokens": 10})
+    url = up.url + ("/v1/projects/my-project/locations/global/workspaces/w/invoke" if upstream else "")
+    proxy, server, port = run_proxy(upstream_url=url, api_key="sk-ant-proxy-own", mock=False)
+    proxy._google_upstream = lambda provider: bool(upstream)  # the fake stands in for claude.googleapis.com
+    try:
+        import urllib.request
+        req = urllib.request.Request(f"http://127.0.0.1:{port}{path}", method=method,
+                                     data=json.dumps(VERTEX_BODY).encode() if method == "POST" else None,
+                                     headers={"Content-Type": "application/json", **GOOGLE_TOKEN,
+                                              "x-api-key": "sk-ant-client-own", "x-goog-user-project": "quota"})
+        with urllib.request.urlopen(req, timeout=10) as r:
+            assert r.status == 200
+        [sent] = up.requests
+        assert "x-api-key" not in sent["headers"], path
+        assert sent["headers"]["x-goog-user-project"] == "quota", path
+        assert sent["headers"]["authorization"] == GOOGLE_TOKEN["Authorization"], path
+    finally:
+        server.shutdown()
+        up.server.shutdown()
+
+
+def test_engine_endpoints_never_get_the_key_on_a_google_upstream():
+    proxy = PrefixwiseProxy(upstream_url="https://us-east5-aiplatform.googleapis.com/v1", api_key="sk-ant-x", mock=False)
+    assert proxy._engine_auth() == {}
+    local = PrefixwiseProxy(upstream_url="http://127.0.0.1:9/v1", api_key="sk-ant-x", mock=False)
+    assert local._engine_auth() == {"Authorization": "Bearer sk-ant-x"}

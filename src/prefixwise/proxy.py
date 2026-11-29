@@ -947,11 +947,18 @@ class PrefixwiseProxy:
         self.engine_caches = len(sources)
         events.start()
 
+    def _engine_auth(self) -> dict:
+        """The engine endpoints' Authorization: the proxy's key, never on a Google upstream (an engine
+        named for a Google URL is a mistake, and the key is not Google's)."""
+        host = (urllib.parse.urlsplit(self._engine_base() or "").hostname or "").lower()
+        google = host == "googleapis.com" or host.endswith(".googleapis.com")
+        return {"Authorization": f"Bearer {self.api_key}"} if self.api_key and not google else {}
+
     def _discover_vllm(self) -> None:
         """--kv-events auto: every data-parallel rank's KV-event endpoint, from vLLM's
         GET /kv_event_sources ({rank: KVEventsConfig}, endpoints resolved per rank)."""
         base = self._engine_base()
-        headers = {"Authorization": f"Bearer {self.api_key}"} if self.api_key else {}
+        headers = self._engine_auth()
         try:
             req = urllib.request.Request(base + "/kv_event_sources", headers=headers)
             with urllib.request.urlopen(req, timeout=5) as r:
@@ -986,7 +993,7 @@ class PrefixwiseProxy:
         base = self._engine_base()
         if not base or (urllib.parse.urlsplit(base).hostname or ".invalid").endswith(".invalid"):
             return  # the in-process middleware: no server to ask
-        headers = {"Authorization": f"Bearer {self.api_key}"} if self.api_key else {}
+        headers = self._engine_auth()
         try:
             req = urllib.request.Request(base + "/server_info", headers=headers)
             with urllib.request.urlopen(req, timeout=5) as r:
@@ -1017,7 +1024,7 @@ class PrefixwiseProxy:
         subscribes to every rank. It also sizes the block index from the cache capacity,
         and a sliding-window model turns "not an eviction" off."""
         base = self._engine_base()
-        headers = {"Authorization": f"Bearer {self.api_key}"} if self.api_key else {}
+        headers = self._engine_auth()
         try:
             req = urllib.request.Request(base + "/server_info", headers=headers)
             with urllib.request.urlopen(req, timeout=5) as r:
@@ -1888,10 +1895,11 @@ class PrefixwiseProxy:
         vertex = on_google and "/publishers/" in raw_path.partition("?")[0]
         anthropic = raw_path.startswith("/v1/messages") or "anthropic-version" in client_headers \
             or "x-api-key" in client_headers or on_google
-        headers = self._passed(client_headers, "anthropic" if anthropic else "openai")
+        google = on_google or self._google_upstream("anthropic" if anthropic else "openai")
+        headers = self._passed(client_headers, "anthropic" if anthropic else "openai", google)
         if body:
             headers["content-type"] = client_headers.get("content-type", "application/json")
-        if self.api_key and not (on_google or self._google_upstream("anthropic" if anthropic else "openai")):
+        if self.api_key and not google:
             if anthropic:
                 headers["x-api-key"] = self.api_key
                 headers.pop("authorization", None)
