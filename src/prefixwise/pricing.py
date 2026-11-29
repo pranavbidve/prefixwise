@@ -732,9 +732,9 @@ def _validate(name: str, rates: object, path: str) -> None:
     for where, fields in ((name, rates), (f"{name}.long_prompt", lp if isinstance(lp, dict) else {})):
         for k in RATE_FIELDS:
             v = fields.get(k)
-            # the string "input" (writes billed at the input rate) is a write rate's explicit choice
+            # the string "input" (writes billed at the input rate) is any write rate's explicit choice
             if v is not None and not (isinstance(v, (int, float)) and v >= 0) \
-                    and not (k in ("cache_write", "cache_write_12h") and v == "input"):
+                    and not (k.startswith("cache_write") and v == "input"):
                 raise ValueError(f"{path}: {where}.{k} must be a non-negative number")
     for field_name in ("regional_premium", "govcloud_premium", "vertex_premium"):
         premium = rates.get(field_name)

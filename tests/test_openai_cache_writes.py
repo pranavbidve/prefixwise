@@ -183,6 +183,25 @@ def test_a_12_hour_rate_of_input_is_accepted_as_the_30_minute_one_is(tmp_path):
         pytest.approx((160_000 * 4.00 + 140_000 * 0.40 + 1_800 * 15.00) / 1e6)
 
 
+def test_input_is_accepted_for_every_write_rate_in_either_tier(tmp_path):
+    # A price file that loaded before this change (a long tier with an Anthropic write rate of "input") still loads,
+    # and "input" prices those writes as a number equal to the input rate would.
+    def load(write):
+        prices = tmp_path / "prices.json"
+        prices.write_text(json.dumps({"models": {"my-claude": {
+            "input": 3.0, "cache_read": 0.3, "cache_write_5m": write(3.0), "cache_write_1h": write(3.0), "output": 15.0,
+            "long_prompt": {"above_prompt_tokens": 200_000, "input": 6.0, "cache_read": 0.6,
+                            "cache_write_5m": write(6.0), "cache_write_1h": write(6.0), "output": 22.5}}}}))
+        return PriceTable.load(str(prices))
+    usage = {"input_tokens": 1_000, "cache_read_input_tokens": 2_000, "cache_creation_input_tokens": 3_000,
+             "cache_creation": {"ephemeral_5m_input_tokens": 1_000, "ephemeral_1h_input_tokens": 2_000},
+             "output_tokens": 100}
+    as_input, as_number = load(lambda r: "input"), load(lambda r: r)
+    assert as_input.request_cost("my-claude", "anthropic", usage) == \
+        pytest.approx(as_number.request_cost("my-claude", "anthropic", usage))
+    assert as_input.request_cost("my-claude", "anthropic", usage) is not None
+
+
 def test_a_negative_12_hour_count_is_taken_as_none():
     odd = json.loads(json.dumps(RESP_12H))
     odd["input_tokens_details"]["cache_write_tokens_details"] = {"ttl_30m_tokens": 50_000, "ttl_12h_tokens": -30_000}
