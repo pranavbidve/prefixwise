@@ -149,6 +149,7 @@ class Collector:
                  scorer: AgreementScorer | None = None):
         self.ledger = ledger
         self.prices = prices
+        self._declared_ignored: set = set()  # Azure deployments warned of a declared model the table does not name
         self.metrics = metrics or Metrics()
         self.scorer = scorer or AgreementScorer()
         self._lock = threading.RLock()
@@ -318,6 +319,23 @@ class Collector:
         prior_system = [b for b in prior.blocks if b.role == "system"]
         carried = prior_system[sum(1 for b in head if b.role == "system"):]
         return head + carried + old_msgs + new_msgs, prior
+
+    def _declared(self, rec: TurnRecord) -> str | None:
+        """The model a record says is declared behind its Azure deployment, when this collector's price
+        table names it (exact, dated or cloud id: `PriceTable.row_of`), as an edge checks at startup. A
+        record from an edge with another table, or an older edge, may carry one it does not: it is
+        ignored (the zone still applies), with one warning per deployment."""
+        model = rec.azure_model
+        if not model or self.prices.row_of(model)[1] is not None:
+            return model
+        if rec.model not in self._declared_ignored:
+            if len(self._declared_ignored) >= 10_000:  # (bounds memory, not the warnings)
+                self._declared_ignored.clear()
+            self._declared_ignored.add(rec.model)
+            print(f"prefixwise: a record for Azure deployment {rec.model!r} declares {model!r}, which this "
+                  "collector's price table does not name: priced by the model the response names instead",
+                  file=sys.stderr)
+        return None
 
     def _ingest_locked(self, rec: TurnRecord, write: bool = True) -> tuple[dict, LedgerEntry]:
         """Classify against the conversation's previous turn, write the row, then commit the new
@@ -526,7 +544,8 @@ class Collector:
         # Google Cloud no id names it: the location the request was sent to does. On Azure, the zone its
         # deployment was declared in.)
         priced_model = str(priced_as(rec.model, rec.response_model, rec.vertex_location, azure_zone_of=rec.azure_zone,
-                                     azure_model=rec.azure_model, prices=self.prices, provider=provider) or rec.model)
+                                     azure_model=self._declared(rec), prices=self.prices, provider=provider)
+                           or rec.model)
         held = held_for_turn(prev, result.cause.value, cached)
         entry = LedgerEntry(
             session_id=session_id, agent_id=rec.agent_id,

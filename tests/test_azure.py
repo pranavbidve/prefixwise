@@ -1346,7 +1346,7 @@ def test_the_report_names_an_approximation_on_azure_rows_by_the_model_priced(tmp
             ("claude-opus-5-6", "claude-opus-5-6", None, None),  # not Azure's: as before
             ("dep2", "claude-opus-5-6", "us", None),  # Azure, answered by a model priced by approximation
             ("dep3", CLAUDE, "us", None),  # Azure, exact
-            ("claude-opus-5-7", "claude-opus-5-7", "us", CLAUDE)]):  # a deployment named like a model, declared exact
+            ("claude-opus-5-7", CLAUDE, "us", None)]):  # a deployment named like a model, answered exactly
         rec = TurnRecord(provider="anthropic", api="chat", model=model, session_id=f"s{i}", agent_id="a",
                          request_id=f"r{i}", usage=usage, response_model=answered, azure_zone=zone, azure_model=declared)
         c.ingest(TurnRecord.from_dict(rec.to_dict()))
@@ -1371,3 +1371,81 @@ def test_the_report_reads_a_ledger_from_before_the_priced_model_column():
             yield conn
 
     assert _priced_by(Old(), None, None) == {}
+
+
+FOUNDRY_USAGE = {"input_tokens": 1000, "output_tokens": 10, "cache_read_input_tokens": 0,
+                 "cache_creation_input_tokens": 0}
+
+
+def _foundry(c, i, deployment, answered, declared):
+    rec = TurnRecord(provider="anthropic", api="chat", model=deployment, session_id=f"s{i}", agent_id="a",
+                     request_id=f"r{i}", usage=FOUNDRY_USAGE, response_model=answered, azure_zone="us",
+                     azure_model=declared)
+    return c.ingest(TurnRecord.from_dict(rec.to_dict()))[1]
+
+
+def test_a_response_the_table_places_is_priced_as_itself_never_as_the_declared_model(tmp_path):
+    """The response first: a model of a listed family is priced as that family's row (and the report says
+    so), not as another model declared behind the deployment; the declared one stands in only for an
+    answer the table cannot place at all."""
+    from prefixwise.findings import findings
+    ledger = Ledger(str(tmp_path / "r.db"))
+    c = Collector(ledger, T)
+    opus = _foundry(c, 0, "depB", "claude-opus-5-6", "claude-sonnet-5")  # an Opus answered: not Sonnet's price
+    assert opus.cost == pytest.approx(T.request_cost("azure/us/claude-opus-5-5", "anthropic", FOUNDRY_USAGE))
+    assert opus.cost != pytest.approx(T.request_cost("azure/us/claude-sonnet-5", "anthropic", FOUNDRY_USAGE))
+    named = _foundry(c, 1, "depD", "depD", "claude-sonnet-5")  # the response names the deployment
+    assert named.cost == pytest.approx(T.request_cost("azure/us/claude-sonnet-5", "anthropic", FOUNDRY_USAGE))
+    exact = _foundry(c, 2, "depE", CLAUDE, "claude-sonnet-5")  # an exact answer: as itself
+    assert exact.cost == pytest.approx(T.request_cost(f"azure/us/{CLAUDE}", "anthropic", FOUNDRY_USAGE))
+    with ledger.reader() as conn:
+        assert [p for (p,) in conn.execute("SELECT priced_model FROM entries ORDER BY id")] == [
+            "azure/us/claude-opus-5-6", "azure/us/claude-sonnet-5", f"azure/us/{CLAUDE}"]
+    assert findings(ledger, prices=T)["approximate_prices"] == [("depB (claude-opus-5-6)", "claude-opus-5-5")]
+
+
+def test_a_collector_ignores_a_declared_model_its_table_does_not_name(capsys):
+    c = Collector(Ledger(":memory:"), T)
+    for i, deployment in enumerate(("mini", "mini", "other")):
+        entry = _foundry(c, i, deployment, deployment, "claude-haiku-3")  # from an edge that did not check
+        assert entry.cost is None  # not priced as Haiku 4.5 by family: the deployment's name is unpriced
+    err = capsys.readouterr().err
+    assert err.count("declares 'claude-haiku-3'") == 2 and "'mini'" in err and "'other'" in err
+    # the zone still applies, and a model the table names is used
+    entry = _foundry(c, 9, "mini", "mini", "claude-haiku-4-5-20251001")
+    assert entry.cost == pytest.approx(T.request_cost("claude-haiku-4-5", "anthropic", FOUNDRY_USAGE))
+
+
+def test_priced_model_reaches_a_sink_only_on_the_rows_that_have_one(tmp_path):
+    from prefixwise.ledger import LedgerEntry
+    from prefixwise.sinks import JSONLSink, row_dict
+    plain = LedgerEntry(session_id="s", agent_id="a", provider="openai", model=GPT, cause="none", prompt_tokens=1,
+                        cached_tokens=0, avoidable_tokens=0, avoidable_cost=None)
+    azure = LedgerEntry(session_id="s", agent_id="a", provider="openai", model="dep", cause="none", prompt_tokens=1,
+                        cached_tokens=0, avoidable_tokens=0, avoidable_cost=None, priced_model=f"azure/eu/{GPT}")
+    assert "priced_model" not in row_dict(plain) and row_dict(azure)["priced_model"] == f"azure/eu/{GPT}"
+    assert row_dict(plain)["missed_cost"] is None  # (schema 9's columns are sent as before)
+    sink = JSONLSink(str(tmp_path / "rows.jsonl"))
+    sink.record(plain)
+    sink.record(azure)
+    sink.close()
+    lines = [json.loads(line) for line in (tmp_path / "rows.jsonl").read_text().splitlines()]
+    assert "priced_model" not in lines[0] and lines[1]["priced_model"] == f"azure/eu/{GPT}"
+
+
+def test_new_rows_are_stamped_schema_10_and_carry_the_column(tmp_path):
+    from prefixwise.ledger import SCHEMA_VERSION
+    assert SCHEMA_VERSION == 10
+    ledger = Ledger(str(tmp_path / "s.db"))
+    _foundry(Collector(ledger, T), 0, "dep", CLAUDE, None)
+    with ledger.reader() as conn:
+        assert "priced_model" in {r[1] for r in conn.execute("PRAGMA table_info(entries)")}
+        assert conn.execute("SELECT schema_version, priced_model FROM entries").fetchall() == [
+            (10, f"azure/us/{CLAUDE}")]
+
+
+def test_a_google_cloud_id_with_at_cannot_be_declared_and_the_error_says_what_to_write():
+    with pytest.raises(ValueError, match=SETTING) as exc:
+        parse_azure_deployments("d=claude-opus-5-5@20261001@us", prices=T)
+    assert "'claude-opus-5-5-20261001'" in str(exc.value)
+    assert parse_azure_deployments("d=claude-opus-5-5-20261001@us", prices=T) == {"d": ("us", "claude-opus-5-5-20261001")}

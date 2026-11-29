@@ -529,6 +529,11 @@ def parse_azure_deployments(text: str | None, name: str = AZURE_SETTING,
         model, at, zone_text = value.strip().rpartition("@")
         model = model.strip() if at else None
         zone = azure_zone(zone_text)
+        if eq and model and "@" in model and zone is not None:
+            dashed = re.sub(r"@(\d{8})$", r"-\1", model) if re.search(r"@\d{8}$", model) else model.split("@")[0]
+            raise ValueError(f"{name}: {entry!r} declares {model!r}: a Google Cloud id with @ cannot be declared, "
+                             f"since @ comes before the zone; write it as {dashed!r} (a dated id with a dash names "
+                             "the same row)")
         if (not eq or not deployment or zone is None or (at and not model)
                 or any(c.isspace() or c in "/@=" for c in deployment + (model or ""))):
             raise ValueError(f"{name}: {entry!r} is not <deployment>=<zone> or <deployment>=<model>@<zone> "
@@ -562,15 +567,18 @@ def priced_as(asked: str | None, answered: str | None, location: str | None = No
     (locations/<location>/publishers/anthropic/models/<model id>). On Azure nothing names it
     either: `azure_zone_of` is the zone the request's deployment was declared in, and the request is
     priced as azure/<zone>/<model id>. `azure_model`, the model declared behind that deployment,
-    is priced instead when `prices` has no row for the model the response names (or the request,
-    when the response names none), and only when its row is `provider`'s."""
+    is priced instead when `prices` cannot place the model the response names at all, even by
+    family (or the request, when the response names none), and only when its row is `provider`'s."""
     zone = azure_zone(azure_zone_of)
     if zone is not None:
         model = answered or asked
         row = prices.row_of(azure_model)[1] if (prices is not None and azure_model) else None
         if row is not None and provider is not None and row.get("provider") not in (None, provider):
             azure_model = None  # another provider's rates: never priced on this request
-        if azure_model and (not model or (prices is not None and prices.row_of(model)[1] is None)):
+        # The response first: an id the table names (exact, dated, cloud) is priced as its row, unpriced when
+        # that row has no rate today; one of a family it lists, by that family (and the report says so). The
+        # declared model stands in only for an answer the table cannot place at all (the deployment's name).
+        if azure_model and (not model or (prices is not None and prices.resolve(model, date.min)[0] is None)):
             model = azure_model
         return f"azure/{zone}/{model}" if model else None
     location = vertex_location(location)
