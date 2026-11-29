@@ -11,11 +11,11 @@ Rates are USD per 1M tokens. Per model:
   input, output, cache_read           required to price a request
   cache_write_5m, cache_write_1h      Anthropic cache writes (5-minute / 1-hour TTL)
   cache_write                         one write rate (providers that report a single
-                                      write count; OpenAI's 30-minute write); the string
-                                      "input" means writes are billed at the input rate,
-                                      as an explicit choice
+                                      write count; OpenAI's 30-minute write)
   cache_write_12h                     OpenAI's 12-hour cache write, for the writes its usage
                                       reports as 12-hour (absent: the cache_write rate)
+  Any write rate may be the string "input": writes billed at the input rate, as an
+  explicit choice. No other rate may.
   long_prompt                         {"above_prompt_tokens": N, <same rate fields>}:
                                       rates for requests whose whole prompt exceeds N
 

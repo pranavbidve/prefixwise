@@ -200,6 +200,16 @@ def test_input_is_accepted_for_every_write_rate_in_either_tier(tmp_path):
     assert as_input.request_cost("my-claude", "anthropic", usage) == \
         pytest.approx(as_number.request_cost("my-claude", "anthropic", usage))
     assert as_input.request_cost("my-claude", "anthropic", usage) is not None
+    # and only a write rate may be "input"
+    for field in ("input", "output", "cache_read"):
+        for tier in (False, True):
+            row = {"input": 3.0, "cache_read": 0.3, "cache_write_5m": 3.75, "output": 15.0,
+                   "long_prompt": {"above_prompt_tokens": 200_000, "input": 6.0, "cache_read": 0.6, "output": 22.5}}
+            (row["long_prompt"] if tier else row)[field] = "input"
+            prices = tmp_path / "bad.json"
+            prices.write_text(json.dumps({"models": {"my-claude": row}}))
+            with pytest.raises(ValueError, match=rf"{field} must be a non-negative number"):
+                PriceTable.load(str(prices))
 
 
 def test_a_negative_12_hour_count_is_taken_as_none():
