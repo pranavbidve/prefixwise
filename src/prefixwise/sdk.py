@@ -86,7 +86,7 @@ class Recorder:
                session_id: str | None = None, agent_id: str | None = None, task_id: str | None = None,
                latency_ms: float | None = None, session_is_user: bool = False,
                genai_provider: str | None = None, ended_at: float | None = None,
-               vertex_location: str | None = None) -> LedgerEntry | None:
+               vertex_location: str | None = None, azure_deployment: str | None = None) -> LedgerEntry | None:
         """provider: "anthropic" or "openai" (any OpenAI-compatible server): whose caching rules
         apply; api: "chat", "responses" (OpenAI Responses) or "chat" for Anthropic Messages.
         session_is_user: session_id is an end-user id, not a conversation id (kept out of
@@ -94,14 +94,18 @@ class Recorder:
         OpenTelemetry (e.g. "aws.bedrock"). ended_at: unix time the response completed, when the
         call is recorded later than that (LiteLLM runs callbacks on a pool, after the fact); the
         send time is then ended_at - latency. vertex_location: the Google Cloud location the call
-        went to (global, us, eu, us-east5), which sets its price on Google Cloud. Returns the row,
-        or None if recording failed (it never raises)."""
+        went to (global, us, eu, us-east5), which sets its price on Google Cloud. azure_deployment:
+        the Azure deployment the call went to ("" when not known): priced in the zone
+        PREFIXWISE_AZURE_DEPLOYMENTS declares for it. Returns the row, or None if recording failed
+        (it never raises)."""
         ctx = None
         try:
             ctx = self.proxy.prepare(provider, _plain(request), self._headers(session_id, agent_id, task_id), api=api)
             if vertex_location:
                 from .pricing import vertex_location as _location
                 ctx["vertex_location"] = _location(vertex_location)
+            if azure_deployment is not None:
+                ctx.update(self.proxy.azure_pricing(azure_deployment or None))
             ctx["session_is_user"] = bool(session_is_user) or bool(ctx.get("session_is_user"))
             if genai_provider:
                 ctx["genai_provider"] = genai_provider
@@ -285,10 +289,11 @@ class _Call:
     then, wherever its stream is consumed)."""
 
     def __init__(self, recorder: Recorder, provider: str, api: str, request: dict, agent_id: str | None,
-                 location: str | None = None):
+                 location: str | None = None, azure: dict | None = None):
         self.recorder, self.provider, self.api, self.agent_id = recorder, provider, api, agent_id
         self.request = request
         self.location = location  # Google Cloud: the client's region
+        self.azure = azure  # Azure: the client's deployment, if it is fixed
         self.session_id, self.task_id = _session.get(), _task.get()
         self.started = time.perf_counter()
 
@@ -298,7 +303,7 @@ class _Call:
     def record(self, payload: dict) -> None:
         self.recorder.record(self.provider, self.request, payload, api=self.api, agent_id=self.agent_id,
                              session_id=self.session_id, task_id=self.task_id, latency_ms=self._ms(),
-                             vertex_location=self.location)
+                             vertex_location=self.location, **_azure_kw(self.azure, self.request))
 
     def fail(self, status: int, error: str) -> None:
         self.recorder.record_failure(self.provider, self.request, status=status, error=error, api=self.api,
@@ -429,10 +434,13 @@ def _ask_for_usage(kwargs: dict) -> tuple[dict, bool]:
     return {**kwargs, "stream_options": {**base, "include_usage": True}}, True
 
 
-def _refused_usage(exc: Exception, kwargs: dict) -> bool:
+def _refused_usage(exc: Exception, kwargs: dict, azure: bool = False) -> bool:
     """A server that rejects stream_options (some OpenAI-compatible ones do): 400 naming it. Retried
-    only when the caller sent none, so the retry is the caller's own request and can succeed."""
-    return (getattr(exc, "status_code", None) in (400, 422) and "stream_options" in str(exc)
+    only when the caller sent none, so the retry is the caller's own request and can succeed. On
+    Azure, any 400 or 422 is retried so: the wording of its errors is Azure's, and the field must
+    never turn the caller's working request into an error (it is asked for again on the next call
+    unless the error named it)."""
+    return (getattr(exc, "status_code", None) in (400, 422) and (azure or "stream_options" in str(exc))
             and not isinstance(kwargs.get("stream_options"), dict))
 
 
@@ -442,8 +450,18 @@ def _raw(kwargs: dict) -> bool:
     return isinstance(headers, dict) and any(str(k).lower() == "x-stainless-raw-response" for k in headers)
 
 
+def _azure_kw(azure: dict | None, request: dict | None) -> dict:
+    """Recorder.record's azure_deployment for a call from an Azure client: the client's own deployment
+    when it is fixed (AzureOpenAI(azure_deployment=...) on Chat Completions), else the body's `model`,
+    which is the deployment's name on Azure. {} for any other client."""
+    if azure is None:
+        return {}
+    model = (request or {}).get("model")
+    return {"azure_deployment": azure.get("deployment") or (str(model) if model else "")}
+
+
 def _patch(resource, name: str, provider: str, api: str, recorder: Recorder, agent_id: str | None,
-           location: str | None = None) -> None:
+           location: str | None = None, azure: dict | None = None) -> None:
     original = getattr(resource, name, None)
     if original is None or getattr(original, "_prefixwise", False):
         return
@@ -457,8 +475,10 @@ def _patch(resource, name: str, provider: str, api: str, recorder: Recorder, age
         except Exception:  # noqa: BLE001 - a response we cannot read is simply not recorded
             payload = None
         if payload is not None:
-            recorder.record(provider, _request_body(kwargs), payload, api=api, agent_id=agent_id,
-                            latency_ms=(time.perf_counter() - started) * 1000, vertex_location=location)
+            request = _request_body(kwargs)
+            recorder.record(provider, request, payload, api=api, agent_id=agent_id,
+                            latency_ms=(time.perf_counter() - started) * 1000, vertex_location=location,
+                            **_azure_kw(azure, request))
 
     def tapped(result, call, injected):
         try:
@@ -489,14 +509,15 @@ def _patch(resource, name: str, provider: str, api: str, recorder: Recorder, age
         if kwargs.get("stream") is True and _raw(kwargs):
             return original(*args, **kwargs)  # the caller reads the raw stream: untouched, unrecorded
         if kwargs.get("stream") is True:
-            call = _Call(recorder, provider, api, _request_body(kwargs), agent_id, location)
+            call = _Call(recorder, provider, api, _request_body(kwargs), agent_id, location, azure)
             out, injected = sent(kwargs)
             try:
                 result = original(*args, **out)
             except Exception as exc:
-                if not injected or not _refused_usage(exc, kwargs):
+                if not injected or not _refused_usage(exc, kwargs, azure is not None):
                     raise
-                refused.append(True)
+                if "stream_options" in str(exc):
+                    refused.append(True)
                 out, injected = kwargs, False
                 result = original(*args, **out)
             if inspect.isawaitable(result):
@@ -515,9 +536,10 @@ async def _await_stream(awaitable, kwargs, call, injected, original, args, refus
     try:
         result = await awaitable
     except Exception as exc:
-        if not injected or not _refused_usage(exc, kwargs):
+        if not injected or not _refused_usage(exc, kwargs, call.azure is not None):
             raise
-        refused.append(True)
+        if "stream_options" in str(exc):
+            refused.append(True)
         injected = False
         result = await original(*args, **kwargs)
     return tapped(result, call, injected)
@@ -643,7 +665,7 @@ def _patch_helper(resource) -> None:
 
 
 def _patch_stream_helper(resource, provider: str, recorder: Recorder, agent_id: str | None,
-                         location: str | None = None) -> None:
+                         location: str | None = None, azure: dict | None = None) -> None:
     original = getattr(resource, "stream", None)
     if original is None or getattr(original, "_prefixwise", False):
         return
@@ -653,7 +675,7 @@ def _patch_stream_helper(resource, provider: str, recorder: Recorder, agent_id: 
         manager = original(*args, **kwargs)
         try:
             return _ManagerTap(manager, _Call(recorder, provider, "chat", _request_body({**kwargs, "stream": True}),
-                                              agent_id, location))
+                                              agent_id, location, azure))
         except Exception:  # noqa: BLE001 - not wrapped: the caller gets the SDK's own manager
             return manager
     wrapper._prefixwise = True
@@ -670,6 +692,24 @@ def _vertex_region(client) -> str | None:
     return region if isinstance(region, str) else None
 
 
+def _azure_client(client) -> dict | None:
+    """An Azure client: openai's AzureOpenAI / AsyncAzureOpenAI, anthropic's AnthropicFoundry /
+    AsyncAnthropicFoundry (Claude in Microsoft Foundry), or a plain OpenAI / Anthropic client whose
+    base URL is an Azure resource (Azure OpenAI's v1 API is used with the plain OpenAI client).
+    {"deployment": the client's azure_deployment, or None}; None for any other client."""
+    from .engines import azure_host
+    name = type(client).__name__
+    if name not in ("AzureOpenAI", "AsyncAzureOpenAI", "AnthropicFoundry", "AsyncAnthropicFoundry"):
+        try:
+            base = str(getattr(client, "base_url", "") or "")
+        except Exception:  # noqa: BLE001 - a client we cannot read is not taken for Azure's
+            return None
+        if not azure_host(base):
+            return None
+    deployment = getattr(client, "_azure_deployment", None)
+    return {"deployment": deployment if isinstance(deployment, str) and deployment else None}
+
+
 def wrap(client, *, recorder: Recorder | None = None, agent_id: str | None = None):
     """Record every call the client makes, streamed or not. Returns the same client.
 
@@ -680,6 +720,10 @@ def wrap(client, *, recorder: Recorder | None = None, agent_id: str | None = Non
     `with_raw_response` calls too. Not recorded: with_streaming_response, and a streamed call
     made through with_raw_response. AnthropicVertex / AsyncAnthropicVertex (Claude on Google Cloud)
     the same way, each call priced in the client's region (global, a multi-region, or a region).
+    AzureOpenAI / AsyncAzureOpenAI and AnthropicFoundry / AsyncAnthropicFoundry (and a plain client
+    whose base URL is an Azure resource) the same way, each call priced in the zone
+    PREFIXWISE_AZURE_DEPLOYMENTS declares for its deployment (the client's azure_deployment on Chat
+    Completions, else the call's model).
 
     boto3.client("bedrock-runtime"): converse and invoke_model calls to Claude
     (prefixwise.bedrock)."""
@@ -692,20 +736,24 @@ def wrap(client, *, recorder: Recorder | None = None, agent_id: str | None = Non
         raise TypeError("prefixwise.wrap: expected an Anthropic, OpenAI or Bedrock runtime client, "
                         f"got {type(client).__name__}")
     recorder = recorder or default_recorder()
+    azure = _azure_client(client)
     if module == "anthropic":
         location = _vertex_region(client)
-        _patch(client.messages, "create", "anthropic", "chat", recorder, agent_id, location)
-        _patch_stream_helper(client.messages, "anthropic", recorder, agent_id, location)
+        _patch(client.messages, "create", "anthropic", "chat", recorder, agent_id, location, azure)
+        _patch_stream_helper(client.messages, "anthropic", recorder, agent_id, location, azure)
         beta = getattr(getattr(client, "beta", None), "messages", None)
         if beta is not None:
-            _patch(beta, "create", "anthropic", "chat", recorder, agent_id, location)
-            _patch_stream_helper(beta, "anthropic", recorder, agent_id, location)
+            _patch(beta, "create", "anthropic", "chat", recorder, agent_id, location, azure)
+            _patch_stream_helper(beta, "anthropic", recorder, agent_id, location, azure)
     elif module == "openai":
         for name in ("create", "parse"):
-            _patch(client.chat.completions, name, "openai", "chat", recorder, agent_id)
+            _patch(client.chat.completions, name, "openai", "chat", recorder, agent_id, azure=azure)
         _patch_helper(client.chat.completions)
         if getattr(client, "responses", None) is not None:
+            # AzureOpenAI sends Responses to /openai/responses, whatever its azure_deployment: the body's
+            # model names the deployment there.
             for name in ("create", "parse"):
-                _patch(client.responses, name, "openai", "responses", recorder, agent_id)
+                _patch(client.responses, name, "openai", "responses", recorder, agent_id,
+                       azure=None if azure is None else {"deployment": None})
             _patch_helper(client.responses)
     return client

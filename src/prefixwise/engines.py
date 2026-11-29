@@ -535,7 +535,20 @@ class EngineFleet:
                 "caches": [{"label": label, **x} for label, x in zip(self.labels, snaps)]}
 
 
-CLOUD_HOSTS = ("api.openai.com", "api.anthropic.com", "googleapis.com")  # (and their subdomains)
+# Azure OpenAI and Microsoft Foundry resources: <resource>.openai.azure.com, <resource>.services.ai.azure.com,
+# <resource>.cognitiveservices.azure.com.
+AZURE_HOSTS = ("openai.azure.com", "services.ai.azure.com", "cognitiveservices.azure.com")
+CLOUD_HOSTS = ("api.openai.com", "api.anthropic.com", "googleapis.com", *AZURE_HOSTS)  # (and their subdomains)
+
+
+def azure_host(url: str | None) -> bool:
+    """The URL's host is an Azure OpenAI or Foundry resource (one of AZURE_HOSTS, or a subdomain)."""
+    import urllib.parse
+    try:
+        host = (urllib.parse.urlsplit(url or "").hostname or "").lower().rstrip(".")
+    except ValueError:
+        return False
+    return host in AZURE_HOSTS or host.endswith(tuple("." + h for h in AZURE_HOSTS))
 
 
 def probe_upstream(upstream_url: str, timeout: float = 1.5, api_key: str | None = None) -> dict:
@@ -556,7 +569,7 @@ def probe_upstream(upstream_url: str, timeout: float = 1.5, api_key: str | None 
 
     base = upstream_url.rstrip("/").removesuffix("/v1")
     out: dict = {"engine": None, "version": None, "publishes_events": None, "cache_report": None, "notes": []}
-    host = urllib.parse.urlsplit(base).hostname or ""
+    host = (urllib.parse.urlsplit(base).hostname or "").lower().rstrip(".")
     if host in CLOUD_HOSTS or host.endswith(tuple("." + h for h in CLOUD_HOSTS)):
         return out
     headers = {"Authorization": f"Bearer {api_key}"} if api_key else {}

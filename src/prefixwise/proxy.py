@@ -70,7 +70,8 @@ from .fingerprint import Fingerprinter, cache_markers, without_cache_markers
 from .fixes import apply_fixes, auto_breakpoints, cache_key_for, parse_fixes
 from . import api
 from .pricing import PriceTable, breakdown, cache_reported, completion_tokens_of, normalize_usage  # noqa: F401 (re-exported)
-from .pricing import vertex_location
+from .pricing import AZURE_SETTING, azure_declared, parse_azure_deployments, vertex_location
+from .engines import azure_host
 from .ledger import Ledger, LedgerEntry
 from .collector import (Collector, LANE_THREADS, MAX_SESSIONS, _CONVERSATION, _Lane,  # noqa: F401 (re-exported)
                         _SessionMap, _best_parent, _identity)
@@ -719,7 +720,7 @@ class PrefixwiseProxy:
                  prices: str | None = None, engine: str | None = None, kv_events: str | None = None,
                  upstreams: dict[str, str] | None = None, full_attention: bool | None = None,
                  otel: bool | str | None = None, collector_url: str | None = None,
-                 collector_token: str | None = None):
+                 collector_token: str | None = None, azure_deployments: str | None = None):
         # The control plane (prefixwise.collector): classification, pricing, the ledger and all
         # conversation state. In this process the edge below calls it directly; with a collector
         # elsewhere (PREFIXWISE_COLLECTOR), records are sent to it and this process keeps no ledger.
@@ -794,6 +795,11 @@ class PrefixwiseProxy:
         self.pass_headers = {h.strip().lower() for h in os.environ.get("PREFIXWISE_PASS_HEADERS", "").split(",")
                              if h.strip() and not h.strip().lower().startswith("x-prefixwise-")
                              and h.strip().lower() not in NEVER_PASSED}
+        # Azure deployments' types (Global, or a Data Zone), which set their price and which no request
+        # or response carries: PREFIXWISE_AZURE_DEPLOYMENTS (or azure_deployments; "" for none). A
+        # malformed value is refused here, at start.
+        self.azure_deployments = parse_azure_deployments(
+            azure_deployments if azure_deployments is not None else os.environ.get(AZURE_SETTING))
         self.mock = mock if mock is not None else (
             not (self.upstream_url or self.upstreams) or os.environ.get("PREFIXWISE_MOCK_UPSTREAM") == "1")
         if not self.mock:  # a bad upstream would otherwise fail on every request, with a bare 500
@@ -948,11 +954,12 @@ class PrefixwiseProxy:
         events.start()
 
     def _engine_auth(self) -> dict:
-        """The engine endpoints' Authorization: the proxy's key, never on a Google upstream (an engine
-        named for a Google URL is a mistake, and the key is not Google's)."""
-        host = (urllib.parse.urlsplit(self._engine_base() or "").hostname or "").lower()
-        google = host == "googleapis.com" or host.endswith(".googleapis.com")
-        return {"Authorization": f"Bearer {self.api_key}"} if self.api_key and not google else {}
+        """The engine endpoints' Authorization: the proxy's key, never on a Google or Azure upstream (an
+        engine named for such a URL is a mistake, and the key is not theirs)."""
+        base = self._engine_base() or ""
+        host = (urllib.parse.urlsplit(base).hostname or "").lower().rstrip(".")
+        cloud = host == "googleapis.com" or host.endswith(".googleapis.com") or azure_host(base)
+        return {"Authorization": f"Bearer {self.api_key}"} if self.api_key and not cloud else {}
 
     def _discover_vllm(self) -> None:
         """--kv-events auto: every data-parallel rank's KV-event endpoint, from vLLM's
@@ -1281,7 +1288,7 @@ class PrefixwiseProxy:
             if inject("prompt_cache_key", cache_key_for(session_id, self.fingerprinter.hmac_key)):
                 fixes_applied = [*fixes_applied, "cache_key"]
         # Caches are per model and per workspace (credentials), so both are in the prefix key.
-        credential = hashlib.sha256((headers.get("x-api-key") or headers.get("authorization")
+        credential = hashlib.sha256((headers.get("x-api-key") or headers.get("api-key") or headers.get("authorization")
                                      or self.api_key or "").encode()).hexdigest()[:12]
         hmac_key = self.fingerprinter.hmac_key
         facts = body_facts(provider, judged, model=str(body.get("model", "")), credential=credential,
@@ -1562,6 +1569,7 @@ class PrefixwiseProxy:
             status=status, error=error, usage=usage,
             response_model=(model if fallback else str(payload["model"]) if payload.get("model") else None),
             vertex_location=ctx.get("vertex_location"),
+            azure_zone=ctx.get("azure_zone"), azure_model=ctx.get("azure_model"),
             fallback_from=ctx["model"] if fallback is not None else None,
             thread_start_unseen=thread.get("kind") == "continue" and not thread.get("seen"),
             response_id=payload.get("id"), native_reason=native_reason_from(payload) if payload else None,
@@ -1659,15 +1667,42 @@ class PrefixwiseProxy:
 
     # -- non-streaming ---------------------------------------------------------------
 
+    def azure_pricing(self, deployment) -> dict:
+        """{"azure_zone", "azure_model"} for an Azure deployment as PREFIXWISE_AZURE_DEPLOYMENTS
+        declares it (its `*` entry for one not named), or {} when undeclared: then it is priced at
+        the Global rate, as any request whose endpoint is not known."""
+        declared = azure_declared(self.azure_deployments, deployment)
+        if declared is None:
+            return {}
+        zone, model = declared
+        return {"azure_zone": zone, "azure_model": model}
+
     def prepare_route(self, provider: str, body: dict, headers: dict[str, str] | None = None,
-                      api: str = "chat", google: dict | None = None) -> dict:
-        """prepare_safely(), for a request that came by one of Google Cloud's paths too (`google_route`).
+                      api: str = "chat", google: dict | None = None, azure: dict | None = None) -> dict:
+        """prepare_safely(), for a request that came by one of Google Cloud's paths (`google_route`) or
+        Azure's (`azure_route`), or to an Azure upstream, too.
 
         Vertex AI's rawPredict names the model and the location in its URL, not in the body: the
         request is judged and recorded with that model (as the client named it) and priced in that
         location, and forwarded as received, its own `model` and `stream` fields (or their absence)
         included, to the same path. A request to Anthropic's own endpoint on Google Cloud
-        (claude.googleapis.com) is the Claude API's: handled as any /v1/messages request, sent to its path."""
+        (claude.googleapis.com) is the Claude API's: handled as any /v1/messages request, sent to its path.
+
+        Azure: forwarded as received (nothing added, no fix: Azure refuses fields some of its models
+        do not take, prompt_cache_options among them), to the same path, and priced in the zone its
+        deployment is declared in. The deployment is the URL's on /openai/deployments/<name>/..., which
+        also stands for the model when the body names none; elsewhere it is the body's `model`."""
+        if google is None and azure is None and self._azure_upstream(provider):
+            azure = {"kind": "azure", "path": None, "deployment": None}  # the client's own path, to an Azure host
+        if azure is not None:
+            deployment = azure.get("deployment")
+            judged = {**body, "model": deployment} if deployment and not body.get("model") else body
+            ctx = self.prepare_safely(provider, judged, headers, api=api, as_received=True)
+            if judged is not body and "model" not in body:
+                ctx["forward_body"].pop("model", None)
+            ctx.update(self.azure_pricing(deployment or body.get("model")))
+            ctx["route"] = azure
+            return ctx
         if google is None:
             return self.prepare_safely(provider, body, headers, api=api)
         vertex = google["kind"] == "vertex"
@@ -1681,27 +1716,28 @@ class PrefixwiseProxy:
                 else:
                     forward.pop(key, None)
             ctx["vertex_location"] = vertex_location(google["location"])
-        ctx["google"] = google
+        ctx["google"] = ctx["route"] = google
         return ctx
 
     def handle(self, provider: str, body: dict, headers: dict[str, str] | None = None,
-               api: str = "chat", google: dict | None = None) -> tuple[dict, LedgerEntry | None]:
+               api: str = "chat", google: dict | None = None,
+               azure: dict | None = None) -> tuple[dict, LedgerEntry | None]:
         """Classify, forward, and record one non-streaming request.
 
         Returns (result, entry). result["status"] and result["response"]
         are the upstream status and payload, returned to the client
         unchanged. On an upstream error nothing is classified or
-        recorded (no usage to score) and entry is None. google: the request
-        came by a Google Cloud path (`google_route`).
+        recorded (no usage to score) and entry is None. google, azure: the request
+        came by a Google Cloud path (`google_route`) or an Azure one (`azure_route`).
         """
-        ctx = self.prepare_route(provider, body, headers, api=api, google=google)
+        ctx = self.prepare_route(provider, body, headers, api=api, google=google, azure=azure)
         if ctx["stream"]:
             self.response_started(ctx)  # not sent at all: nothing in flight
             return {"request_id": ctx["request_id"], "status": 400, "cause": None,
                     "response": _error(400, "use handle_stream for stream=true")}, None
         self._upstream.headers = {}
         sent = time.perf_counter()
-        route = {"route": ctx["google"]} if ctx.get("google") else {}  # (only when there is one)
+        route = {"route": ctx["route"]} if ctx.get("route") else {}  # (only when there is one)
         status, payload = self._forward(provider, ctx["forward_body"], ctx["request_id"],
                                         ctx["upstream_session_id"] or ctx["session_id"],
                                         ctx["headers"], api=api, **route)
@@ -1803,10 +1839,11 @@ class PrefixwiseProxy:
                 "usage": {"prompt_tokens": 2000, "completion_tokens": 1, "total_tokens": 2001,
                           "prompt_tokens_details": {"cached_tokens": cached}}}
 
-    def _passed(self, client_headers: dict, provider: str, google: bool = False) -> dict:
+    def _passed(self, client_headers: dict, provider: str, google: bool = False, azure_key: bool = False) -> dict:
         """The client's headers that go upstream: the client's own credentials, versions, session and
         routing keys, trace context (PASSTHROUGH_HEADERS, PASSTHROUGH_PREFIXES, PREFIXWISE_PASS_HEADERS),
-        and, to a self-hosted engine only, what a router hashes when there is no routing key."""
+        and, to a self-hosted engine only, what a router hashes when there is no routing key. The
+        client's `api-key` (Azure's key header) goes to an Azure host only (azure_key), never elsewhere."""
         extra = self.pass_headers
         engine = self.engine_for(provider) is not None
         passed = {k: v for k, v in client_headers.items()
@@ -1814,6 +1851,10 @@ class PrefixwiseProxy:
                       or (engine and k in ENGINE_ONLY_HEADERS) or (google and k.startswith("x-goog-")))}
         if google:  # Google authenticates the client's Google token: an Anthropic key never goes there
             passed.pop("x-api-key", None)
+        if azure_key and "api-key" in client_headers:
+            passed["api-key"] = client_headers["api-key"]
+        else:  # an Azure key is for Azure: not for any other upstream, even when PREFIXWISE_PASS_HEADERS names it
+            passed.pop("api-key", None)
         return passed
 
     def _upstream_request(self, provider: str, body: dict, request_id: str, session_id: str,
@@ -1821,22 +1862,27 @@ class PrefixwiseProxy:
                           route: dict | None = None) -> urllib.request.Request:
         # Google Cloud takes the client's own Google token (Authorization), never an Anthropic key,
         # and the client's x-goog-* headers (a quota project, for one) with it.
-        google = route is not None or self._google_upstream(provider)
-        headers = self._passed(client_headers, provider, google)
+        kind = (route or {}).get("kind")
+        google = kind in ("vertex", "managed") or self._google_upstream(provider)
+        # Azure takes the client's own key (api-key, x-api-key) or Entra token (Authorization), never
+        # the proxy's: on an Azure path, and to an Azure host by any path.
+        azure_up = self._azure_upstream(provider)
+        azure = kind == "azure" or azure_up
+        headers = self._passed(client_headers, provider, google, azure_key=azure_up)
         # No x-session-id of Prefixwise's own: a router with session affinity routes on it, and a
         # value Prefixwise invented ("default" for traffic with no session) would put every session
         # on one key. The client's own, if it sent one, is in PASSTHROUGH_HEADERS.
         headers.update({"content-type": "application/json", "x-request-id": request_id})
         if provider == "anthropic":
-            if self.api_key and not google:
+            if self.api_key and not google and not azure:
                 headers["x-api-key"] = self.api_key
                 headers.pop("authorization", None)
-            if route is None or route["kind"] != "vertex":  # Vertex AI's version is in the body
+            if kind != "vertex":  # Vertex AI's version is in the body
                 headers.setdefault("anthropic-version", ANTHROPIC_VERSION)
-        elif self.api_key and not google:
+        elif self.api_key and not google and not azure:
             headers["authorization"] = f"Bearer {self.api_key}"
-        path = (route["path"] if route is not None else "/v1/messages" if provider == "anthropic"
-                else "/v1/responses" if api == "responses" else "/v1/chat/completions")
+        path = ((route or {}).get("path") or ("/v1/messages" if provider == "anthropic"
+                                              else "/v1/responses" if api == "responses" else "/v1/chat/completions"))
         query = client_headers.get(QUERY_KEY)
         if query:  # e.g. Anthropic SDK's ?beta=true: forwarded as the client sent it
             path += "?" + query
@@ -1849,6 +1895,14 @@ class PrefixwiseProxy:
         key = "anthropic" if provider == "anthropic" else "openai"
         host = (urllib.parse.urlsplit(self.upstreams.get(key, self.upstream_url) or "").hostname or "").lower()
         return host == "googleapis.com" or host.endswith(".googleapis.com")
+
+    def _azure_upstream(self, provider: str) -> bool:
+        """This provider's upstream is an Azure OpenAI or Foundry resource (*.openai.azure.com,
+        *.services.ai.azure.com, *.cognitiveservices.azure.com): it takes the client's own key or
+        Entra token, so Prefixwise's own key is never put in its place, and requests to it are
+        forwarded as received."""
+        key = "anthropic" if provider == "anthropic" else "openai"
+        return azure_host(self.upstreams.get(key, self.upstream_url))
 
     def _span_upstream(self, ctx: dict) -> str | None:
         """The upstream base URL a request went to, for span attributes; None in mock mode."""
@@ -1893,13 +1947,17 @@ class PrefixwiseProxy:
                 404, f"{raw_path} is not available in mock mode (no upstream)")).encode()
         on_google = _GOOGLE_PROJECT_PATH.match(raw_path) is not None  # a Google Cloud path (count-tokens, ...)
         vertex = on_google and "/publishers/" in raw_path.partition("?")[0]
-        anthropic = raw_path.startswith("/v1/messages") or "anthropic-version" in client_headers \
+        on_azure = raw_path.startswith(_AZURE_PREFIXES)  # an Azure path (count_tokens, embeddings, ...)
+        anthropic = raw_path.startswith(("/v1/messages", "/anthropic/")) or "anthropic-version" in client_headers \
             or "x-api-key" in client_headers or on_google
-        google = on_google or self._google_upstream("anthropic" if anthropic else "openai")
-        headers = self._passed(client_headers, "anthropic" if anthropic else "openai", google)
+        provider = "anthropic" if anthropic else "openai"
+        google = on_google or self._google_upstream(provider)
+        azure_up = self._azure_upstream(provider)
+        azure = on_azure or azure_up
+        headers = self._passed(client_headers, provider, google, azure_key=azure_up)
         if body:
             headers["content-type"] = client_headers.get("content-type", "application/json")
-        if self.api_key and not google:
+        if self.api_key and not google and not azure:
             if anthropic:
                 headers["x-api-key"] = self.api_key
                 headers.pop("authorization", None)
@@ -1950,6 +2008,17 @@ class PrefixwiseProxy:
             ctx["facts"] = facts
         # fields Prefixwise added that the error names go in the same pass: there is one resend
         rejected = [f for f in injected if any(name in text for name in (f, *_INNER_KEYS.get(f, ())))]
+        # Azure: the one field added there is stream_options (usage on a Chat Completions stream). Any
+        # 400 or 422 to such a request is answered by sending it again as the client sent it, whether or
+        # not the error names the field (its wording is Azure's): the field must never turn the client's
+        # working request into an error. It counts toward dropping the field only when named.
+        unnamed = [f for f in injected if f not in rejected and (ctx.get("route") or {}).get("kind") == "azure"]
+        for field in unnamed:
+            original = injected.pop(field)
+            if original is _MISSING:
+                ctx["forward_body"].pop(field, None)
+            else:
+                ctx["forward_body"][field] = original
         for field in rejected:
             original = injected.pop(field)
             if original is _MISSING:
@@ -1972,7 +2041,7 @@ class PrefixwiseProxy:
                 if ctx.get("facts") is not None:  # the record says what was sent: no key (or the client's)
                     key = ctx["forward_body"].get("prompt_cache_key")
                     ctx["facts"].cache_key = cache_key_digest(key, self.fingerprinter.hmac_key)
-        return undone or bool(rejected)
+        return undone or bool(rejected) or bool(unnamed)
 
     def _markers_were_refused(self, ctx: dict) -> None:
         """The resend without the placed markers went through, so the markers were what the upstream
@@ -2003,7 +2072,8 @@ class PrefixwiseProxy:
         """Send to the upstream. Returns (status, payload); never raises
         for upstream errors, so the client gets the upstream's own error."""
         if self.mock:
-            model = (route or {}).get("model") or body.get("model", "unknown")  # Vertex AI: in the URL
+            # Vertex AI: in the URL; an Azure deployment path: the body's, else the deployment
+            model = (route or {}).get("model") or body.get("model") or (route or {}).get("deployment") or "unknown"
             return 200, self._mock_payload(provider, str(model),
                                            request_id, session_id, api, has_cache_breakpoint(body), body)
         req = self._upstream_request(provider, body, request_id, session_id, client_headers, api, route)
@@ -2050,7 +2120,7 @@ class PrefixwiseProxy:
         for attempt in (1, 2):
             req = self._upstream_request(provider, ctx["forward_body"], ctx["request_id"],
                                          ctx["upstream_session_id"] or ctx["session_id"],
-                                         ctx["headers"], api, ctx.get("google"))
+                                         ctx["headers"], api, ctx.get("route"))
             try:
                 resp = urllib.request.urlopen(req, timeout=UPSTREAM_TIMEOUT)
                 ctx["upstream_headers"] = relay_headers(resp.headers)
@@ -2269,6 +2339,33 @@ def google_route(path: str) -> dict | None:
     if _GOOGLE_MANAGED_PATH.fullmatch(path):
         return {"kind": "managed", "path": path}
     return None
+
+
+# Azure's paths, as a client pointed at the proxy sends them (its base URL the proxy's, in place of
+# https://<resource>.openai.azure.com or https://<resource>.services.ai.azure.com). Azure OpenAI's v1 API
+# (/openai/v1/...), its deployment path (/openai/deployments/<deployment>/chat/completions?api-version=...),
+# the Responses path the openai SDK's AzureOpenAI client sends (/openai/responses?api-version=...), and
+# Claude in Microsoft Foundry (/anthropic/v1/messages). Each is forwarded to the same path on the
+# upstream, its query string with it.
+_AZURE_PREFIXES = ("/openai/", "/anthropic/")
+_AZURE_PATHS = {"/openai/v1/chat/completions": ("openai", "chat"), "/openai/v1/responses": ("openai", "responses"),
+                "/openai/responses": ("openai", "responses"), "/anthropic/v1/messages": ("anthropic", "chat")}
+_AZURE_DEPLOYMENT_PATH = re.compile(r"/openai/deployments/(?P<deployment>[^/]+)/chat/completions")
+
+
+def azure_route(path: str) -> dict | None:
+    """The Azure path a request came by (its query string removed), or None: {"kind": "azure", "path",
+    "provider" ("openai" or "anthropic"), "api" ("chat" or "responses"), "deployment"}. The deployment
+    is the URL's on the deployment path, and None elsewhere (the body's `model` names it there).
+    count_tokens and Azure's other paths are not messages, and pass through."""
+    known = _AZURE_PATHS.get(path)
+    deployment = None
+    if known is None:
+        m = _AZURE_DEPLOYMENT_PATH.fullmatch(path)
+        if not m:
+            return None
+        known, deployment = ("openai", "chat"), urllib.parse.unquote(m.group("deployment"))
+    return {"kind": "azure", "path": path, "provider": known[0], "api": known[1], "deployment": deployment}
 
 
 def route(raw_path: str) -> tuple[str, str]:
@@ -2549,7 +2646,8 @@ def make_handler(proxy: PrefixwiseProxy):
             if proxy.collect_only and path != "/tasks":
                 return self._json(404, _error(404, "this is a collector (prefixwise collect): it has no upstream; "
                                                   "point clients at an edge (prefixwise serve)"))
-            if path not in CLASSIFIED_PATHS and path != "/tasks" and google_route(path) is None:
+            if (path not in CLASSIFIED_PATHS and path != "/tasks" and google_route(path) is None
+                    and azure_route(path) is None):
                 # Not analysed (count_tokens, files, batches, ...): forwarded unchanged.
                 return self._passthrough("POST")
             if not self._authorized():
@@ -2583,13 +2681,16 @@ def make_handler(proxy: PrefixwiseProxy):
             if path == "/tasks":
                 return self._task(body)
             google = google_route(path)  # Google Cloud's paths carry Anthropic's Messages API
+            azure = azure_route(path)  # Azure's carry OpenAI's APIs and Anthropic's Messages API
             provider = "anthropic" if path == "/v1/messages" or google is not None else "openai"
             api = "responses" if path == "/v1/responses" else "chat"
+            if azure is not None:
+                provider, api = azure["provider"], azure["api"]
             # Vertex AI streams by its path (streamRawPredict), not by the body
             vertex = google is not None and google["kind"] == "vertex"
             if google["stream"] if vertex else body.get("stream"):
-                return self._stream(provider, body, api, google)
-            result, _ = proxy.handle(provider, body, self._client_headers(), api=api, google=google)
+                return self._stream(provider, body, api, google, azure)
+            result, _ = proxy.handle(provider, body, self._client_headers(), api=api, google=google, azure=azure)
             # The client gets the upstream response unchanged; Prefixwise's
             # verdict rides in headers so drop-in clients are unaffected.
             extra = {**result.get("upstream_headers", {}), "X-Prefixwise-Request-Id": result["request_id"]}
@@ -2613,8 +2714,9 @@ def make_handler(proxy: PrefixwiseProxy):
             proxy.ledger.set_task_outcome(task_id, success)
             return self._json(200, {"ok": True, "task_id": task_id, "success": success})
 
-        def _stream(self, provider: str, body: dict, api: str = "chat", google: dict | None = None):
-            ctx = proxy.prepare_route(provider, body, self._client_headers(), api=api, google=google)
+        def _stream(self, provider: str, body: dict, api: str = "chat", google: dict | None = None,
+                    azure: dict | None = None):
+            ctx = proxy.prepare_route(provider, body, self._client_headers(), api=api, google=google, azure=azure)
             try:
                 return self._stream_ctx(ctx, provider, api)
             finally:  # whatever happened (cut-off upstream, client gone), it is not in flight now

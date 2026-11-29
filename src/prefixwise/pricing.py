@@ -245,8 +245,10 @@ class PriceTable:
     def rates_for(self, model: str, today: date | None = None) -> dict | None:
         """Rates for a model id (see `resolve`); None when unknown. On an Amazon Bedrock Claude id, a
         row's `regional_premium` (a regional or geographic endpoint) or `govcloud_premium` (GovCloud)
-        multiplies every rate, and on a Google Cloud id that names a multi-region or regional location
-        (`vertex_endpoint`), its `vertex_premium`; unless the id is an older version priced at a newer
+        multiplies every rate, on a Google Cloud id that names a multi-region or regional location
+        (`vertex_endpoint`), its `vertex_premium`, and on an Azure id that names a Data Zone
+        (`azure_endpoint`: azure/us/..., azure/eu/..., azure/apac/...), that zone's factor in its
+        `azure_premium` (none: the row's rate); unless the id is an older version priced at a newer
         row (see `bedrock_endpoint`)."""
         key, rates, _ = self.resolve(model, today)
         if not rates:
@@ -256,6 +258,9 @@ class PriceTable:
                    rates.get("regional_premium") if where == "regional" else None)
         if where is None and vertex_endpoint(model) in ("multi_region", "regional"):
             premium = rates.get("vertex_premium")
+        if where is None and azure_endpoint(model) in AZURE_DATA_ZONES:
+            factors = rates.get("azure_premium")
+            premium = factors.get(azure_endpoint(model)) if isinstance(factors, dict) else None
         if premium and not _older_than_row(model, key):
             return _scaled(rates, float(premium))
         return rates
@@ -471,14 +476,86 @@ def vertex_endpoint(model: str) -> str | None:
     return "global" if loc == "global" else "multi_region" if loc in _VERTEX_MULTI_REGIONS else "regional"
 
 
-def priced_as(asked: str | None, answered: str | None, location: str | None = None) -> str | None:
+# Azure (Azure OpenAI, and Claude in Microsoft Foundry): a deployment's type (Global, or a Data Zone)
+# is chosen when it is created and is in no request or response, so it is declared
+# (PREFIXWISE_AZURE_DEPLOYMENTS). The id an Azure request is priced by names the zone:
+# azure/<zone>/<model id>.
+AZURE_ZONES = ("global", "us", "eu", "apac")
+AZURE_DATA_ZONES = ("us", "eu", "apac")
+AZURE_SETTING = "PREFIXWISE_AZURE_DEPLOYMENTS"
+_AZURE_ID = re.compile(r"azure/(?P<zone>global|us|eu|apac)/[^/]+")
+
+
+def azure_zone(value) -> str | None:
+    """An Azure deployment zone as declared (global, us, eu, apac), lowercased; None for anything else."""
+    if not isinstance(value, str):
+        return None
+    value = value.strip().lower()
+    return value if value in AZURE_ZONES else None
+
+
+def azure_endpoint(model: str) -> str | None:
+    """The Azure zone a price id names (azure/<zone>/<model id>, see `priced_as`): "global", "us",
+    "eu" or "apac"; None for any other id. A row's `azure_premium` holds each Data Zone's factor off
+    the Global rate (prices.json's azure_premium_note)."""
+    m = _AZURE_ID.fullmatch(model or "")
+    return m.group("zone") if m else None
+
+
+def parse_azure_deployments(text: str | None, name: str = AZURE_SETTING) -> dict[str, tuple[str, str | None]]:
+    """PREFIXWISE_AZURE_DEPLOYMENTS: a comma-separated list of `<deployment>=<zone>` or
+    `<deployment>=<model>@<zone>`, the zone one of global, us, eu, apac; `*` as the deployment sets
+    the zone (and model) of every deployment not named. <model> is the model behind the deployment,
+    priced when the model the response names is not in the price table. Returns {deployment:
+    (zone, model or None)}; ValueError, naming the entry, for anything else."""
+    out: dict[str, tuple[str, str | None]] = {}
+    for entry in (text or "").split(","):
+        entry = entry.strip()
+        if not entry:
+            continue
+        deployment, eq, value = entry.partition("=")
+        deployment = deployment.strip()
+        model, at, zone_text = value.strip().rpartition("@")
+        model = model.strip() if at else None
+        zone = azure_zone(zone_text)
+        if (not eq or not deployment or zone is None or (at and not model)
+                or any(c.isspace() or c in "/@=" for c in deployment + (model or ""))):
+            raise ValueError(f"{name}: {entry!r} is not <deployment>=<zone> or <deployment>=<model>@<zone> "
+                             f"(zone: {', '.join(AZURE_ZONES)}; * for every deployment not named)")
+        if deployment in out:
+            raise ValueError(f"{name}: deployment {deployment!r} is named twice")
+        out[deployment] = (zone, model)
+    return out
+
+
+def azure_declared(deployments: dict, deployment: str | None) -> tuple[str, str | None] | None:
+    """(zone, model or None) a deployment is declared with (the `*` entry for one not named), or None:
+    undeclared, and priced at the Global rate."""
+    if deployment is not None and str(deployment) in deployments:
+        return deployments[str(deployment)]
+    return deployments.get("*")
+
+
+def priced_as(asked: str | None, answered: str | None, location: str | None = None, *,
+              azure_zone_of: str | None = None, azure_model: str | None = None,
+              prices: "PriceTable | None" = None) -> str | None:
     """The id to price a request by. The model that answered, as the provider names it, since a
     gateway's fallback can answer with another model; but on Bedrock the answer names the model
     only (claude-sonnet-4-5-20250929), and the price depends on the endpoint that was called. So a
     Bedrock request is priced as the answering model on the requested endpoint. On Google Cloud no
     id names the endpoint: `location` is the one the request was sent to (from its URL, or the
     client's region), and a Claude model is priced as Google's resource name for it there
-    (locations/<location>/publishers/anthropic/models/<model id>)."""
+    (locations/<location>/publishers/anthropic/models/<model id>). On Azure nothing names it
+    either: `azure_zone_of` is the zone the request's deployment was declared in, and the request is
+    priced as azure/<zone>/<model id>. `azure_model`, the model declared behind that deployment,
+    is priced instead when `prices` has no rate for the model the response names (or the request,
+    when the response names none)."""
+    zone = azure_zone(azure_zone_of)
+    if zone is not None:
+        model = answered or asked
+        if azure_model and (not model or (prices is not None and prices.rates_for(f"azure/{zone}/{model}") is None)):
+            model = azure_model
+        return f"azure/{zone}/{model}" if model else None
     location = vertex_location(location)
     if location is not None:
         model = answered or asked
@@ -532,6 +609,13 @@ def _validate(name: str, rates: object, path: str) -> None:
         premium = rates.get(field_name)
         if premium is not None and (isinstance(premium, bool) or not isinstance(premium, (int, float)) or premium < 1):
             raise ValueError(f"{path}: {name}.{field_name} must be a number of at least 1")
+    zones = rates.get("azure_premium")
+    if zones is not None and (not isinstance(zones, dict) or any(
+            zone not in AZURE_DATA_ZONES or (factor is not None and (isinstance(factor, bool)
+                                                                  or not isinstance(factor, (int, float)) or factor < 1))
+            for zone, factor in zones.items())):
+        raise ValueError(f"{path}: {name}.azure_premium must be null or an object of zone factors, each a number "
+                         f"of at least 1 or null (zones: {', '.join(AZURE_DATA_ZONES)})")
     since = rates.get("priced_since")
     if since is not None:
         try:
