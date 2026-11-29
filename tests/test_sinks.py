@@ -165,6 +165,18 @@ def test_a_clickhouse_row_leaves_out_each_later_column_while_it_is_empty():
     assert row["legit"] is None and row["task_id"] is None and row["recorded_at"] == 1.0
     full_row = ClickHouseSink.row(full, 1.0)
     assert {k: full_row[k] for k in LATER} == SET
+    # A zero is a value, not an empty column: 0, 0.0, False and "" are sent (False as 0, like every boolean)
+    zeros = {"cost_cache_read": 0.0, "cost_input": 0.0, "cost_cache_write": 0.0, "cost_output": 0.0,
+             "lifetime_evidence": False, "cache_age_seconds": 0.0, "missed_tokens": 0, "missed_cost": 0.0,
+             "priced_model": ""}
+    zero = entry("zero")
+    for k, v in zeros.items():
+        setattr(zero, k, v)
+    zero_row = ClickHouseSink.row(zero, 1.0)
+    assert set(LATER) <= set(zero_row)
+    assert {k: zero_row[k] for k in LATER} == zeros
+    assert zero_row["lifetime_evidence"] == 0 and type(zero_row["lifetime_evidence"]) is int
+    assert type(zero_row["cost_cache_read"]) is float and type(zero_row["missed_tokens"]) is int
 
 
 def test_the_clickhouse_body_leaves_them_out_of_a_plain_row_and_keeps_a_set_missed_cost():
@@ -204,6 +216,8 @@ def test_a_real_clickhouse_table_without_schema_9s_columns_takes_a_plain_row():
     the DDL before schema 9, with input_format_skip_unknown_fields off, takes the body the sink sends for a row
     that has none of schema 9's values, and one with every column of the DDL stores NULL for what the row left
     out. A row with a value for a column the table lacks is still refused (code 117), with its batch."""
+    # chdb is not in the `dev` extra, so CI skips this test. To run it: `pip install chdb`, then
+    # `python -m pytest -q tests/test_sinks.py -k real_clickhouse`.
     pytest.importorskip("chdb")
     from chdb import session
     s = session.Session()

@@ -142,9 +142,10 @@ CREATE TABLE prefixwise.entries (
 ) ENGINE = MergeTree ORDER BY (model, recorded_at);
 ```
 
-**Older tables.** The first version of this statement (schema 6) ended at `unread_write_cost`. Every column it had
-is sent on every row, null when empty. The columns added since are sent to ClickHouse only on a row that has a
-value for them (a row without one has no key, and a table that has the column stores NULL there, its default):
+**Older tables.** Every column of the first version of this statement (schema 6) is sent on every row, null when
+empty. The columns added since are sent to ClickHouse only on a row that has a value for them. A row without one
+has no key, and a table that has the column stores NULL there, its default (as in the statements above; a column
+you gave a DEFAULT gets that default):
 
 | column | schema | rows that have a value |
 |---|---|---|
@@ -175,7 +176,9 @@ ALTER TABLE prefixwise.entries
 ```
 
 The JSONL sink writes every key on every line, null when empty, except `priced_model`, which is written only
-with a value.
+with a value. A sink of your own (a `LedgerSink` passed to `Ledger.add_sink`) still receives every field of the
+entry, the later columns included as None when empty, so if it inserts into a table it must handle the newer
+columns itself: add them to the table, or leave them out of its rows while they are None.
 
 `cause` is null on a failure row (`status` >= 400 or `error` set); booleans arrive as 0/1. A sink receives rows
 from the moment it is configured; earlier rows are in the ledger (`prefixwise export`). A ClickHouse error that
