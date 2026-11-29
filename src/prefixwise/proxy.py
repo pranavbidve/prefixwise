@@ -70,6 +70,7 @@ from .fingerprint import Fingerprinter, cache_markers, without_cache_markers
 from .fixes import apply_fixes, auto_breakpoints, cache_key_for, parse_fixes
 from . import api
 from .pricing import PriceTable, breakdown, cache_reported, completion_tokens_of, normalize_usage  # noqa: F401 (re-exported)
+from .pricing import vertex_location
 from .ledger import Ledger, LedgerEntry
 from .collector import (Collector, LANE_THREADS, MAX_SESSIONS, _CONVERSATION, _Lane,  # noqa: F401 (re-exported)
                         _SessionMap, _best_parent, _identity)
@@ -1098,22 +1099,25 @@ class PrefixwiseProxy:
     # -- shared request path ---------------------------------------------------------
 
     def prepare(self, provider: str, body: dict, headers: dict[str, str] | None = None,
-                api: str = "chat") -> dict:
+                api: str = "chat", as_received: bool = False) -> dict:
         """Read identity, strip Prefixwise fields, chain diagnostics.
 
         Returns a context dict for forward/finalize. body itself is not
         mutated; ctx["forward_body"] is what the upstream receives.
+        as_received: nothing is added to the request and no fix applies (Google Cloud's rawPredict,
+        whose API is Google's: only Prefixwise's own fields are removed).
         """
         issued: list = []  # engine-join tokens taken while preparing: released if preparing fails
         try:
-            return self._prepare(provider, body, headers, api, issued)
+            return self._prepare(provider, body, headers, api, issued, as_received)
         except Exception:
             if self.engine_events is not None:
                 for token in issued:
                     self.engine_events.discard(token)
             raise
 
-    def _prepare(self, provider: str, body: dict, headers: dict[str, str] | None, api: str, issued: list) -> dict:
+    def _prepare(self, provider: str, body: dict, headers: dict[str, str] | None, api: str, issued: list,
+                 as_received: bool = False) -> dict:
         t0 = time.perf_counter()  # Prefixwise's own time starts here: reading the request is its work too
         headers = {k.lower(): v for k, v in (headers or {}).items()}
         for h in ("x-prefixwise-session-id", "x-prefixwise-agent-id", "x-prefixwise-task-id"):
@@ -1163,7 +1167,7 @@ class PrefixwiseProxy:
         thread = thread_of(provider, body)
 
         def inject(field: str, value) -> bool:
-            if thread is not None or (provider, field) in self.rejected_fields:
+            if thread is not None or as_received or (provider, field) in self.rejected_fields:
                 return False
             injected.setdefault(field, forward_body.get(field, _MISSING))
             forward_body[field] = value
@@ -1213,7 +1217,8 @@ class PrefixwiseProxy:
         # Responses API only (it does not exist on /v1/chat/completions). A
         # client that sets its own comparison id keeps it.
         # (No fix on a thread request, for the reasons above.)
-        forward_body, fixes_applied = (forward_body, []) if thread is not None else apply_fixes(forward_body, self.fixes)
+        forward_body, fixes_applied = ((forward_body, []) if thread is not None or as_received
+                                       else apply_fixes(forward_body, self.fixes))
         compaction = bool(body.get("prefixwise_compaction_event", False)) \
             or headers.get("x-prefixwise-compaction-event") in ("1", "true")
         lane = (session_id, _storable(str(body.get("model", "unknown"))))  # as the collector keys it
@@ -1281,7 +1286,7 @@ class PrefixwiseProxy:
         # Anthropic's own cache only: a self-hosted engine caches prefixes by itself and may refuse the
         # field (and the in-process middleware has no resend to fall back on).
         if ("auto_breakpoints" in self.fixes and provider == "anthropic" and facts.prefix_key_masked
-                and thread is None and self.engine_for(provider) is None
+                and thread is None and not as_received and self.engine_for(provider) is None
                 and (provider, "auto_breakpoints") not in self.rejected_fields):
             # A write pays only when read: place markers only when this edge saw the same tools and
             # system prompt (this session's previous turn, or another session's) within the cache TTL.
@@ -1383,7 +1388,7 @@ class PrefixwiseProxy:
         return full, {"kind": "continue", "previous": prev, "seen": found is not None, "rebuilt": rebuilt}
 
     def prepare_safely(self, provider: str, body: dict, headers: dict[str, str] | None = None,
-                       api: str = "chat") -> dict:
+                       api: str = "chat", as_received: bool = False) -> dict:
         """prepare(), failing open: a request Prefixwise cannot read (a bug here, an input no one
         thought of) is still the client's request. It is forwarded as it was received, with nothing
         added (Prefixwise's own body fields removed, as always), and recorded as a failure row
@@ -1391,7 +1396,7 @@ class PrefixwiseProxy:
         (ClientError) is still refused."""
         t0 = time.perf_counter()
         try:
-            return self.prepare(provider, body, headers, api=api)
+            return self.prepare(provider, body, headers, api=api, as_received=as_received)
         except ClientError:
             raise
         except Exception as exc:
@@ -1549,6 +1554,7 @@ class PrefixwiseProxy:
             engine_block=getattr(self.engine_events, "block_size", None) if self.engine_for(provider) else None,
             status=status, error=error, usage=usage,
             response_model=(model if fallback else str(payload["model"]) if payload.get("model") else None),
+            vertex_location=ctx.get("vertex_location"),
             fallback_from=ctx["model"] if fallback is not None else None,
             thread_start_unseen=thread.get("kind") == "continue" and not thread.get("seen"),
             response_id=payload.get("id"), native_reason=native_reason_from(payload) if payload else None,
@@ -1646,29 +1652,56 @@ class PrefixwiseProxy:
 
     # -- non-streaming ---------------------------------------------------------------
 
+    def prepare_route(self, provider: str, body: dict, headers: dict[str, str] | None = None,
+                      api: str = "chat", google: dict | None = None) -> dict:
+        """prepare_safely(), for a request that came by one of Google Cloud's paths too (`google_route`).
+
+        Vertex AI's rawPredict names the model and the location in its URL, not in the body: the
+        request is judged and recorded with that model (as the client named it) and priced in that
+        location, and forwarded as received, its own `model` and `stream` fields (or their absence)
+        included, to the same path. A request to Anthropic's own endpoint on Google Cloud
+        (claude.googleapis.com) is the Claude API's: handled as any /v1/messages request, sent to its path."""
+        if google is None:
+            return self.prepare_safely(provider, body, headers, api=api)
+        vertex = google["kind"] == "vertex"
+        judged = {**body, "model": google["model"], "stream": google["stream"]} if vertex else body
+        ctx = self.prepare_safely(provider, judged, headers, api=api, as_received=vertex)
+        if vertex:
+            forward = ctx["forward_body"]
+            for key in ("model", "stream"):
+                if key in body:
+                    forward[key] = body[key]
+                else:
+                    forward.pop(key, None)
+            ctx["vertex_location"] = vertex_location(google["location"])
+        ctx["google"] = google
+        return ctx
+
     def handle(self, provider: str, body: dict, headers: dict[str, str] | None = None,
-               api: str = "chat") -> tuple[dict, LedgerEntry | None]:
+               api: str = "chat", google: dict | None = None) -> tuple[dict, LedgerEntry | None]:
         """Classify, forward, and record one non-streaming request.
 
         Returns (result, entry). result["status"] and result["response"]
         are the upstream status and payload, returned to the client
         unchanged. On an upstream error nothing is classified or
-        recorded (no usage to score) and entry is None.
+        recorded (no usage to score) and entry is None. google: the request
+        came by a Google Cloud path (`google_route`).
         """
-        ctx = self.prepare_safely(provider, body, headers, api=api)
+        ctx = self.prepare_route(provider, body, headers, api=api, google=google)
         if ctx["stream"]:
             self.response_started(ctx)  # not sent at all: nothing in flight
             return {"request_id": ctx["request_id"], "status": 400, "cause": None,
                     "response": _error(400, "use handle_stream for stream=true")}, None
         self._upstream.headers = {}
         sent = time.perf_counter()
+        route = {"route": ctx["google"]} if ctx.get("google") else {}  # (only when there is one)
         status, payload = self._forward(provider, ctx["forward_body"], ctx["request_id"],
                                         ctx["upstream_session_id"] or ctx["session_id"],
-                                        ctx["headers"], api=api)
+                                        ctx["headers"], api=api, **route)
         if status >= 400 and self._undo_rejected(ctx, status, payload):
             status, payload = self._forward(provider, ctx["forward_body"], ctx["request_id"],
                                             ctx["upstream_session_id"] or ctx["session_id"],
-                                            ctx["headers"], api=api)
+                                            ctx["headers"], api=api, **route)
             if status < 400:
                 self._markers_were_refused(ctx)
         self.response_started(ctx)
@@ -1774,26 +1807,37 @@ class PrefixwiseProxy:
                     or (engine and k in ENGINE_ONLY_HEADERS))}
 
     def _upstream_request(self, provider: str, body: dict, request_id: str, session_id: str,
-                          client_headers: dict[str, str], api: str = "chat") -> urllib.request.Request:
+                          client_headers: dict[str, str], api: str = "chat",
+                          route: dict | None = None) -> urllib.request.Request:
         headers = self._passed(client_headers, provider)
         # No x-session-id of Prefixwise's own: a router with session affinity routes on it, and a
         # value Prefixwise invented ("default" for traffic with no session) would put every session
         # on one key. The client's own, if it sent one, is in PASSTHROUGH_HEADERS.
         headers.update({"content-type": "application/json", "x-request-id": request_id})
+        # Google Cloud takes the client's own Google token (Authorization), never an Anthropic key.
+        google = route is not None or self._google_upstream(provider)
         if provider == "anthropic":
-            if self.api_key:
+            if self.api_key and not google:
                 headers["x-api-key"] = self.api_key
                 headers.pop("authorization", None)
-            headers.setdefault("anthropic-version", ANTHROPIC_VERSION)
+            if route is None or route["kind"] != "vertex":  # Vertex AI's version is in the body
+                headers.setdefault("anthropic-version", ANTHROPIC_VERSION)
         elif self.api_key:
             headers["authorization"] = f"Bearer {self.api_key}"
-        path = ("/v1/messages" if provider == "anthropic"
+        path = (route["path"] if route is not None else "/v1/messages" if provider == "anthropic"
                 else "/v1/responses" if api == "responses" else "/v1/chat/completions")
         query = client_headers.get(QUERY_KEY)
         if query:  # e.g. Anthropic SDK's ?beta=true: forwarded as the client sent it
             path += "?" + query
         return urllib.request.Request(self.target(provider, path), method="POST",
                                       data=json.dumps(body).encode(), headers=headers)
+
+    def _google_upstream(self, provider: str) -> bool:
+        """This provider's upstream is a Google API (claude.googleapis.com, *-aiplatform.googleapis.com):
+        it authenticates the client's Google token, so Prefixwise's own key is never put in its place."""
+        key = "anthropic" if provider == "anthropic" else "openai"
+        host = (urllib.parse.urlsplit(self.upstreams.get(key, self.upstream_url) or "").hostname or "").lower()
+        return host == "googleapis.com" or host.endswith(".googleapis.com")
 
     def _span_upstream(self, ctx: dict) -> str | None:
         """The upstream base URL a request went to, for span attributes; None in mock mode."""
@@ -1836,18 +1880,20 @@ class PrefixwiseProxy:
         if self.mock:
             return 404, "application/json", json.dumps(_error(
                 404, f"{raw_path} is not available in mock mode (no upstream)")).encode()
+        on_google = _GOOGLE_PROJECT_PATH.match(raw_path) is not None  # a Google Cloud path (count-tokens, ...)
+        vertex = on_google and "/publishers/" in raw_path.partition("?")[0]
         anthropic = raw_path.startswith("/v1/messages") or "anthropic-version" in client_headers \
-            or "x-api-key" in client_headers
+            or "x-api-key" in client_headers or on_google
         headers = self._passed(client_headers, "anthropic" if anthropic else "openai")
         if body:
             headers["content-type"] = client_headers.get("content-type", "application/json")
-        if self.api_key:
+        if self.api_key and not (on_google or self._google_upstream("anthropic" if anthropic else "openai")):
             if anthropic:
                 headers["x-api-key"] = self.api_key
                 headers.pop("authorization", None)
             else:
                 headers["authorization"] = f"Bearer {self.api_key}"
-        if anthropic:
+        if anthropic and not vertex:
             headers.setdefault("anthropic-version", ANTHROPIC_VERSION)
         req = urllib.request.Request(self.target("anthropic" if anthropic else "openai", raw_path),
                                      method=method, data=body or None, headers=headers)
@@ -1940,13 +1986,15 @@ class PrefixwiseProxy:
             return exc.code, _error(exc.code, raw.decode("utf-8", "replace")[:2000])
 
     def _forward(self, provider: str, body: dict, request_id: str, session_id: str,
-                 client_headers: dict[str, str], api: str = "chat") -> tuple[int, dict]:
+                 client_headers: dict[str, str], api: str = "chat",
+                 route: dict | None = None) -> tuple[int, dict]:
         """Send to the upstream. Returns (status, payload); never raises
         for upstream errors, so the client gets the upstream's own error."""
         if self.mock:
-            return 200, self._mock_payload(provider, str(body.get("model", "unknown")),
+            model = (route or {}).get("model") or body.get("model", "unknown")  # Vertex AI: in the URL
+            return 200, self._mock_payload(provider, str(model),
                                            request_id, session_id, api, has_cache_breakpoint(body), body)
-        req = self._upstream_request(provider, body, request_id, session_id, client_headers, api)
+        req = self._upstream_request(provider, body, request_id, session_id, client_headers, api, route)
         try:
             with urllib.request.urlopen(req, timeout=UPSTREAM_TIMEOUT) as resp:
                 self._upstream.headers = relay_headers(resp.headers)
@@ -1990,7 +2038,7 @@ class PrefixwiseProxy:
         for attempt in (1, 2):
             req = self._upstream_request(provider, ctx["forward_body"], ctx["request_id"],
                                          ctx["upstream_session_id"] or ctx["session_id"],
-                                         ctx["headers"], api)
+                                         ctx["headers"], api, ctx.get("google"))
             try:
                 resp = urllib.request.urlopen(req, timeout=UPSTREAM_TIMEOUT)
                 ctx["upstream_headers"] = relay_headers(resp.headers)
@@ -2182,6 +2230,33 @@ CLASSIFIED_PATHS = ("/v1/chat/completions", "/v1/responses", "/v1/messages")
 _ALIASES = {p[len("/v1"):]: p for p in CLASSIFIED_PATHS}
 LOCAL_PATHS = ("/health", "/ledger", "/tasks")
 QUERY_KEY = "x-prefixwise-internal-query"  # carries the client's query string to the forwarder
+
+
+# Google Cloud's two ways to Claude, as a client pointed at the proxy sends them. Vertex AI (Google
+# managed): rawPredict and streamRawPredict, with the location and the model in the URL and Anthropic's
+# Messages body otherwise. Claude Models on Google Cloud (Anthropic managed, claude.googleapis.com): the
+# Claude API under a project and workspace. Each is forwarded to the same path on the upstream.
+_GOOGLE_PROJECT_PATH = re.compile(r"/v1[a-z0-9]*/projects/")
+_VERTEX_PATH = re.compile(r"/v1[a-z0-9]*/projects/[^/]+/locations/(?P<location>[^/]+)/publishers/anthropic/models/"
+                          r"(?P<model>[^/:]+):(?P<method>rawPredict|streamRawPredict)")
+_GOOGLE_MANAGED_PATH = re.compile(r"/v1/projects/[^/]+/locations/[^/]+/workspaces/[^/]+/invoke/v1/messages")
+
+
+def google_route(path: str) -> dict | None:
+    """The Google Cloud path a request came by (its query string removed), or None: {"kind": "vertex",
+    "path", "location", "model", "stream"} for Vertex AI's rawPredict / streamRawPredict (count-tokens,
+    which shares the form, is not a message and passes through), {"kind": "managed", "path"} for the
+    Messages API of Anthropic's own endpoint on Google Cloud."""
+    m = _VERTEX_PATH.fullmatch(path)
+    if m:
+        model = urllib.parse.unquote(m.group("model"))
+        if model == "count-tokens":
+            return None
+        return {"kind": "vertex", "path": path, "location": urllib.parse.unquote(m.group("location")),
+                "model": model, "stream": m.group("method") == "streamRawPredict"}
+    if _GOOGLE_MANAGED_PATH.fullmatch(path):
+        return {"kind": "managed", "path": path}
+    return None
 
 
 def route(raw_path: str) -> tuple[str, str]:
@@ -2462,7 +2537,7 @@ def make_handler(proxy: PrefixwiseProxy):
             if proxy.collect_only and path != "/tasks":
                 return self._json(404, _error(404, "this is a collector (prefixwise collect): it has no upstream; "
                                                   "point clients at an edge (prefixwise serve)"))
-            if path not in CLASSIFIED_PATHS and path != "/tasks":
+            if path not in CLASSIFIED_PATHS and path != "/tasks" and google_route(path) is None:
                 # Not analysed (count_tokens, files, batches, ...): forwarded unchanged.
                 return self._passthrough("POST")
             if not self._authorized():
@@ -2495,11 +2570,14 @@ def make_handler(proxy: PrefixwiseProxy):
             path, _ = route(self.path)
             if path == "/tasks":
                 return self._task(body)
-            provider = "anthropic" if path == "/v1/messages" else "openai"
+            google = google_route(path)  # Google Cloud's paths carry Anthropic's Messages API
+            provider = "anthropic" if path == "/v1/messages" or google is not None else "openai"
             api = "responses" if path == "/v1/responses" else "chat"
-            if body.get("stream"):
-                return self._stream(provider, body, api)
-            result, _ = proxy.handle(provider, body, self._client_headers(), api=api)
+            # Vertex AI streams by its path (streamRawPredict), not by the body
+            vertex = google is not None and google["kind"] == "vertex"
+            if google["stream"] if vertex else body.get("stream"):
+                return self._stream(provider, body, api, google)
+            result, _ = proxy.handle(provider, body, self._client_headers(), api=api, google=google)
             # The client gets the upstream response unchanged; Prefixwise's
             # verdict rides in headers so drop-in clients are unaffected.
             extra = {**result.get("upstream_headers", {}), "X-Prefixwise-Request-Id": result["request_id"]}
@@ -2523,8 +2601,8 @@ def make_handler(proxy: PrefixwiseProxy):
             proxy.ledger.set_task_outcome(task_id, success)
             return self._json(200, {"ok": True, "task_id": task_id, "success": success})
 
-        def _stream(self, provider: str, body: dict, api: str = "chat"):
-            ctx = proxy.prepare_safely(provider, body, self._client_headers(), api=api)
+        def _stream(self, provider: str, body: dict, api: str = "chat", google: dict | None = None):
+            ctx = proxy.prepare_route(provider, body, self._client_headers(), api=api, google=google)
             try:
                 return self._stream_ctx(ctx, provider, api)
             finally:  # whatever happened (cut-off upstream, client gone), it is not in flight now
