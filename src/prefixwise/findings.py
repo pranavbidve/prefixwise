@@ -580,7 +580,7 @@ def _usd(x) -> str:
 def _missed(e: dict, bill) -> str:
     """What an expected miss cost, for the report: the tokens sent again that the cache had held, their
     cost above a cache read, and its share of the bill. Empty when the ledger has no such figure (a
-    cause it is not computed for, rows from before 0.12.8)."""
+    cause it is not computed for, rows from before 0.12.9)."""
     tokens, cost = e.get("missed_tokens"), e.get("missed_cost_usd")
     if not tokens:
         return ""
