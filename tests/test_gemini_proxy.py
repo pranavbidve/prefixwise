@@ -629,6 +629,7 @@ def test_nothing_is_added_and_no_fix_applies_even_with_every_fix_on(google, serv
         assert sent["body"] == body  # Prefixwise's own field removed, and nothing else changed
         assert json.dumps(sent["body"]) == json.dumps(body)  # in its order too
         assert "stream_options" not in sent["body"] and "model" not in sent["body"]
+    assert len(rows(proxy.ledger, 3)) == 3  # a stream is recorded just after it ends for the client
     assert [r.fixes_applied for r in proxy.records] == [[], [], []]
     assert proxy.records[0].session_id == "s-in-body"
 

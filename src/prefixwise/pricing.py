@@ -155,9 +155,9 @@ def breakdown(provider: str, usage: dict) -> Breakdown:
 
 def _prices_provider(rates: dict, provider: str | None) -> bool:
     """Whether a row prices usage of this provider's shape. A Gemini row prices Gemini's own usage
-    (`usageMetadata`, provider "gemini") only: a Gemini call that another edge records in OpenAI's shape
-    (the LiteLLM callback's rebuilt chat completion, until step 3 of #173 reads the body it sent) is
-    left unpriced, as it was before the table had Gemini rows. Every other row prices any provider's."""
+    (`usageMetadata`, provider "gemini") only: a Gemini call recorded in OpenAI's shape (Gemini through an
+    OpenAI-compatible endpoint) is left unpriced, as it was before the table had Gemini rows. Every other
+    row prices any provider's."""
     return rates.get("provider") != "gemini" or provider == "gemini"
 
 

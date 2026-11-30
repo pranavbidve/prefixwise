@@ -185,9 +185,9 @@ fallback model's turn in a thread, and neither does the edge.
 Gemini's own API is read (`src/prefixwise/gemini.py`) and priced under provider `gemini`, by the same
 rules as every other provider. The proxy records it, in front of Google's Gemini hosts (the Gemini
 API's and Vertex AI's `generateContent` and `streamGenerateContent`, with the model, and on Vertex AI the
-location, from the URL: docs/GUIDE.md); the LiteLLM callback, `prefixwise.wrap` and the mock come in
-later steps of #173. The request and response shapes are
-Google's REST reference (`GenerateContentRequest`, `GenerateContentResponse`), and both spellings of a
+location, from the URL: docs/GUIDE.md), and so does the LiteLLM callback, for every call whose body LiteLLM
+sent as `generateContent`; `prefixwise.wrap` and the mock come in later steps of #173. The request and
+response shapes are Google's REST reference (`GenerateContentRequest`, `GenerateContentResponse`), and both spellings of a
 field are read (`systemInstruction` and `system_instruction`).
 
 **Blocks.** The system instruction's parts are the system block (a string is one text part; the
@@ -245,8 +245,8 @@ Global endpoint charges the same, and its "Non-global" endpoints 1.1x where the 
 (`vertex_premium`, on an id that names a location). A request with no rate is not priced: another
 service tier (`usageMetadata.serviceTier` flex or priority), or audio in the prompt of a model whose
 audio input costs more than text. Explicit cache storage (per hour) is not modelled. A Gemini row prices
-Gemini's own usage only: a Gemini call recorded in OpenAI's shape (the LiteLLM callback's rebuilt chat
-completion) stays unpriced until that edge reads the Gemini body it sent. A stable version
+Gemini's own usage only: a Gemini call recorded in OpenAI's shape (Gemini through an OpenAI-compatible
+endpoint) stays unpriced. A stable version
 (`gemini-2.5-flash-001`) is priced at its model's row and reported as approximate.
 
 **Rerouted ids.** From 2026-12-01, Gemini API requests to `gemini-2.5-pro` are served and billed as

@@ -111,7 +111,7 @@ All write the same kind of ledger and print the same report. An import keeps its
 | Your own Python code | `client = prefixwise.wrap(Anthropic())` (or OpenAI, Google Cloud's `AnthropicVertex`, Azure's `AzureOpenAI` and `AnthropicFoundry`, or a Bedrock runtime client) |
 | Azure OpenAI, or Claude in Microsoft Foundry | `prefixwise serve --upstream https://<resource>.openai.azure.com` (Claude in Foundry: `https://<resource>.services.ai.azure.com`), with each deployment's zone in `PREFIXWISE_AZURE_DEPLOYMENTS` ([docs/GUIDE.md](docs/GUIDE.md#azure-openai-and-claude-in-microsoft-foundry)); not yet run against a live Azure resource |
 | Gemini, on the Gemini API or Vertex AI | `prefixwise serve --upstream https://generativelanguage.googleapis.com` (Vertex AI: `https://<location>-aiplatform.googleapis.com`), and point the client's base URL at it; your own Google key or token is passed, never `PREFIXWISE_API_KEY` ([docs/GUIDE.md](docs/GUIDE.md#gemini-the-gemini-api-and-vertex-ai)); not yet run against Google's live API, and its cache rules are provisional |
-| LiteLLM (also Claude Code through a LiteLLM proxy) | `litellm.callbacks = [PrefixwiseCallback()]`, or `callbacks: prefixwise.litellm_callback.prefixwise_callback` in the proxy server's config |
+| LiteLLM (also Claude Code through a LiteLLM proxy, and Gemini models through LiteLLM) | `litellm.callbacks = [PrefixwiseCallback()]`, or `callbacks: prefixwise.litellm_callback.prefixwise_callback` in the proxy server's config |
 | Claude Code or Codex on a subscription | `prefixwise import claude-code` / `prefixwise import codex` |
 | A gateway's request log (JSON Lines) | `prefixwise import gateway --path requests.jsonl`: yesterday's traffic, the live proxy's verdicts, nothing changed in production |
 
