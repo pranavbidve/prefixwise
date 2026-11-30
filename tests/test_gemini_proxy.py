@@ -145,7 +145,7 @@ class Google:
     def __init__(self):
         self.requests, self.script, self.answer = [], [], None
         self.default = usage(8_000)
-        self.status, self.lines = 200, None
+        self.status, self.lines, self.error_status = 200, None, "INVALID_ARGUMENT"
         outer = self
 
         class H(BaseHTTPRequestHandler):
@@ -177,9 +177,11 @@ class Google:
                 self.keep("POST")
                 path, _, query = self.path.partition("?")
                 if outer.status != 200:
-                    return self.send(outer.status, json.dumps({"error": {
-                        "code": outer.status, "message": "API key not valid. Please pass a valid API key.",
-                        "status": "INVALID_ARGUMENT"}}).encode())
+                    error = {"code": outer.status, "message": "API key not valid. Please pass a valid API key.",
+                             "status": outer.error_status}
+                    if not outer.error_status:
+                        error.pop("status")
+                    return self.send(outer.status, json.dumps({"error": error}).encode())
                 found = gemini_route(path)
                 if found is None:  # countTokens, embedContent, cachedContents, ...
                     return self.send(200, b'{"totalTokens": 12}')
@@ -309,6 +311,8 @@ def test_the_paths_recorded():
     assert gemini_route(api_path(version="v1"))["model"] == MODEL
     v = gemini_route(vertex_path("europe-west4", method="streamGenerateContent", version="v1beta1"))
     assert (v["model"], v["location"], v["stream"]) == (MODEL, "europe-west4", True)
+    for version in ("v1beta", "v1alpha", "v1beta2", "v2", "v1x"):  # Vertex AI's versions are v1 and v1beta1
+        assert gemini_route(vertex_path(version=version)) is None, version
     for side in ("/v1beta/models/gemini-4-neon:countTokens", "/v1beta/models/gemini-4-neon:embedContent",
                  "/v1beta/models/gemini-4-neon:batchEmbedContents", "/v1beta/models/gemini-4-neon:batchGenerateContent",
                  "/v1beta/cachedContents", "/v1beta/cachedContents/abc", "/upload/v1beta/files", "/v1beta/files",
@@ -392,12 +396,36 @@ def test_an_error_event_in_a_stream_is_a_failure_row(google, serve):
     assert rows(proxy.ledger, 1)[0][3] == "UNAVAILABLE"
 
 
-def test_google_s_error_is_relayed_and_is_a_failure_row(google, serve):
+def test_google_s_error_is_relayed_and_is_a_failure_row_labelled_as_on_a_stream(google, serve):
     proxy, port = serve()
     google.status = 400
     status, raw, _ = send(port, api_path(), request(), KEY)
     assert status == 400 and json.loads(raw)["error"]["status"] == "INVALID_ARGUMENT"
-    assert rows(proxy.ledger)[0][2:4] == (None, "http_400")
+    google.status = 403
+    send(port, vertex_path(method="streamGenerateContent") + "?alt=sse", request(), BEARER)  # refused at the start
+    google.error_status = None  # an error body with no status: its HTTP status
+    status, _, _ = send(port, api_path(), request(), KEY)
+    assert status == 403
+    google.status, google.error_status = 200, "UNAVAILABLE"
+    google.lines = sse([{"error": {"code": 503, "message": "The model is overloaded."}}])  # mid-stream, no status
+    send(port, api_path(method="streamGenerateContent") + "?alt=sse", request(), KEY)
+    got = rows(proxy.ledger, 4)
+    # Google's own status where its error body has one, else http_<status>: the same label, streamed or not
+    assert [(r[2], r[3]) for r in got] == [(None, "INVALID_ARGUMENT"), (None, "INVALID_ARGUMENT"),
+                                           (None, "http_403"), (None, "http_503")]
+
+
+def test_an_error_sent_as_raw_json_inside_a_stream_is_read_as_google_s(google, serve):
+    # The google-genai SDK reads an error in an SSE stream line by line, with no `data:` (its _api_client.py:
+    # "When API returns an error message, it comes line by line"); the proxy reads it the same way.
+    proxy, port = serve()
+    error = json.dumps({"error": {"code": 503, "message": "The model is overloaded. Please try again later.",
+                                  "status": "UNAVAILABLE"}}, indent=2)
+    lines = sse(chunks(MODEL, usage(9_000))[:1]) + [line.encode() + b"\n" for line in error.split("\n")]
+    google.lines = lines
+    status, raw, _ = send(port, api_path(method="streamGenerateContent") + "?alt=sse", request(), KEY)
+    assert status == 200 and raw == b"".join(lines)  # relayed as received
+    assert rows(proxy.ledger, 1)[0][2:4] == (None, "UNAVAILABLE")
 
 
 # -- Vertex AI -----------------------------------------------------------------------------------------------
@@ -514,6 +542,18 @@ def test_a_key_in_the_url_is_not_echoed_in_mock_mode(serve, capsys):
     assert status == 404 and CLIENT_KEY not in raw.decode() and "key=..." in raw.decode()
     assert rows(proxy.ledger) == []
     assert CLIENT_KEY not in capsys.readouterr().err
+
+
+def test_a_mock_proxy_records_no_gemini_even_with_a_google_upstream(serve):
+    # PREFIXWISE_MOCK_UPSTREAM=1 with a Google upstream: a Gemini path is a 404, never a mock answer in OpenAI's
+    # shape recorded as Gemini's
+    proxy, port = serve(API, mock=True)
+    assert proxy.mock and proxy._gemini_upstream()
+    assert proxy.gemini_route(api_path()) is None and proxy.gemini_route(vertex_path()) is None
+    for path in (api_path(), api_path(method="streamGenerateContent") + "?alt=sse", vertex_path()):
+        status, raw, _ = send(port, path, request(), KEY)
+        assert status == 404 and b"not available in mock mode" in raw
+    assert rows(proxy.ledger) == [] and proxy.records == []
 
 
 def test_the_server_s_last_resort_error_line_scrubs_a_key(capsys):
@@ -684,7 +724,7 @@ def test_the_last_chunk_that_carries_usage_is_the_turn_s():
         assert acc.feed(line) is True  # every line goes to the client
     assert acc.complete and not acc.error
     assert acc.payload == {"usageMetadata": last["usageMetadata"], "modelVersion": MODEL,
-                           "responseId": last["responseId"]}
+                           "responseId": last["responseId"], "candidates": [{"index": 0, "finishReason": "STOP"}]}
     blocked = StreamAccumulator("gemini")  # a prompt blocked outright: no candidates, and the answer ended
     blocked.feed_event({"promptFeedback": {"blockReason": "SAFETY"}, "usageMetadata": usage(100, out=0)})
     assert blocked.complete
@@ -745,3 +785,75 @@ def test_the_genai_sdk_s_vertex_client_is_recorded_in_its_location(google, serve
     for row in got:
         assert row[1] == pytest.approx(cost_of(MODEL, meta, "us-central1"))
         assert row[1] == pytest.approx(cost_of(MODEL, meta) * 1.1)
+
+
+# -- OpenTelemetry ------------------------------------------------------------------------------------------------
+
+@pytest.fixture
+def otel_spans():
+    """Spans from the proxy, in memory: added to the process's tracer provider (one per process, which
+    tests/test_otel.py may have set already)."""
+    pytest.importorskip("opentelemetry.sdk")
+    from opentelemetry import trace
+    from opentelemetry.sdk.trace import TracerProvider
+    from opentelemetry.sdk.trace.export import SimpleSpanProcessor
+    from opentelemetry.sdk.trace.export.in_memory_span_exporter import InMemorySpanExporter
+
+    exporter = InMemorySpanExporter()
+    if isinstance(trace.get_tracer_provider(), trace.ProxyTracerProvider):
+        trace.set_tracer_provider(TracerProvider())
+    trace.get_tracer_provider().add_span_processor(SimpleSpanProcessor(exporter))
+    yield exporter
+    exporter.shutdown()  # (it keeps nothing more once shut down)
+
+
+def _spans_when(exporter, n, timeout=5.0):
+    deadline = time.monotonic() + timeout
+    while len(exporter.get_finished_spans()) < n and time.monotonic() < deadline:
+        time.sleep(0.02)
+    return [dict(s.attributes, _name=s.name) for s in exporter.get_finished_spans()]
+
+
+@pytest.mark.parametrize("upstream,path,provider_name,location", [
+    (API, api_path, "gcp.gemini", None),
+    (VERTEX, vertex_path, "gcp.vertex_ai", "us-central1"),
+])
+def test_spans_follow_the_genai_conventions_for_gemini(google, serve, otel_spans, upstream, path, provider_name,
+                                                       location):
+    proxy, port = serve(upstream, otel="genai")
+    google.answer = "gemini-3.8-flash"  # the model that answered, named by modelVersion
+    meta = usage(9_000, cached=8_192, out=55, thoughts=20)
+    google.script = [meta, meta]
+    body = request(generationConfig={"maxOutputTokens": 256, "seed": 7, "candidateCount": 2, "temperature": 0.2})
+    auth = KEY if location is None else BEARER
+    send(port, path(), body, {**auth, "X-Prefixwise-Session-Id": "conv-otel"})
+    send(port, path(method="streamGenerateContent") + "?alt=sse", body, {**auth, "X-Prefixwise-Session-Id": "conv-otel"})
+    plain, streamed = _spans_when(otel_spans, 2)
+    for span in (plain, streamed):
+        assert span["_name"] == f"generate_content {MODEL}"
+        assert span["gen_ai.operation.name"] == "generate_content"  # the GenAI registry's operation for it
+        assert span["gen_ai.provider.name"] == provider_name
+        assert span["gen_ai.request.model"] == MODEL and span["gen_ai.response.model"] == "gemini-3.8-flash"
+        assert span["gen_ai.response.id"] == "mR8vafqLBdW5nvgP2Ka1oAo"
+        assert tuple(span["gen_ai.response.finish_reasons"]) == ("STOP",)
+        # usageMetadata: the prompt with its cached part, and output with thoughts (as the ledger counts them)
+        assert span["gen_ai.usage.input_tokens"] == 9_000
+        assert span["gen_ai.usage.cache_read.input_tokens"] == 8_192
+        assert span["gen_ai.usage.output_tokens"] == 75
+        assert "gen_ai.usage.cache_write.input_tokens" not in span  # Gemini reports no write
+        assert (span["gen_ai.request.max_tokens"], span["gen_ai.request.seed"],
+                span["gen_ai.request.choice.count"]) == (256, 7, 2)
+        assert span["gen_ai.conversation.id"] == "conv-otel"
+        assert span["prefixwise.cache.cause"] and span["prefixwise.cost_usd"] > 0
+        assert "openai.api.type" not in span
+    assert "gen_ai.request.stream" not in plain and streamed["gen_ai.request.stream"] is True
+
+
+def test_a_failed_gemini_call_is_an_error_span_with_google_s_status(google, serve, otel_spans):
+    proxy, port = serve(otel="genai")
+    google.status = 429
+    google.error_status = "RESOURCE_EXHAUSTED"
+    send(port, api_path(), request(), KEY)
+    [span] = _spans_when(otel_spans, 1)
+    assert span["error.type"] == "RESOURCE_EXHAUSTED" and span["gen_ai.provider.name"] == "gcp.gemini"
+    assert not any(k.startswith("gen_ai.usage.") for k in span)

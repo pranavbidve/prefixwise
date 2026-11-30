@@ -506,6 +506,7 @@ class StreamAccumulator:
         self._blocks: dict = {}  # index -> content block being rebuilt (keep_content)
         self._partial: dict = {}  # index -> a tool call's input JSON so far
         self.payload: dict = {} if provider == "gemini" else {"usage": {}}
+        self._raw: list[bytes] = []  # Gemini: the lines of a raw JSON object so far (_feed_raw_json)
         self.saw_usage = False
         self.done = False  # the stream's terminal event was seen: the client has the whole answer
         # The model finished its answer (a finish_reason, a stop_reason): the stream is whole even if
@@ -522,6 +523,8 @@ class StreamAccumulator:
     def feed(self, line: bytes) -> bool:
         """Consume one raw line. Returns False if it must not be forwarded."""
         if not line.startswith(b"data:"):
+            if self.provider == "gemini":
+                self._feed_raw_json(line)
             return True
         data = line[5:].strip()
         if data == b"[DONE]":
@@ -577,6 +580,26 @@ class StreamAccumulator:
                 return False
         return True
 
+    def _feed_raw_json(self, line: bytes) -> None:
+        """Gemini: an error inside an SSE stream can come as raw JSON, line by line, with no `data:` (the
+        google-genai SDK reads it so: "When API returns an error message, it comes line by line"). Its lines
+        are gathered until they parse as one object, which is read as an event (and relayed as received)."""
+        text = line.strip()
+        if not text or text.startswith((b"event:", b"id:", b"retry:", b":")) or len(self._raw) > 65536:
+            return
+        if not self._raw and not text.startswith(b"{"):
+            return
+        self._raw.append(text)
+        try:
+            event = json.loads(b"".join(self._raw))
+        except ValueError:
+            return
+        self._raw = []
+        try:
+            self.feed_event(event)
+        except Exception:  # noqa: BLE001 - as feed(): relayed, and the turn not classified
+            self.unreadable = True
+
     def _feed_gemini(self, event: dict) -> None:
         """Gemini: the usage is that of the last chunk that carries `usageMetadata` (each carries the
         counts so far, and the last the whole turn's; on Vertex AI the earlier chunks may carry none);
@@ -585,8 +608,8 @@ class StreamAccumulator:
         ends the answer: Gemini sends no terminal event. An `error` object is an error event (Google's
         REST error shape: code, message, status)."""
         err = event.get("error")
-        if isinstance(err, dict):
-            self.error = str(err.get("status") or err.get("code") or "upstream_error")[:80]
+        if isinstance(err, dict):  # (labelled as a Google error that is not streamed: its status, else its code)
+            self.error = str(err.get("status") or (f"http_{err['code']}" if err.get("code") else "upstream_error"))[:80]
             return
         usage = gemini_field(event, "usageMetadata")
         if isinstance(usage, dict):
@@ -597,9 +620,14 @@ class StreamAccumulator:
             if value:
                 self.payload[name] = value
         candidates = gemini_field(event, "candidates")
-        if isinstance(candidates, list) and any(isinstance(c, dict) and gemini_field(c, "finishReason")
-                                                for c in candidates):
+        ended = [c for c in candidates if isinstance(c, dict) and gemini_field(c, "finishReason")] \
+            if isinstance(candidates, list) else []
+        if ended:
             self.finished = True
+            # each candidate's finishReason (by its index), as a response that is not streamed carries it
+            done = {gemini_field(c, "index") or 0: gemini_field(c, "finishReason")
+                    for c in self.payload.get("candidates", []) + ended}
+            self.payload["candidates"] = [{"index": i, "finishReason": r} for i, r in sorted(done.items())]
         feedback = gemini_field(event, "promptFeedback")
         if isinstance(feedback, dict) and gemini_field(feedback, "blockReason"):
             self.finished = True
@@ -1704,7 +1732,9 @@ class PrefixwiseProxy:
         row too, so error rates exist and every other rate has an honest
         denominator (docs/DATA.md). Never fails the request."""
         err = (payload or {}).get("error") if isinstance(payload, dict) else None
-        kind = error or (err.get("type") if isinstance(err, dict) else None) or f"http_{status}"
+        # (Gemini: Google's error carries no type; its `status`, INVALID_ARGUMENT say, is the label, as on a stream)
+        label = "status" if ctx.get("provider") == "gemini" else "type"
+        kind = error or (err.get(label) if isinstance(err, dict) else None) or f"http_{status}"
         try:
             rec = self._record(ctx, status, [], error=str(kind)[:80])
         except Exception as exc:  # the request that could not be read may not be describable either
@@ -1836,6 +1866,9 @@ class PrefixwiseProxy:
             ctx["stream"] = gemini["stream"]
             if gemini.get("location"):
                 ctx["vertex_location"] = vertex_location(gemini["location"])
+            # (OpenTelemetry's GenAI registry: gcp.vertex_ai for aiplatform.googleapis.com, gcp.gemini for
+            # generativelanguage.googleapis.com)
+            ctx["genai_provider"] = "gcp.vertex_ai" if gemini.get("location") else "gcp.gemini"
             ctx["route"] = gemini
             return ctx
         if azure is not None and not self._azure_upstream(provider):
@@ -2505,7 +2538,7 @@ def google_route(path: str) -> dict | None:
 # google-genai SDK sends /v1beta1/...). Recorded only to a Google host (PrefixwiseProxy.gemini_route). countTokens,
 # embedContent, cachedContents, files and Gemini's other paths do not match and pass through unrecorded.
 _GEMINI_API_PATH = re.compile(r"/v1(?:beta|alpha)?/models/(?P<model>[^/:]+):(?P<method>generateContent|streamGenerateContent)")
-_GEMINI_VERTEX_PATH = re.compile(r"/v1[a-z0-9]*/projects/[^/]+/locations/(?P<location>[^/]+)/publishers/google/models/"
+_GEMINI_VERTEX_PATH = re.compile(r"/v1(?:beta1)?/projects/[^/]+/locations/(?P<location>[^/]+)/publishers/google/models/"
                                  r"(?P<model>[^/:]+):(?P<method>generateContent|streamGenerateContent)")
 
 
