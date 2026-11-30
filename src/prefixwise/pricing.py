@@ -661,16 +661,19 @@ def azure_substitution_warning(deployment, answered, declared, priced: bool = Tr
     return head + f"taken as the declared model {declared!r}, of the same family, which has no rate today: not priced"
 
 
-def azure_misnamed_warning(deployment, named, declared, priced: bool = True) -> str:
+def azure_misnamed_warning(deployment, named, declared, priced: bool = True, named_priced: bool = True) -> str:
     """A response that echoes a deployment named exactly like one row of the table (`named`), or names no
     model, while the deployment is declared as another (#209): priced as declared (`azure_priced_as`, 1),
     and this says once per deployment that the declaration is likely a mistake. A response that names a
     model is priced as `azure_priced_as` says, so the text speaks only of these. priced=False: the
-    declared model's row has no rate today, so the request is not priced."""
+    declared model's row has no rate today, so the request is not priced. named_priced=False: the named
+    model's row has no rate today (a promotion that ended), so correcting the declaration would leave
+    these requests unpriced, and the advice says so."""
     how = "is priced as declared" if priced else "is taken as declared, which has no rate today: not priced"
     return (f"prefixwise: {AZURE_SETTING}: deployment {str(deployment)!r} is named like the model {named!r} but "
             f"declared as {declared!r}; a response that echoes the name, or names no model, {how}. If the "
-            f"deployment runs {named!r}, correct the declaration.")
+            f"deployment runs {named!r}, correct the declaration"
+            + ("." if named_priced else f" ({named!r} has no rate today, so its requests would then be unpriced)."))
 
 
 def azure_declared(deployments: dict, deployment: str | None) -> tuple[str, str | None] | None:

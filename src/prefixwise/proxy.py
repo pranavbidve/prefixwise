@@ -1702,7 +1702,8 @@ class PrefixwiseProxy:
                   file=sys.stderr)
         if misnamed and self._azure_warned.first(("named like", deployment)):
             print(azure_misnamed_warning(deployment, misnamed, rec.azure_model,
-                                         priced=self.collector.prices.rates_for(priced) is not None),
+                                         priced=self.collector.prices.rates_for(priced) is not None,
+                                         named_priced=self.collector.prices.rates_for(misnamed) is not None),
                   file=sys.stderr)
 
     def azure_pricing(self, deployment, provider: str, sent_model=None) -> dict:

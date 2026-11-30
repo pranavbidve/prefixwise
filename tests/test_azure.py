@@ -1998,6 +1998,27 @@ def test_a_named_like_deployment_whose_declared_row_has_no_rate_today_says_it_is
     assert _setting_lines(capsys) == [lapsed]
 
 
+def test_a_named_row_with_no_rate_today_is_said_to_leave_the_corrected_requests_unpriced(tmp_path, capsys):
+    """The model the name matches has no rate today (a promotion that ended): correcting the declaration
+    would leave its echoed requests unpriced, and the advice says so. Each side reads its own table."""
+    path = tmp_path / "p.json"
+    path.write_text(json.dumps({"models": {CLAUDE: {**T.models[CLAUDE], "valid_until": "2020-01-01"}}}))
+    table = PriceTable.load(str(path))
+    assert table.rates_for(CLAUDE) is None and table.rates_for("claude-opus-5") is not None
+    plain = _misnamed(CLAUDE, CLAUDE, "claude-opus-5")
+    lapsed = plain[:-1] + f" ('{CLAUDE}' has no rate today, so its requests would then be unpriced)."
+    entry = _foundry(Collector(Ledger(":memory:"), table), 0, CLAUDE, CLAUDE, "claude-opus-5")
+    assert entry.priced_model == "azure/us/claude-opus-5" and entry.cost is not None  # the declared price
+    assert _setting_lines(capsys) == [lapsed]
+    for prices, expected in ((str(path), lapsed), (None, plain)):  # an edge with the lapsed table, then the built-in
+        edge = _remote_edge(f"{CLAUDE}=claude-opus-5@us", prices=prices)
+        edge._forward = lambda *a, **k: (200, claude_reply(CLAUDE))
+        edge.handle("anthropic", {"model": CLAUDE, "max_tokens": 8, "messages": MESSAGES}, {},
+                    azure=azure_route("/anthropic/v1/messages"))
+        edge.close(timeout=1)
+        assert _setting_lines(capsys) == [expected]
+
+
 def test_a_name_of_the_other_provider_s_model_is_not_warned_of(capsys):
     """A declared model must be the provider's own (`azure_pricing`): an Azure OpenAI deployment named like a
     Claude row, or a Foundry one named like a GPT row, could not be declared as that model, so the advice to
