@@ -609,7 +609,9 @@ class StreamAccumulator:
         REST error shape: code, message, status)."""
         err = event.get("error")
         if isinstance(err, dict):  # (labelled as a Google error that is not streamed: its status, else its code)
-            self.error = str(err.get("status") or (f"http_{err['code']}" if err.get("code") else "upstream_error"))[:80]
+            google = err.get("status")
+            self.error = str(google if isinstance(google, str) and google else
+                             f"http_{err['code']}" if err.get("code") else "upstream_error")[:80]
             return
         usage = gemini_field(event, "usageMetadata")
         if isinstance(usage, dict):
@@ -1732,9 +1734,13 @@ class PrefixwiseProxy:
         row too, so error rates exist and every other rate has an honest
         denominator (docs/DATA.md). Never fails the request."""
         err = (payload or {}).get("error") if isinstance(payload, dict) else None
-        # (Gemini: Google's error carries no type; its `status`, INVALID_ARGUMENT say, is the label, as on a stream)
-        label = "status" if ctx.get("provider") == "gemini" else "type"
-        kind = error or (err.get(label) if isinstance(err, dict) else None) or f"http_{status}"
+        err = err if isinstance(err, dict) else {}
+        # Gemini: Google's error carries no type; its `status` (INVALID_ARGUMENT, say) is the label, as on a stream.
+        # Only Google's: Prefixwise's own error (_error: an upstream not reached, a body cut off or not JSON) has a
+        # numeric status and keeps its type, prefixwise_proxy_error, as on every provider.
+        google = err.get("status") if ctx.get("provider") == "gemini" else None
+        kind = (error or (google if isinstance(google, str) and google else None) or err.get("type")
+                or f"http_{status}")
         try:
             rec = self._record(ctx, status, [], error=str(kind)[:80])
         except Exception as exc:  # the request that could not be read may not be describable either

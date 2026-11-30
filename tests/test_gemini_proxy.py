@@ -146,6 +146,7 @@ class Google:
         self.requests, self.script, self.answer = [], [], None
         self.default = usage(8_000)
         self.status, self.lines, self.error_status = 200, None, "INVALID_ARGUMENT"
+        self.raw = None  # (status, content type, body, declared length): an answer that is not Google's JSON
         outer = self
 
         class H(BaseHTTPRequestHandler):
@@ -176,6 +177,15 @@ class Google:
             def do_POST(self):
                 self.keep("POST")
                 path, _, query = self.path.partition("?")
+                if outer.raw is not None:
+                    status, ctype, data, length = outer.raw
+                    self.send_response(status)
+                    self.send_header("Content-Type", ctype)
+                    self.send_header("Content-Length", str(length))
+                    self.end_headers()
+                    self.wfile.write(data)  # (fewer bytes than declared: cut off; the connection then closes)
+                    self.close_connection = True
+                    return
                 if outer.status != 200:
                     error = {"code": outer.status, "message": "API key not valid. Please pass a valid API key.",
                              "status": outer.error_status}
@@ -413,6 +423,32 @@ def test_google_s_error_is_relayed_and_is_a_failure_row_labelled_as_on_a_stream(
     # Google's own status where its error body has one, else http_<status>: the same label, streamed or not
     assert [(r[2], r[3]) for r in got] == [(None, "INVALID_ARGUMENT"), (None, "INVALID_ARGUMENT"),
                                            (None, "http_403"), (None, "http_503")]
+
+
+def test_an_answer_prefixwise_could_not_use_keeps_its_own_label(google, serve, otel_spans):
+    # Prefixwise's own error body (an upstream not reached, a body cut off, a reply that is not JSON) has a numeric
+    # `status`: it is not Google's, and the row keeps the label it has on every provider, which the report explains.
+    from prefixwise.findings import findings, render
+
+    proxy, port = serve(otel="genai")
+    html = b"<!DOCTYPE html><html><body><p>404. That's an error.</p></body></html>"
+    google.raw = (404, "text/html; charset=UTF-8", html, len(html))  # Google's own HTML 404 page
+    assert send(port, api_path(), request(), KEY)[0] == 404
+    assert send(port, vertex_path(method="streamGenerateContent") + "?alt=sse", request(), BEARER)[0] == 404
+    reply_json = json.dumps(reply(MODEL, usage(9_000))).encode()
+    google.raw = (200, "application/json", reply_json[:40], len(reply_json))  # cut off mid-body
+    assert send(port, api_path(), request(), KEY)[0] == 502
+    google.raw = None
+    google.server.shutdown()
+    google.server.server_close()  # nothing listens now: the upstream cannot be reached
+    assert send(port, api_path(), request(), KEY)[0] == 502
+    assert send(port, api_path(method="streamGenerateContent") + "?alt=sse", request(), KEY)[0] == 502
+    got = rows(proxy.ledger, 5)
+    assert [r[3] for r in got] == ["prefixwise_proxy_error"] * 5
+    spans = _spans_when(otel_spans, 5)
+    assert [span["error.type"] for span in spans] == ["prefixwise_proxy_error"] * 5
+    text = render(findings(proxy.ledger))
+    assert "5 x prefixwise_proxy_error" in text and "Prefixwise got no usable answer from the upstream" in text
 
 
 def test_an_error_sent_as_raw_json_inside_a_stream_is_read_as_google_s(google, serve):
@@ -728,6 +764,11 @@ def test_the_last_chunk_that_carries_usage_is_the_turn_s():
     blocked = StreamAccumulator("gemini")  # a prompt blocked outright: no candidates, and the answer ended
     blocked.feed_event({"promptFeedback": {"blockReason": "SAFETY"}, "usageMetadata": usage(100, out=0)})
     assert blocked.complete
+    for err, label in (({"code": 503, "status": "UNAVAILABLE"}, "UNAVAILABLE"), ({"code": 500}, "http_500"),
+                       ({"code": 500, "status": 500}, "http_500"), ({"status": ""}, "upstream_error")):
+        failed = StreamAccumulator("gemini")  # Google's status when it is one (a non-empty string), else the code
+        failed.feed_event({"error": err})
+        assert failed.error == label, err
 
 
 # -- the google-genai SDK ---------------------------------------------------------------------------------------------
@@ -840,6 +881,7 @@ def test_spans_follow_the_genai_conventions_for_gemini(google, serve, otel_spans
         assert span["gen_ai.usage.input_tokens"] == 9_000
         assert span["gen_ai.usage.cache_read.input_tokens"] == 8_192
         assert span["gen_ai.usage.output_tokens"] == 75
+        assert span["gen_ai.usage.reasoning.output_tokens"] == 20  # thoughtsTokenCount, inside output_tokens
         assert "gen_ai.usage.cache_write.input_tokens" not in span  # Gemini reports no write
         assert (span["gen_ai.request.max_tokens"], span["gen_ai.request.seed"],
                 span["gen_ai.request.choice.count"]) == (256, 7, 2)
@@ -857,3 +899,47 @@ def test_a_failed_gemini_call_is_an_error_span_with_google_s_status(google, serv
     [span] = _spans_when(otel_spans, 1)
     assert span["error.type"] == "RESOURCE_EXHAUSTED" and span["gen_ai.provider.name"] == "gcp.gemini"
     assert not any(k.startswith("gen_ai.usage.") for k in span)
+
+
+def test_a_span_s_input_adds_the_tool_use_prompt_and_the_ledger_does_not(google, serve, otel_spans):
+    # toolUsePromptTokenCount (a built-in tool's results: Google Search, code execution) is reported apart from
+    # promptTokenCount: the span's input is the whole input, as the GenAI registry's reference google-genai
+    # instrumentation computes it; the ledger keeps the prompt, which is what the cache is judged on.
+    proxy, port = serve(otel="genai")
+    meta = {**usage(9_000, cached=4_096, out=40), "toolUsePromptTokenCount": 300}
+    meta["totalTokenCount"] += 300
+    google.script = [meta, meta]
+    send(port, api_path(), request(), KEY)
+    send(port, api_path(method="streamGenerateContent") + "?alt=sse", request(), KEY)
+    for span in _spans_when(otel_spans, 2):
+        assert span["gen_ai.usage.input_tokens"] == 9_300
+        assert span["gen_ai.usage.cache_read.input_tokens"] == 4_096 and span["gen_ai.usage.output_tokens"] == 40
+        assert "gen_ai.usage.reasoning.output_tokens" not in span  # no thoughtsTokenCount: none reported
+    assert [r[4] for r in rows(proxy.ledger, 2)] == [9_000, 9_000]
+    # (and the tool-use prompt is still billed, at the input rate)
+    assert rows(proxy.ledger)[0][1] == pytest.approx(cost_of(MODEL, meta))
+
+
+def test_a_stream_s_finish_reasons_are_in_candidate_order(google, serve, otel_spans):
+    # candidateCount 2: candidate 1 ends first (MAX_TOKENS), candidate 0 in the last chunk (STOP); the span lists
+    # them in the order of the candidates, as a response that is not streamed does
+    proxy, port = serve(otel="genai")
+
+    def cand(i, text, finish=None):
+        c = {"content": {"role": "model", "parts": [{"text": text}]}, "index": i}
+        return {**c, "finishReason": finish} if finish else c
+    meta = usage(9_000, out=80)
+    events = [{"candidates": [cand(0, "Yes, "), cand(1, "No.", "MAX_TOKENS")], "modelVersion": MODEL,
+               "responseId": "r-2", "usageMetadata": {"promptTokenCount": 9_000, "totalTokenCount": 9_000}},
+              {"candidates": [cand(0, "take an umbrella.", "STOP")], "modelVersion": MODEL, "responseId": "r-2",
+               "usageMetadata": meta}]
+    google.lines = sse(events)
+    body = request(generationConfig={"candidateCount": 2})
+    send(port, api_path(method="streamGenerateContent") + "?alt=sse", body, KEY)
+    [span] = _spans_when(otel_spans, 1)
+    assert tuple(span["gen_ai.response.finish_reasons"]) == ("STOP", "MAX_TOKENS")
+    assert span["gen_ai.request.choice.count"] == 2
+    acc = StreamAccumulator("gemini")
+    for line in sse(events):
+        acc.feed(line)
+    assert acc.payload["candidates"] == [{"index": 0, "finishReason": "STOP"}, {"index": 1, "finishReason": "MAX_TOKENS"}]

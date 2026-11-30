@@ -158,8 +158,15 @@ class Spans:
         # (generationConfig) and response fields (usageMetadata, modelVersion, responseId, each candidate's
         # finishReason) put where the attributes below read every other provider's.
         gemini = entry.provider == "gemini"
+        extra_input, reasoning = 0, None
         if gemini:
             seen = gemini_response(payload)
+            # The span's input is the whole input across modalities (the GenAI registry's input_tokens), as the
+            # registry's reference google-genai instrumentation computes it: promptTokenCount plus
+            # toolUsePromptTokenCount, which Google reports apart (the ledger keeps the prompt alone). Reasoning
+            # output is thoughtsTokenCount, already in output_tokens.
+            extra_input = _int(gemini_field(seen["usage"], "toolUsePromptTokenCount")) or 0
+            reasoning = _int(gemini_field(seen["usage"], "thoughtsTokenCount"))
             config = gemini_field(body, "generationConfig")
             config = config if isinstance(config, dict) else {}
             candidates = gemini_field(payload, "candidates")
@@ -215,8 +222,10 @@ class Spans:
             if verdict and payload.get("usage"):  # counts the provider reported; none reported, none set
                 # input_tokens includes cache reads and writes (the spec's rule for Anthropic, whose
                 # own input_tokens excludes them); the cache counts only when non-zero.
-                attrs["gen_ai.usage.input_tokens"] = int(entry.prompt_tokens)
+                attrs["gen_ai.usage.input_tokens"] = int(entry.prompt_tokens) + extra_input
                 attrs["gen_ai.usage.output_tokens"] = int(entry.completion_tokens or 0)
+                if reasoning is not None:
+                    attrs["gen_ai.usage.reasoning.output_tokens"] = reasoning
                 if entry.cached_tokens:
                     attrs["gen_ai.usage.cache_read.input_tokens"] = int(entry.cached_tokens)
                 if entry.cache_write_tokens:

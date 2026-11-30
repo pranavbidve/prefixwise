@@ -60,7 +60,7 @@ notice; it never stops the proxy or your app.
 | `gen_ai.usage.input_tokens` | all prompt tokens, cache reads and writes included (for Anthropic, `input_tokens + cache_read + cache_creation`, as the spec computes it). Set only when the provider reported usage |
 | `gen_ai.usage.cache_read.input_tokens`, `gen_ai.usage.cache_write.input_tokens` | when non-zero |
 | `gen_ai.usage.output_tokens` | |
-| Gemini's usage | from `usageMetadata` (a stream's last chunk that carries one): input is `promptTokenCount`, which includes the cache read, `cachedContentTokenCount`; output is `candidatesTokenCount` plus `thoughtsTokenCount`; no cache write, which Gemini does not report. `toolUsePromptTokenCount` has no GenAI attribute and is in none of these |
+| Gemini's usage | from `usageMetadata` (a stream's last chunk that carries one): input is `promptTokenCount`, which includes the cache read, `cachedContentTokenCount`, plus `toolUsePromptTokenCount`, which Google reports apart (as the GenAI registry's reference google-genai instrumentation counts it; the ledger's prompt tokens leave it out); output is `candidatesTokenCount` plus `thoughtsTokenCount`, and `gen_ai.usage.reasoning.output_tokens` is `thoughtsTokenCount` when reported; no cache write, which Gemini does not report |
 | `gen_ai.conversation.id` | the session id, only when the client gave one: never one Prefixwise made up, and never a user id used as a session (Anthropic `metadata.user_id`, LiteLLM's `user`) |
 | `gen_ai.conversation.compacted` | `true` when the client signalled a compaction |
 | `prefixwise.cache.cause` | the miss cause (`none` for a hit; see the README's cause table) |
