@@ -57,6 +57,9 @@ Each release:
 5. Once that workflow has finished (the version is on PyPI), move the minor tag the GitHub Action resolves
    (`uses: tejachavali/prefixwise@v0.3`) to the release: `git fetch --tags --force origin && git tag -f v0.3 v0.3.0 &&
    git push -f origin v0.3`. Moved earlier, a job on the minor tag could use inputs the PyPI version does not know.
+   On a new minor version (`v0.13.0`), the same commands create the new minor tag (`v0.13`), and the previous one
+   (`v0.12`) is left where it is. The release commit already points the README and the GUIDE at the new tag, so
+   create it as soon as the workflow has finished.
 
 ## Security
 
