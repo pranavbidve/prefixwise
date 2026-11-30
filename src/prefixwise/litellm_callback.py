@@ -59,7 +59,8 @@ A call that was not streamed has Google's own response in LiteLLM's log (`origin
 usageMetadata is rebuilt from LiteLLM's usage (`_gemini_usage`). A stream without Google's usage is not
 recorded (LiteLLM 1.108 leaves its counts at 0, 1.111 puts its own estimate there), nor is an answer
 LiteLLM continued over several requests (long decode), whose usage it sums, nor a stream that reports a tools'
-prompt and may have been grounded with Search or Maps (`_may_be_grounded`: LiteLLM adds that prompt to its count
+prompt and may have been grounded with Search or Maps, or used an explicit cache that may hold such a tool
+(`_may_be_grounded`: LiteLLM adds that prompt to its count
 chunk by chunk, and the assembled stream does not say whether it did), nor a Gemini call whose body LiteLLM
 passed on to no callback. With cache_control, LiteLLM
 first creates an explicit cache (cachedContents, logged before the call but never as a success, so never a
@@ -276,8 +277,12 @@ def _may_be_grounded(sent: dict, details: dict) -> bool:
     each chunk's own candidates, while the stream it assembles takes prompt_tokens from the last chunk with
     usage and the grounding counts from any chunk (a candidate with neither content nor a finishReason sets
     none). Nothing else in the assembled stream says which, in 1.108 or 1.111. True when the counts say it was
-    grounded, or when the request offered a tool that can ground (anything but `_UNGROUNDED_TOOLS`)."""
+    grounded, or when the request offered a tool that can ground (anything but `_UNGROUNDED_TOOLS`), or named an
+    explicit cache (`cachedContent`), whose tools are not in the request: with cache_control LiteLLM moves the
+    tools into the cache it creates, and a cache the caller names holds its own."""
     if details.get("web_search_requests") or details.get("google_maps_grounding_requests"):
+        return True
+    if gemini_field(sent, "cachedContent"):
         return True
     tools = gemini_field(sent, "tools")
     return any(not isinstance(tool, dict) or set(tool) - _UNGROUNDED_TOOLS
@@ -912,7 +917,9 @@ class PrefixwiseCallback(_Base):
                 payload["candidates"] = [{k: gemini_field(c, k) for k in ("index", "finishReason")
                                           if gemini_field(c, k) is not None} for c in candidates if isinstance(c, dict)]
         else:
-            if _int(details.get("tool_use_tokens")) and _may_be_grounded(sent, details):
+            # Only a stream: a call that was not streamed has one response, whose candidates LiteLLM read for both
+            # its grounding and its prompt count, so its usage is rebuilt exactly.
+            if streamed and _int(details.get("tool_use_tokens")) and _may_be_grounded(sent, details):
                 self._gemini_not_recorded("grounded", "a LiteLLM Gemini stream that may have been grounded with "
                                           "Google Search or Maps reported a tools' prompt, which LiteLLM adds to "
                                           "its prompt count or not chunk by chunk, so the prompt is not known")

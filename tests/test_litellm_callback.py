@@ -2,6 +2,7 @@
 
 import asyncio
 import json
+import re
 import threading
 import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -1501,16 +1502,61 @@ def test_a_stream_that_may_be_grounded_with_a_tools_prompt_is_not_recorded(googl
     assert capsys.readouterr().err.count("may have been grounded") == 1
 
 
-def test_a_stream_with_a_tools_prompt_and_no_tool_that_can_ground_is_recorded(google, cb, recorded):
+FUNCTION_TOOL = {"type": "function", "function": {"name": "read", "parameters": {"type": "object", "properties": {}}}}
+
+
+@pytest.mark.parametrize("tools,sent", [([FUNCTION_TOOL, {"codeExecution": {}}], {"functionDeclarations", "codeExecution"}),
+                                        ([{"urlContext": {}}, {"codeExecution": {}}], {"urlContext", "codeExecution"})])
+def test_a_stream_with_a_tools_prompt_and_no_tool_that_can_ground_is_recorded(google, cb, recorded, tools, sent):
     """Function declarations, code execution and URL context do not ground with Search or Maps: LiteLLM always adds
-    the tools' prompt, and it is taken back out exactly."""
-    tools = [{"type": "function", "function": {"name": "read", "parameters": {"type": "object", "properties": {}}}}]
+    the tools' prompt, and it is taken back out exactly. (LiteLLM drops URL context next to function tools, so
+    the two are offered apart.)"""
     meta = gmeta(9_000, cached=8_192, out=55, tool_use=300)
     google.script = [meta]
     gcall(google, f"gemini/{GEMINI}", gconv(1), stream=True, tools=tools, litellm_session_id="g-fn")
+    keys = {re.sub(r"_(\w)", lambda m: m.group(1).upper(), k) for t in google.sent()[0]["tools"] for k in t}
+    assert keys == sent  # the tools LiteLLM sent
     [row] = grows(cb, 1)
     assert row[5:8] == (9_000, 8_192, 55)
     assert {k: recorded[0][2]["usageMetadata"].get(k) for k in COUNTS} == {k: meta.get(k) for k in COUNTS}
+
+
+@pytest.mark.parametrize("tool_use", [300, 0])
+def test_a_stream_through_an_explicit_cache_with_a_tools_prompt_is_not_recorded(google, cb, recorded, capsys,
+                                                                                tool_use):
+    """With cache_control, LiteLLM moves the request's tools (here Google Search) into the cache it creates, so the
+    request it sends names the cache and carries no tools: a stream that reports a tools' prompt may have been
+    grounded, and is left out (grounding on a last chunk with no content made LiteLLM's count 8,700). With no
+    tools' prompt, the same stream is exact, and recorded."""
+    google.chunker = LAYOUTS["metadata_only_last"]
+    google.cache_tokens = 6_000
+    google.script = [gmeta(9_000, cached=6_000, out=55, tool_use=tool_use)]
+    msgs = [{"role": "system", "content": [{"type": "text", "text": GSYSTEM, "cache_control": {"type": "ephemeral"}}]},
+            {"role": "user", "content": "What is the weather in Paris?"}]
+    gcall(google, f"gemini/{GEMINI}", msgs, stream=True, tools=SEARCH_TOOL, litellm_session_id=f"g-cached{tool_use}")
+    [sent] = google.sent()
+    assert sent.get("cachedContent") and not ({"tools"} & set(sent))  # the tools went into the cache
+    if tool_use:
+        time.sleep(0.5)
+        assert grows(cb, 1, timeout=0.5) == [] and recorded == []
+        assert capsys.readouterr().err.count("may have been grounded") == 1
+    else:
+        [row] = grows(cb, 1)
+        assert row[5:8] == (9_000, 6_000, 55)
+
+
+def test_a_call_not_streamed_rebuilds_a_grounded_tools_prompt_exactly():
+    """Not streamed, LiteLLM reads one response for both its grounding and its prompt count, so usage rebuilt from it
+    (when Google's own response is not in hand) is exact, grounded or not: it is recorded."""
+    spy = _Spy()
+    c = PrefixwiseCallback(recorder=spy)
+    grounded = {"prompt_tokens": 9_000, "completion_tokens": 55, "total_tokens": 9_055,
+                "prompt_tokens_details": {"cached_tokens": 8_192, "tool_use_tokens": 300, "web_search_requests": 1}}
+    c.log_success_event(_gkw(sent={"contents": [{"role": "user", "parts": [{"text": "hi"}]}], "tools": SEARCH_TOOL}),
+                        _GeminiResponse(grounded), None, None)
+    [(_, _, response, kw)] = spy.calls
+    assert kw["stream"] is False and response["usageMetadata"]["promptTokenCount"] == 9_000
+    assert response["usageMetadata"]["toolUsePromptTokenCount"] == 300
 
 
 @pytest.mark.parametrize("stream", [False, True])
