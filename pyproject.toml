@@ -43,7 +43,7 @@ prefixwise = "prefixwise.pytest_plugin"  # names each test to `prefixwise check`
 engines = ["pyzmq>=25", "msgspec>=0.18"]
 otel = ["opentelemetry-sdk>=1.30", "opentelemetry-exporter-otlp-proto-http>=1.30"]
 log = ["redis>=5"]
-dev = ["pytest", "pyzmq>=25", "msgspec>=0.18", "prometheus-client", "openai", "anthropic", "litellm[mcp]", "opentelemetry-sdk>=1.30", "opentelemetry-exporter-otlp-proto-http>=1.30", "redis>=5", "boto3"]
+dev = ["pytest", "pyzmq>=25", "msgspec>=0.18", "prometheus-client", "openai", "anthropic", "litellm[mcp]", "opentelemetry-sdk>=1.30", "opentelemetry-exporter-otlp-proto-http>=1.30", "redis>=5", "boto3", "google-genai"]
 
 # PyPI shows README.md as the project page. Its links are relative to the repository (docs/, experiments/,
 # benchmarks/, the top-level .md files), which PyPI cannot resolve, so the build rewrites them to GitHub.

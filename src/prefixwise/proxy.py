@@ -17,6 +17,8 @@ Endpoints:
 - POST /v1/chat/completions  (OpenAI-compatible)
 - POST /v1/responses         (OpenAI Responses API, comparison_response_id chained)
 - POST /v1/messages          (Anthropic-compatible, diagnostics chained)
+- POST .../models/<model>:generateContent, :streamGenerateContent  (Gemini's own API and Vertex AI's,
+  recorded only in front of a Google host, forwarded as received; never sent PREFIXWISE_API_KEY)
 - POST /tasks               (record a task outcome)
 - GET  /health, GET /ledger  (ledger roll-up as JSON)
 - GET  /requests/<id>       (one ledger entry, by X-Prefixwise-Request-Id)
@@ -68,13 +70,14 @@ from .details import Facts, body_facts, cache_key_digest, keeps_thinking, usage_
 from .diagnostics import anthropic_diagnostics
 from .fingerprint import Fingerprinter, cache_markers, without_cache_markers
 from .fixes import apply_fixes, auto_breakpoints, cache_key_for, parse_fixes
-from .gemini import extract_blocks as gemini_blocks
+from .gemini import extract_blocks as gemini_blocks, field as gemini_field, read_response as gemini_response
+from .gemini import request_params as gemini_params
 from . import api
 from .pricing import PriceTable, breakdown, cache_reported, completion_tokens_of, normalize_usage  # noqa: F401 (re-exported)
 from .pricing import (AZURE_SETTING, WarnOnce, azure_declared, azure_misnamed_warning,
                       azure_passed_over_warning, azure_priced_as, azure_substitution_warning,
                       parse_azure_deployments, vertex_location)
-from .engines import azure_host, host_in
+from .engines import azure_host, gemini_host, host_in
 from .ledger import Ledger, LedgerEntry
 from .collector import (Collector, LANE_THREADS, MAX_SESSIONS, _CONVERSATION, _Lane,  # noqa: F401 (re-exported)
                         _SessionMap, _best_parent, _identity)
@@ -490,6 +493,8 @@ class StreamAccumulator:
     fallback, the `fallback_message` entry of `usage.iterations`. With keep_content (a message
     thread's response, whose reply is part of the thread's conversation) the content blocks are
     rebuilt too, as the non-streamed response would carry them.
+
+    Gemini (streamGenerateContent): each event is a GenerateContentResponse chunk; see _feed_gemini.
     """
 
     def __init__(self, provider: str, suppress_usage_chunk: bool = False, api: str = "chat",
@@ -500,7 +505,7 @@ class StreamAccumulator:
         self.keep_content = keep_content and provider == "anthropic"
         self._blocks: dict = {}  # index -> content block being rebuilt (keep_content)
         self._partial: dict = {}  # index -> a tool call's input JSON so far
-        self.payload: dict = {"usage": {}}
+        self.payload: dict = {} if provider == "gemini" else {"usage": {}}
         self.saw_usage = False
         self.done = False  # the stream's terminal event was seen: the client has the whole answer
         # The model finished its answer (a finish_reason, a stop_reason): the stream is whole even if
@@ -541,6 +546,9 @@ class StreamAccumulator:
         if self.provider == "anthropic":
             self._feed_anthropic(event)
             return True
+        if self.provider == "gemini":
+            self._feed_gemini(event)
+            return True
         if self.api == "responses":
             self._feed_responses(event)
             return True
@@ -568,6 +576,33 @@ class StreamAccumulator:
             if self.suppress_usage_chunk and not choices:
                 return False
         return True
+
+    def _feed_gemini(self, event: dict) -> None:
+        """Gemini: the usage is that of the last chunk that carries `usageMetadata` (each carries the
+        counts so far, and the last the whole turn's; on Vertex AI the earlier chunks may carry none);
+        the model that answered (`modelVersion`) and the response id are on every chunk. A candidate's
+        `finishReason`, or a prompt blocked outright (`promptFeedback.blockReason`, with no candidates),
+        ends the answer: Gemini sends no terminal event. An `error` object is an error event (Google's
+        REST error shape: code, message, status)."""
+        err = event.get("error")
+        if isinstance(err, dict):
+            self.error = str(err.get("status") or err.get("code") or "upstream_error")[:80]
+            return
+        usage = gemini_field(event, "usageMetadata")
+        if isinstance(usage, dict):
+            self.payload["usageMetadata"] = usage
+            self.saw_usage = True
+        for name in ("modelVersion", "responseId"):
+            value = gemini_field(event, name)
+            if value:
+                self.payload[name] = value
+        candidates = gemini_field(event, "candidates")
+        if isinstance(candidates, list) and any(isinstance(c, dict) and gemini_field(c, "finishReason")
+                                                for c in candidates):
+            self.finished = True
+        feedback = gemini_field(event, "promptFeedback")
+        if isinstance(feedback, dict) and gemini_field(feedback, "blockReason"):
+            self.finished = True
 
     def _feed_responses(self, event: dict) -> None:
         """Responses API: every response.* lifecycle event carries the response
@@ -944,8 +979,9 @@ class PrefixwiseProxy:
         return (self.upstreams.get("openai") or self.upstream_url).removesuffix("/v1")
 
     def engine_for(self, provider: str) -> str | None:
-        """The engine behind this provider's upstream, or None (a hosted API through the same proxy)."""
-        if self.engine_providers is not None and provider not in self.engine_providers:
+        """The engine behind this provider's upstream, or None (a hosted API through the same proxy). Gemini's
+        requests are recorded only on Google's own hosts (`gemini_route`): never an engine's."""
+        if provider == "gemini" or (self.engine_providers is not None and provider not in self.engine_providers):
             return None
         return self.engine
 
@@ -1296,9 +1332,13 @@ class PrefixwiseProxy:
             # key, pinned to one cache slot (LiteLLM declines to key on a plain user id for that reason).
             if inject("prompt_cache_key", cache_key_for(session_id, self.fingerprinter.hmac_key)):
                 fixes_applied = [*fixes_applied, "cache_key"]
-        # Caches are per model and per workspace (credentials), so both are in the prefix key.
-        credential = hashlib.sha256((headers.get("x-api-key") or headers.get("api-key") or headers.get("authorization")
-                                     or self.api_key or "").encode()).hexdigest()[:12]
+        # Caches are per model and per workspace (credentials), so both are in the prefix key. (Gemini: the
+        # client's own key, in its header or its URL, or its Google token; the proxy's key never goes there.)
+        given_key = ((headers.get("x-goog-api-key") or gemini_query_key(headers.get(QUERY_KEY))
+                      or headers.get("authorization")) if provider == "gemini" else
+                     (headers.get("x-api-key") or headers.get("api-key") or headers.get("authorization")
+                      or self.api_key))
+        credential = hashlib.sha256((given_key or "").encode()).hexdigest()[:12]
         hmac_key = self.fingerprinter.hmac_key
         facts = body_facts(provider, judged, model=str(body.get("model", "")), credential=credential,
                            hmac_key=hmac_key, rendered=thread_lane)
@@ -1459,7 +1499,8 @@ class PrefixwiseProxy:
         """Classify and record one completed request from its (rebuilt) payload: build the turn
         record (the edge's half) and hand it to the collector."""
         provider = ctx["provider"]
-        usage = payload.get("usage") or {}
+        # (Gemini: the response's usageMetadata; a streamed answer's, from its last chunk that carries one)
+        usage = gemini_response(payload)["usage"] if provider == "gemini" else payload.get("usage") or {}
         prompt_tokens, cached = normalize_usage(provider, usage)
         # Fingerprint what the provider actually received: with a fix on,
         # that is the rewritten request, not the client's original; for a thread's continue request,
@@ -1560,6 +1601,19 @@ class PrefixwiseProxy:
         fallback = ctx.get("fallback")
         model = _storable(fallback) if fallback else ctx["model"]
         thread = ctx.get("thread") or {}
+        if provider == "gemini":
+            # Gemini's own request and response fields (prefixwise.gemini): its parameters, no cache markers, and
+            # the model that answered (modelVersion), which step 1's rules judge and price by (served_model).
+            seen = gemini_response(payload)
+            params = gemini_params(judged, self.fingerprinter.hmac_key)
+            has_breakpoint, response_model, response_id = False, seen["response_model"], seen["response_id"]
+        else:
+            params = {k: param_fingerprint(judged.get(k), self.fingerprinter.hmac_key)
+                      for k in PARAM_KEYS if judged.get(k) is not None}
+            # the request the provider received: with auto_breakpoints on, the markers Prefixwise placed
+            has_breakpoint = has_cache_breakpoint(ctx.get("judge_body") or ctx.get("forward_body") or body)
+            response_model = model if fallback else str(payload["model"]) if payload.get("model") else None
+            response_id = payload.get("id")
         return TurnRecord(
             provider=provider, api=ctx.get("api") or "chat", model=model, session_id=ctx["session_id"],
             agent_id=ctx["agent_id"], request_id=ctx["request_id"], task_id=ctx["task_id"],
@@ -1568,23 +1622,21 @@ class PrefixwiseProxy:
             compaction_event=bool(ctx["compaction_event"]), stream=bool(ctx.get("stream")),
             previous_response_id=(str(body["previous_response_id"]) if ctx.get("api") == "responses"
                                   and body.get("previous_response_id") else None),
-            blocks=fps, params={k: param_fingerprint(judged.get(k), self.fingerprinter.hmac_key)
-                                for k in PARAM_KEYS if judged.get(k) is not None},
-            # the request the provider received: with auto_breakpoints on, the markers Prefixwise placed
-            has_breakpoint=has_cache_breakpoint(ctx.get("judge_body") or ctx.get("forward_body") or body),
+            blocks=fps, params=params, has_breakpoint=has_breakpoint,
             ttl_seconds=ctx.get("ttl_seconds"), facts=facts,
             fixes_applied=list(ctx.get("fixes_applied") or []),
             sent_at=ctx.get("span_start") or ctx.get("sent_at") or facts.done_at,
             engine=self.engine_for(provider), engine_caches=self.engine_caches, engine_verdict=verdict,
             engine_block=getattr(self.engine_events, "block_size", None) if self.engine_for(provider) else None,
             status=status, error=error, usage=usage,
-            response_model=(model if fallback else str(payload["model"]) if payload.get("model") else None),
+            response_model=response_model,
             vertex_location=ctx.get("vertex_location"),
             azure_zone=ctx.get("azure_zone"), azure_model=ctx.get("azure_model"),
             azure_deployment=ctx.get("azure_deployment"),
             fallback_from=ctx["model"] if fallback is not None else None,
             thread_start_unseen=thread.get("kind") == "continue" and not thread.get("seen"),
-            response_id=payload.get("id"), native_reason=native_reason_from(payload) if payload else None,
+            response_id=response_id,
+            native_reason=native_reason_from(payload) if payload and provider != "gemini" else None,
             latency_ms=ctx.get("upstream_ms"), overhead_ms=self._overhead_ms(ctx), done_at=facts.done_at)
 
     def finalize_safely(self, ctx: dict, status: int, payload: dict) -> tuple[dict, LedgerEntry | None]:
@@ -1679,6 +1731,19 @@ class PrefixwiseProxy:
 
     # -- non-streaming ---------------------------------------------------------------
 
+    def gemini_route(self, path: str) -> dict | None:
+        """`gemini_route(path)` when the upstream is one of Google's Gemini hosts (`_gemini_upstream`), else
+        None: a Gemini path to any other upstream (an OpenAI-compatible gateway, a mock) passes through
+        unrecorded, as it always has."""
+        found = gemini_route(path)
+        return found if found is not None and not self.mock and self._gemini_upstream() else None
+
+    def _gemini_upstream(self) -> bool:
+        """The upstream a Gemini path is sent to (the one `target` picks for it) is a Google host that serves
+        generateContent: generativelanguage.googleapis.com, aiplatform.googleapis.com or
+        <location>-aiplatform.googleapis.com (engines.gemini_host)."""
+        return gemini_host(self.upstreams.get("openai", self.upstream_url))
+
     def azure_route(self, path: str) -> dict | None:
         """`azure_route(path)` when the upstream for its provider is an Azure host, else None: an
         /openai/... or /anthropic/... path to any other upstream (Groq, DeepSeek, a gateway) is handled
@@ -1741,9 +1806,15 @@ class PrefixwiseProxy:
         return out
 
     def prepare_route(self, provider: str, body: dict, headers: dict[str, str] | None = None,
-                      api: str = "chat", google: dict | None = None, azure: dict | None = None) -> dict:
+                      api: str = "chat", google: dict | None = None, azure: dict | None = None,
+                      gemini: dict | None = None) -> dict:
         """prepare_safely(), for a request that came by one of Google Cloud's paths (`google_route`) or
-        Azure's (`azure_route`), or to an Azure upstream, too.
+        Azure's (`azure_route`), or to an Azure upstream, or by one of Gemini's (`gemini_route`), too.
+
+        Gemini (generateContent, streamGenerateContent): the model is the URL's, and on Vertex AI the
+        location too. The request is judged and recorded with that model (as the client named it), priced
+        in that location, and forwarded as received to the same path: nothing added, no fix (only
+        Prefixwise's own fields are removed). It streams by its path, not by its body.
 
         Vertex AI's rawPredict names the model and the location in its URL, not in the body: the
         request is judged and recorded with that model (as the client named it) and priced in that
@@ -1755,6 +1826,18 @@ class PrefixwiseProxy:
         do not take, prompt_cache_options among them), to the same path, and priced in the zone its
         deployment is declared in. The deployment is the URL's on /openai/deployments/<name>/..., which
         also stands for the model when the body names none; elsewhere it is the body's `model`."""
+        if gemini is not None:
+            judged = {**body, "model": gemini["model"]}  # (the body names no model: the URL does)
+            ctx = self.prepare_safely("gemini", judged, headers, api=api, as_received=True)
+            if "model" in body:
+                ctx["forward_body"]["model"] = body["model"]
+            else:
+                ctx["forward_body"].pop("model", None)
+            ctx["stream"] = gemini["stream"]
+            if gemini.get("location"):
+                ctx["vertex_location"] = vertex_location(gemini["location"])
+            ctx["route"] = gemini
+            return ctx
         if azure is not None and not self._azure_upstream(provider):
             azure = None  # an Azure path to another upstream: handled as on any upstream
         if google is None and azure is None and self._azure_upstream(provider):
@@ -1786,16 +1869,17 @@ class PrefixwiseProxy:
 
     def handle(self, provider: str, body: dict, headers: dict[str, str] | None = None,
                api: str = "chat", google: dict | None = None,
-               azure: dict | None = None) -> tuple[dict, LedgerEntry | None]:
+               azure: dict | None = None, gemini: dict | None = None) -> tuple[dict, LedgerEntry | None]:
         """Classify, forward, and record one non-streaming request.
 
         Returns (result, entry). result["status"] and result["response"]
         are the upstream status and payload, returned to the client
         unchanged. On an upstream error nothing is classified or
-        recorded (no usage to score) and entry is None. google, azure: the request
-        came by a Google Cloud path (`google_route`) or an Azure one (`azure_route`).
+        recorded (no usage to score) and entry is None. google, azure, gemini: the request
+        came by a Google Cloud path (`google_route`), an Azure one (`azure_route`) or a Gemini one
+        (`PrefixwiseProxy.gemini_route`).
         """
-        ctx = self.prepare_route(provider, body, headers, api=api, google=google, azure=azure)
+        ctx = self.prepare_route(provider, body, headers, api=api, google=google, azure=azure, gemini=gemini)
         if ctx["stream"]:
             self.response_started(ctx)  # not sent at all: nothing in flight
             return {"request_id": ctx["request_id"], "status": 400, "cause": None,
@@ -1935,7 +2019,8 @@ class PrefixwiseProxy:
         # Google Cloud takes the client's own Google token (Authorization), never an Anthropic key,
         # and the client's x-goog-* headers (a quota project, for one) with it.
         kind = (route or {}).get("kind")
-        google = kind in ("vertex", "managed") or self._google_upstream(provider)
+        # (a Gemini route is only taken for a Google host, and its client's own key or token is what Google reads)
+        google = kind in ("vertex", "managed", "gemini") or provider == "gemini" or self._google_upstream(provider)
         azure = self._azure_upstream(provider)  # an Azure route exists only for an Azure upstream
         headers = self._passed(client_headers, provider, google, azure)
         # No x-session-id of Prefixwise's own: a router with session affinity routes on it, and a
@@ -1952,6 +2037,8 @@ class PrefixwiseProxy:
                 headers.pop("authorization", None)
             if kind != "vertex":  # Vertex AI's version is in the body
                 headers.setdefault("anthropic-version", ANTHROPIC_VERSION)
+        elif provider == "gemini":
+            pass  # the client's x-goog-api-key, ?key= or Authorization: Bearer, as sent; never PREFIXWISE_API_KEY
         elif self.api_key and not google:
             headers["authorization"] = f"Bearer {self.api_key}"
         path = ((route or {}).get("path") or ("/v1/messages" if provider == "anthropic"
@@ -2023,7 +2110,7 @@ class PrefixwiseProxy:
         Returns (status, content type, body)."""
         if self.mock:
             return 404, "application/json", json.dumps(_error(
-                404, f"{raw_path} is not available in mock mode (no upstream)")).encode()
+                404, f"{scrub_url_keys(raw_path)} is not available in mock mode (no upstream)")).encode()
         on_google = _GOOGLE_PROJECT_PATH.match(raw_path) is not None  # a Google Cloud path (count-tokens, ...)
         vertex = on_google and "/publishers/" in raw_path.partition("?")[0]
         anthropic = raw_path.startswith("/v1/messages") or "anthropic-version" in client_headers \
@@ -2171,7 +2258,7 @@ class PrefixwiseProxy:
         """
         provider, fwd, api = ctx["provider"], ctx["forward_body"], ctx.get("api", "chat")
         injected = False
-        if (provider != "anthropic" and api != "responses"  # Responses always report usage
+        if (provider not in ("anthropic", "gemini") and api != "responses"  # Responses always report usage
                 and not ctx.get("bare")  # forwarded as received: nothing added
                 and (provider, "stream_options") not in self.rejected_fields
                 # Azure: only where Azure documents the field (azure_usage_documented)
@@ -2412,6 +2499,49 @@ def google_route(path: str) -> dict | None:
     return None
 
 
+# Gemini's own API (generateContent), as a client pointed at the proxy sends it: the Gemini API
+# (/v1beta/models/<model>:generateContent, :streamGenerateContent?alt=sse, and the same under /v1) and Vertex AI
+# (/v1/projects/<p>/locations/<l>/publishers/google/models/<model>:generateContent and :streamGenerateContent; the
+# google-genai SDK sends /v1beta1/...). Recorded only to a Google host (PrefixwiseProxy.gemini_route). countTokens,
+# embedContent, cachedContents, files and Gemini's other paths do not match and pass through unrecorded.
+_GEMINI_API_PATH = re.compile(r"/v1(?:beta|alpha)?/models/(?P<model>[^/:]+):(?P<method>generateContent|streamGenerateContent)")
+_GEMINI_VERTEX_PATH = re.compile(r"/v1[a-z0-9]*/projects/[^/]+/locations/(?P<location>[^/]+)/publishers/google/models/"
+                                 r"(?P<model>[^/:]+):(?P<method>generateContent|streamGenerateContent)")
+
+
+def gemini_route(path: str) -> dict | None:
+    """The Gemini path a request came by (its query string removed), or None: {"kind": "gemini", "path",
+    "model", "location" (Vertex AI's; None on the Gemini API), "stream"}. Whether it is recorded also
+    depends on the upstream (PrefixwiseProxy.gemini_route)."""
+    m = _GEMINI_VERTEX_PATH.fullmatch(path) or _GEMINI_API_PATH.fullmatch(path)
+    if not m:
+        return None
+    location = m.groupdict().get("location")
+    return {"kind": "gemini", "path": path, "model": urllib.parse.unquote(m.group("model")),
+            "location": urllib.parse.unquote(location) if location else None,
+            "stream": m.group("method") == "streamGenerateContent"}
+
+
+def gemini_query_key(query: str | None) -> str | None:
+    """The Gemini API key a client put in its URL (`?key=`), or None."""
+    if not query:
+        return None
+    try:
+        values = urllib.parse.parse_qs(query, keep_blank_values=True).get("key")
+    except ValueError:
+        return None
+    return values[-1] if values else None
+
+
+_URL_KEY = re.compile(r"([?&;](?:key|api_key|apikey|api-key)=)[^&#\s'\"]*", re.IGNORECASE)
+
+
+def scrub_url_keys(text) -> str:
+    """Text that may hold a URL (a request path, an error) with any key in a query string (`?key=`, the
+    Gemini API's) replaced by `...`: a key never reaches Prefixwise's logs, errors or records."""
+    return _URL_KEY.sub(r"\1...", str(text))
+
+
 # Azure's paths, as a client pointed at the proxy sends them (its base URL the proxy's, in place of
 # https://<resource>.openai.azure.com or https://<resource>.services.ai.azure.com). Azure OpenAI's v1 API
 # (/openai/v1/...), its deployment path (/openai/deployments/<deployment>/chat/completions?api-version=...),
@@ -2500,7 +2630,8 @@ class PrefixwiseHTTPServer(ThreadingHTTPServer):
         exc = sys.exc_info()[1]
         if isinstance(exc, (BrokenPipeError, ConnectionResetError, ConnectionAbortedError, TimeoutError)):
             return
-        print(f"prefixwise: error serving {client_address[0]}: {type(exc).__name__}: {exc}", file=sys.stderr)
+        print(f"prefixwise: error serving {client_address[0]}: {type(exc).__name__}: {scrub_url_keys(exc)}",
+              file=sys.stderr)
 
     def __init__(self, *a, **kw):
         super().__init__(*a, **kw)
@@ -2754,7 +2885,7 @@ def make_handler(proxy: PrefixwiseProxy):
                 return self._json(404, _error(404, "this is a collector (prefixwise collect): it has no upstream; "
                                                   "point clients at an edge (prefixwise serve)"))
             if (path not in CLASSIFIED_PATHS and path != "/tasks" and google_route(path) is None
-                    and proxy.azure_route(path) is None):
+                    and proxy.azure_route(path) is None and proxy.gemini_route(path) is None):
                 # Not analysed (count_tokens, files, batches, ...): forwarded unchanged.
                 return self._passthrough("POST")
             if not self._authorized():
@@ -2777,7 +2908,7 @@ def make_handler(proxy: PrefixwiseProxy):
             except ClientError as exc:
                 return self._json(400, _error(400, str(exc)))
             except Exception as exc:  # never drop the connection; never echo internals
-                print(f"prefixwise: internal error on {self.path}: {type(exc).__name__}", file=sys.stderr)
+                print(f"prefixwise: internal error on {route(self.path)[0]}: {type(exc).__name__}", file=sys.stderr)
                 if self._streaming:  # a stream is under way: a second response would land inside it
                     self.close_connection = True
                     return None
@@ -2787,6 +2918,13 @@ def make_handler(proxy: PrefixwiseProxy):
             path, _ = route(self.path)
             if path == "/tasks":
                 return self._task(body)
+            gemini = proxy.gemini_route(path)  # Gemini's own API, to a Google host: streamed by its path
+            if gemini is not None:
+                if gemini["stream"]:
+                    return self._stream("gemini", body, "generate_content", gemini=gemini)
+                result, _ = proxy.handle("gemini", body, self._client_headers(), api="generate_content",
+                                         gemini=gemini)
+                return self._json(result["status"], result["response"], self._verdict_headers(result))
             google = google_route(path)  # Google Cloud's paths carry Anthropic's Messages API
             azure = proxy.azure_route(path)  # Azure's carry OpenAI's APIs and Anthropic's Messages API
             provider = "anthropic" if path == "/v1/messages" or google is not None else "openai"
@@ -2798,6 +2936,9 @@ def make_handler(proxy: PrefixwiseProxy):
             if google["stream"] if vertex else body.get("stream"):
                 return self._stream(provider, body, api, google, azure)
             result, _ = proxy.handle(provider, body, self._client_headers(), api=api, google=google, azure=azure)
+            return self._json(result["status"], result["response"], self._verdict_headers(result))
+
+        def _verdict_headers(self, result: dict) -> dict:
             # The client gets the upstream response unchanged; Prefixwise's
             # verdict rides in headers so drop-in clients are unaffected.
             extra = {**result.get("upstream_headers", {}), "X-Prefixwise-Request-Id": result["request_id"]}
@@ -2811,7 +2952,7 @@ def make_handler(proxy: PrefixwiseProxy):
                               "X-Prefixwise-Avoidable-Tokens": str(result["avoidable_tokens"])})
                 if result.get("fixes_applied"):
                     extra["X-Prefixwise-Fixes"] = ",".join(result["fixes_applied"])
-            return self._json(result["status"], result["response"], extra)
+            return extra
 
         def _task(self, body: dict):
             task_id, success = body.get("task_id"), body.get("success")
@@ -2822,8 +2963,9 @@ def make_handler(proxy: PrefixwiseProxy):
             return self._json(200, {"ok": True, "task_id": task_id, "success": success})
 
         def _stream(self, provider: str, body: dict, api: str = "chat", google: dict | None = None,
-                    azure: dict | None = None):
-            ctx = proxy.prepare_route(provider, body, self._client_headers(), api=api, google=google, azure=azure)
+                    azure: dict | None = None, gemini: dict | None = None):
+            ctx = proxy.prepare_route(provider, body, self._client_headers(), api=api, google=google, azure=azure,
+                                      gemini=gemini)
             try:
                 return self._stream_ctx(ctx, provider, api)
             finally:  # whatever happened (cut-off upstream, client gone), it is not in flight now
@@ -2921,7 +3063,13 @@ def make_handler(proxy: PrefixwiseProxy):
                         payload = json.loads(b"".join(body_parts))
                     except ValueError:
                         payload = None
-                    if not isinstance(payload, dict):
+                    if provider == "gemini" and isinstance(payload, list):
+                        # streamGenerateContent without alt=sse: the chunks as one JSON array
+                        whole = StreamAccumulator("gemini")
+                        for chunk in payload:
+                            whole.feed_event(chunk)
+                        payload, failure = whole.payload, whole.error
+                    if failure is None and not isinstance(payload, dict):
                         failure = "upstream_dropped"  # a JSON body that does not parse was cut short
                 elif failure is None and acc.error:
                     failure = acc.error  # the upstream ended the answer with an error event
