@@ -1,0 +1,974 @@
+"""Measure the Gemini API's prompt cache on the live API (issue #170).
+
+Prefixwise needs Gemini's cache rules from the API itself before it judges Gemini's own API (#173): the
+order of the cached prefix, the smallest prompt that is ever read, how reads are rounded, how often an
+unchanged prefix comes back short, and how long an idle cache lasts. Nothing here assumes them.
+
+Every request is plain HTTPS from the standard library, so each body is exactly known. The key comes from
+GEMINI_API_KEY and is sent only as a header (x-goog-api-key, or Authorization on the OpenAI-compatible
+endpoint), never in a URL, and is never printed; every string written is also scrubbed of it. Each
+session's prompt starts with a fresh nonce, so no earlier run's cache can serve it.
+
+  python experiments/gemini/probe.py --quick            # print the plan and its cost; sends nothing
+  python experiments/gemini/probe.py --quick --yes      # about 10 minutes
+  python experiments/gemini/probe.py --full --yes       # the same, plus idle gaps up to 20 minutes
+
+Experiments, per model (README.md has the requests and tokens of each):
+  preflight  the model's metadata (free), and a tiny call to check that thinkingConfig is accepted
+  growth     an unchanged conversation growing ~1.1k tokens a turn for 8 turns: what each turn reads
+  stream     the first 4 turns of the same conversation, streamed: is the read the same?
+  order      a large systemInstruction, larger tools and short contents; then only the tools changed,
+             then only the systemInstruction: where the read stops gives the order of the cached prefix
+  minimum    prompts of ~1k to ~6k tokens, 3 tries each, stopping at the first size that reads
+  short      one ~8k-token request sent 6 times, 1 to 5 s apart: how often an unchanged prefix reads short
+  explicit   a cachedContents entry, then generateContent with cachedContent and new contents; deleted after
+  openai     the OpenAI-compatible endpoint, twice and once streamed: is prompt_tokens_details.cached_tokens there?
+  v1         the same request on /v1 instead of /v1beta
+  idle       one conversation with idle gaps (quick: 1 min; full: 1, 3, 5, 10, 20 min): when does the read stop?
+
+Writes runs/<UTC time>-<quick|full>.json (every request's summary and raw usage) and a .md summary beside it.
+"""
+from __future__ import annotations
+
+import argparse
+import copy
+import hashlib
+import json
+import os
+import random
+import re
+import sys
+import time
+import urllib.error
+import urllib.request
+import uuid
+from datetime import datetime, timezone
+from pathlib import Path
+
+BASE = "https://generativelanguage.googleapis.com"
+# Gemini text models on Google's pricing page, as far as a web search could tell on 2026-11-30 (the page itself
+# could not be fetched): see README.md. Pass --models to change them.
+DEFAULT_MODELS = ("gemini-3.8-flash", "gemini-3.5-flash-lite")
+PRICES = {  # USD per 1M tokens: input, cached input, output (thinking included). Unconfirmed; upper figures kept.
+    "gemini-3.8-flash": (0.75, 0.075, 3.75),       # doubles on 2027-01-01
+    "gemini-3.5-flash-lite": (0.30, 0.03, 2.50),   # sources differ ($0.15 / $1.25 also seen); the higher is kept
+    "gemini-4-argon": (4.00, 0.20, 20.00),         # from 2026-12-01; not on the free tier
+}
+UNKNOWN_PRICE = (4.00, 0.40, 20.00)
+TOKENS_PER_WORD = 1.2  # measured for these words on 2026-11-24: 5,100 words gave 6,115 prompt tokens
+
+WORDS = ("alpha bravo charlie delta echo foxtrot golf hotel india juliet kilo lima mike november oscar papa "
+         "quebec romeo sierra tango uniform victor whiskey xray yankee zulu river stone cloud ember maple "
+         "harbor lantern meadow orbit pixel quartz saddle timber velvet willow anchor basalt cobalt dune "
+         "falcon garnet hazel iris jasper kelp lotus marble nectar onyx pepper quill russet sage thistle").split()
+
+# Sizes in words (about 1.2 tokens each). Reads seen so far came in steps of about 4,096 tokens, so the prompts
+# that test rounding, partial reads and prefix order span two or more such steps.
+GROWTH_SYSTEM_WORDS, GROWTH_STEP_WORDS, GROWTH_TURNS, STREAM_TURNS = 2800, 900, 8, 4
+ORDER_SYSTEM_WORDS, ORDER_TOOLS, ORDER_TOOL_WORDS, ORDER_CONTENTS_WORDS = 3900, 8, 950, 250
+MINIMUM_WORDS, MINIMUM_TRIES = (900, 1800, 3500, 5200), 3
+BIG_WORDS = 6900                      # ~8.3k tokens: short, explicit, openai, v1, idle
+SHORT_REPEATS, SHORT_GAPS = 6, (1, 2, 3, 4, 5)
+IDLE_GAPS = {"quick": (60,), "full": (60, 180, 300, 600, 1200)}
+IDLE_STEP_WORDS = 40
+EXPLICIT_TTL, EXPLICIT_SEED_WORDS, EXPLICIT_NEW_WORDS, EXPLICIT_CALLS = "600s", 120, 150, 2
+OPENAI_CALLS, OPENAI_STREAM_CALLS, V1_CALLS = 2, 1, 2
+MAX_OUTPUT = 64
+EXPERIMENTS = ("growth", "stream", "order", "minimum", "short", "explicit", "openai", "v1", "idle")
+RETRY_STATUSES = (0, 429, 500, 502, 503, 504)
+SECS_PER_REQUEST = 3.0  # for the time estimate
+
+
+def now_iso() -> str:
+    return datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def text(rng: random.Random, n_words: int) -> str:
+    return " ".join(rng.choice(WORDS) for _ in range(n_words))
+
+
+def strings(obj):
+    if isinstance(obj, str):
+        yield obj
+    elif isinstance(obj, dict):
+        for v in obj.values():
+            yield from strings(v)
+    elif isinstance(obj, list):
+        for v in obj:
+            yield from strings(v)
+
+
+def est_tokens(obj) -> int:
+    ss = list(strings(obj))
+    return round(TOKENS_PER_WORD * sum(len(s.split()) for s in ss) + 4 * len(ss))
+
+
+def digest(obj) -> str:
+    raw = obj if isinstance(obj, str) else json.dumps(obj, sort_keys=True)
+    return hashlib.sha256(raw.encode()).hexdigest()[:16]
+
+
+def part_summary(obj) -> dict:
+    words = sum(len(s.split()) for s in strings(obj))
+    first = next(strings(obj), "")
+    return {"words": words, "est_tokens": est_tokens(obj), "sha256": digest(obj), "head": first[:40]}
+
+
+def summarize(body) -> dict | None:
+    """What a request carried, without its text: sizes, hashes and the first few characters of each part."""
+    if body is None:
+        return None
+    s = {"bytes": len(json.dumps(body).encode()), "sha256": digest(body), "est_tokens": est_tokens(body)}
+    if "systemInstruction" in body:
+        s["systemInstruction"] = part_summary(body["systemInstruction"])
+    if "tools" in body:
+        decls = [d for t in body["tools"] for d in t.get("functionDeclarations", [])]
+        s["tools"] = {"n": len(decls), **part_summary(body["tools"])}
+    if "contents" in body:
+        s["contents"] = {"turns": len(body["contents"]), **part_summary(body["contents"])}
+    if "messages" in body:
+        s["messages"] = [{"role": m["role"], **part_summary(m["content"])} for m in body["messages"]]
+    for k in ("cachedContent", "model", "ttl", "generationConfig", "max_tokens", "reasoning_effort", "stream",
+              "stream_options"):
+        if k in body:
+            s[k] = body[k]
+    return s
+
+
+class Call:
+    """One HTTP request an experiment plans."""
+
+    def __init__(self, label, method, path, body=None, api="v1beta", stream=False, bearer=False, billed=True,
+                 session=None):
+        self.label, self.method, self.path, self.body = label, method, path, body
+        self.api, self.stream, self.bearer, self.billed, self.session = api, stream, bearer, billed, session
+
+
+class Sleep:
+    """A deliberate gap (scaled by --gap-scale); no pause is added after it."""
+
+    def __init__(self, seconds):
+        self.seconds = seconds
+
+
+class Result:
+    def __init__(self, status, usage=None, data=None):
+        self.status, self.usage, self.data = status, usage, data or {}
+
+    @property
+    def ok(self):
+        return 200 <= self.status < 300
+
+    @property
+    def cached(self) -> int:
+        u = self.usage or {}
+        if "cachedContentTokenCount" in u:
+            return u["cachedContentTokenCount"] or 0
+        return ((u.get("prompt_tokens_details") or {}).get("cached_tokens")) or 0
+
+
+class Ctx:
+    """One model's state across its experiments."""
+
+    def __init__(self, model, seed, thinking, reasoning):
+        self.model, self.seed, self.thinking, self.reasoning = model, seed, thinking, reasoning
+        self.available, self.reason, self.caches, self.info = True, None, [], None
+        self.cache_tokens = 0  # the est. size of the cachedContents entry, which its calls' prompts include
+
+    def rng(self, name):
+        return random.Random(f"{self.seed}-{name}")  # the same text for every model: a fair comparison
+
+    @staticmethod
+    def nonce():
+        return uuid.uuid4().hex[:8]
+
+    def cfg(self):
+        c = {"maxOutputTokens": MAX_OUTPUT}
+        if self.thinking:
+            c["thinkingConfig"] = {"thinkingLevel": self.thinking}
+        return c
+
+    def body(self, system, turns, tools=None):
+        contents = []
+        for i, t in enumerate(turns, 1):
+            contents.append({"role": "user", "parts": [{"text": t}]})
+            if i < len(turns):
+                contents.append({"role": "model", "parts": [{"text": f"Noted, step {i}."}]})
+        b = {}
+        if system is not None:
+            b["systemInstruction"] = {"parts": [{"text": system}]}
+        if tools:
+            b["tools"] = [{"functionDeclarations": tools}]
+        b["contents"] = contents
+        b["generationConfig"] = self.cfg()
+        return b
+
+    def generate(self, label, body, stream=False, session=None, api="v1beta"):
+        verb = "streamGenerateContent?alt=sse" if stream else "generateContent"
+        return Call(label, "POST", f"/{api}/models/{self.model}:{verb}", body, api=api, stream=stream,
+                    session=session)
+
+
+# ---------------------------------------------------------------- experiments (generators of Call and Sleep)
+
+def exp_preflight(ctx):
+    info = yield Call("model metadata", "GET", f"/v1beta/models/{ctx.model}", billed=False)
+    if not info.ok:
+        ctx.available, ctx.reason = False, f"GET models/{ctx.model} returned {info.status}"
+        return
+    ctx.info = info.data
+    n = ctx.nonce()
+    r = yield ctx.generate("tiny call", ctx.body(f"[probe {n}] Reply with one word.", ["Say ok."]), session=n)
+    if r.status == 400 and ctx.thinking:
+        ctx.thinking = None  # this model refuses thinkingConfig: send none from here on
+        yield ctx.generate("tiny call without thinkingConfig", ctx.body(f"[probe {n}] Reply with one word.",
+                                                                       ["Say ok."]), session=n)
+    body = {"model": ctx.model, "max_tokens": MAX_OUTPUT,
+            "messages": [{"role": "system", "content": f"[probe {n}] Reply with one word."},
+                         {"role": "user", "content": "Say ok."}]}
+    if ctx.reasoning:
+        body["reasoning_effort"] = ctx.reasoning
+    r = yield Call("tiny OpenAI-compatible call", "POST", "/v1beta/openai/chat/completions", body, api="openai",
+                   bearer=True, session=n)
+    if r.status == 400 and ctx.reasoning:
+        ctx.reasoning = None
+        body.pop("reasoning_effort")
+        yield Call("tiny OpenAI-compatible call without reasoning_effort", "POST",
+                   "/v1beta/openai/chat/completions", body, api="openai", bearer=True, session=n)
+
+
+def exp_growth(ctx, stream=False):
+    rng = ctx.rng("growth")  # the same words streamed and not; only the nonce differs
+    n = ctx.nonce()
+    system = f"[probe {n}] " + text(rng, GROWTH_SYSTEM_WORDS)
+    steps = [text(rng, GROWTH_STEP_WORDS) for _ in range(GROWTH_TURNS)]
+    for k in range(1, (STREAM_TURNS if stream else GROWTH_TURNS) + 1):
+        yield ctx.generate(f"turn {k}", ctx.body(system, steps[:k]), stream=stream, session=n)
+
+
+def exp_stream(ctx):
+    yield from exp_growth(ctx, stream=True)
+
+
+def exp_order(ctx):
+    rng = ctx.rng("order")
+    n = ctx.nonce()
+    system = f"[probe {n}] " + text(rng, ORDER_SYSTEM_WORDS)
+    tools = [{"name": f"tool_{i}", "description": (f"[probe {n}] " if i == 0 else "") + text(rng, ORDER_TOOL_WORDS),
+              "parameters": {"type": "OBJECT", "properties": {"path": {"type": "STRING"}}, "required": ["path"]}}
+             for i in range(ORDER_TOOLS)]
+    base = ctx.body(system, [f"[probe {n}] " + text(rng, ORDER_CONTENTS_WORDS)], tools)
+    for i in (1, 2):
+        yield ctx.generate(f"unchanged {i}", base, session=n)
+    changed = copy.deepcopy(base)
+    decl = changed["tools"][0]["functionDeclarations"][0]
+    decl["description"] = "CHANGED " + decl["description"]
+    yield ctx.generate("tools changed", changed, session=n)
+    changed = copy.deepcopy(base)
+    part = changed["systemInstruction"]["parts"][0]
+    part["text"] = "CHANGED " + part["text"]
+    yield ctx.generate("systemInstruction changed", changed, session=n)
+
+
+def exp_minimum(ctx):
+    rng = ctx.rng("minimum")
+    for words in MINIMUM_WORDS:
+        n = ctx.nonce()
+        body = ctx.body(f"[probe {n}] " + text(rng, words), ["Say ok."])
+        read = False
+        for i in range(1, MINIMUM_TRIES + 1):
+            r = yield ctx.generate(f"~{est_tokens(body)} tokens, try {i}", body, session=n)
+            read = read or r.cached > 0
+        if read:
+            return  # the smallest size that reads is found
+
+
+def exp_short(ctx):
+    rng = ctx.rng("short")
+    n = ctx.nonce()
+    body = ctx.body(f"[probe {n}] " + text(rng, BIG_WORDS), ["Say ok."])
+    for i in range(1, SHORT_REPEATS + 1):
+        if i > 1:
+            yield Sleep(SHORT_GAPS[(i - 2) % len(SHORT_GAPS)])
+        yield ctx.generate(f"repeat {i}", body, session=n)
+
+
+def exp_explicit(ctx):
+    rng = ctx.rng("explicit")
+    n = ctx.nonce()
+    entry = {"model": f"models/{ctx.model}", "displayName": f"cache-probe-{n}", "ttl": EXPLICIT_TTL,
+             "systemInstruction": {"parts": [{"text": f"[probe {n}] " + text(rng, BIG_WORDS)}]},
+             "contents": [{"role": "user", "parts": [{"text": text(rng, EXPLICIT_SEED_WORDS)}]}]}
+    ctx.cache_tokens = est_tokens(entry)
+    created = yield Call("create cachedContents", "POST", "/v1beta/cachedContents", entry, session=n)
+    name = created.data.get("name")
+    if not created.ok or not name:
+        raise RuntimeError(f"cachedContents was not created (status {created.status})")
+    ctx.caches.append(name)
+    for i in range(1, EXPLICIT_CALLS + 1):
+        yield ctx.generate(f"cachedContent + new contents {i}", {
+            "cachedContent": name, "contents": [{"role": "user", "parts": [{"text": text(rng, EXPLICIT_NEW_WORDS)}]}],
+            "generationConfig": ctx.cfg()}, session=n)
+    yield Call("get cachedContents", "GET", f"/v1beta/{name}", billed=False, session=n)
+    gone = yield Call("delete cachedContents", "DELETE", f"/v1beta/{name}", billed=False, session=n)
+    if gone.ok and name in ctx.caches:
+        ctx.caches.remove(name)
+
+
+def exp_openai(ctx):
+    rng = ctx.rng("openai")
+    n = ctx.nonce()
+    body = {"model": ctx.model, "max_tokens": MAX_OUTPUT,
+            "messages": [{"role": "system", "content": f"[probe {n}] " + text(rng, BIG_WORDS)},
+                         {"role": "user", "content": "Say ok."}]}
+    if ctx.reasoning:
+        body["reasoning_effort"] = ctx.reasoning
+    for i in range(1, OPENAI_CALLS + 1):
+        yield Call(f"chat completion {i}", "POST", "/v1beta/openai/chat/completions", body, api="openai",
+                   bearer=True, session=n)
+    streamed = {**body, "stream": True, "stream_options": {"include_usage": True}}
+    for i in range(1, OPENAI_STREAM_CALLS + 1):
+        yield Call(f"chat completion streamed {i}", "POST", "/v1beta/openai/chat/completions", streamed,
+                   api="openai", bearer=True, stream=True, session=n)
+
+
+def exp_v1(ctx):
+    rng = ctx.rng("v1")
+    n = ctx.nonce()
+    system = f"[probe {n}] " + text(rng, BIG_WORDS)
+    body = ctx.body(system, ["Say ok."])
+    r = yield ctx.generate("v1 1", body, session=n, api="v1")
+    if r.status == 400:  # v1 may not know systemInstruction or thinkingConfig: the same words in contents only
+        body = {"contents": [{"role": "user", "parts": [{"text": system + "\n\nSay ok."}]}],
+                "generationConfig": {"maxOutputTokens": MAX_OUTPUT}}
+        for i in range(1, V1_CALLS + 1):
+            yield ctx.generate(f"v1 contents only {i}", body, session=n, api="v1")
+        return
+    for i in range(2, V1_CALLS + 1):
+        yield ctx.generate(f"v1 {i}", body, session=n, api="v1")
+
+
+def exp_idle(ctx, gaps):
+    rng = ctx.rng("idle")
+    n = ctx.nonce()
+    system = f"[probe {n}] " + text(rng, BIG_WORDS)
+    turns = [text(rng, IDLE_STEP_WORDS)]
+    yield ctx.generate("start", ctx.body(system, turns), session=n)
+    for gap in gaps:
+        yield Sleep(gap)
+        turns.append(text(rng, IDLE_STEP_WORDS))
+        yield ctx.generate(f"after {gap / 60:g} min idle", ctx.body(system, turns), session=n)
+
+
+RUNS = {"preflight": exp_preflight, "growth": exp_growth, "stream": exp_stream, "order": exp_order,
+        "minimum": exp_minimum, "short": exp_short, "explicit": exp_explicit, "openai": exp_openai, "v1": exp_v1}
+
+
+# ---------------------------------------------------------------- HTTP
+
+class Client:
+    def __init__(self, base, key, retries, max_wait, timeout=180.0):
+        self.base, self.key, self.retries, self.max_wait, self.timeout = base.rstrip("/"), key, retries, max_wait, timeout
+
+    def request(self, call: Call):
+        """Send a call, retrying a rate limit, an overload or a dropped connection up to --retries times,
+        waiting what the API asks (RetryInfo's retryDelay, or Retry-After), else 5, 10, 20, 40 s."""
+        statuses = []
+        for attempt in range(self.retries + 1):
+            status, raw, secs, wait = self._once(call)
+            if status not in RETRY_STATUSES or attempt == self.retries:
+                return status, raw, secs, statuses
+            statuses.append(status)
+            wait = min(wait if wait is not None else 5.0 * 2 ** attempt, self.max_wait)
+            print(f"      ({status}; retry {attempt + 1} of {self.retries} in {wait:.0f} s)", flush=True)
+            time.sleep(wait)
+        return status, raw, secs, statuses
+
+    def _once(self, call: Call):
+        headers = {"content-type": "application/json"}
+        if call.bearer:
+            headers["authorization"] = "Bearer " + self.key
+        else:
+            headers["x-goog-api-key"] = self.key
+        data = json.dumps(call.body).encode() if call.body is not None else None
+        req = urllib.request.Request(self.base + call.path, data=data, headers=headers, method=call.method)
+        t0, wait = time.time(), None
+        try:
+            with urllib.request.urlopen(req, timeout=self.timeout) as r:
+                return r.status, r.read().decode(errors="replace"), time.time() - t0, None
+        except urllib.error.HTTPError as e:
+            raw = e.read().decode(errors="replace")
+            m = re.search(r'"retryDelay"\s*:\s*"(\d+(?:\.\d+)?)s"', raw)
+            after = e.headers.get("Retry-After") if e.headers else None
+            if m:
+                wait = float(m.group(1)) + 1
+            elif after and after.strip().isdigit():
+                wait = float(after)
+            return e.code, raw, time.time() - t0, wait
+        except Exception as e:  # noqa: BLE001 - a timeout or a dropped connection: recorded, maybe retried
+            return 0, f"{type(e).__name__}: {e}", time.time() - t0, None
+
+
+def parse(call: Call, status: int, raw: str):
+    """(usage, extras, data) from a response body; usage is the raw usageMetadata or OpenAI usage."""
+    if not 200 <= status < 300:
+        return None, None, {}
+    if call.stream:
+        usages, n = [], 0
+        for line in raw.splitlines():
+            if not line.startswith("data:") or line[5:].strip() == "[DONE]":
+                continue
+            try:
+                chunk = json.loads(line[5:])
+            except ValueError:
+                continue
+            n += 1
+            u = chunk.get("usageMetadata") or chunk.get("usage")
+            if u:
+                usages.append(u)
+        extras = {"chunks": n, "chunks_with_usage": len(usages)}
+        if len({json.dumps(u, sort_keys=True) for u in usages}) > 1:
+            extras["first_usage"] = usages[0]
+        return (usages[-1] if usages else None), extras, {}
+    try:
+        data = json.loads(raw) if raw.strip() else {}
+    except ValueError:
+        return None, {"unparsed": raw[:300]}, {}
+    if not isinstance(data, dict):
+        return None, None, {}
+    usage = data.get("usageMetadata") if call.api != "openai" else data.get("usage")
+    extras = {k: data[k] for k in ("modelVersion", "responseId", "name", "model", "displayName", "expireTime",
+                                   "createTime", "version", "inputTokenLimit", "outputTokenLimit",
+                                   "supportedGenerationMethods", "thinking") if k in data}
+    cands = data.get("candidates") or data.get("choices") or []
+    if cands and isinstance(cands[0], dict):
+        extras["finish"] = cands[0].get("finishReason") or cands[0].get("finish_reason")
+    return usage, extras or None, data
+
+
+def prompt_tokens(usage) -> int | None:
+    if not usage:
+        return None
+    return usage.get("promptTokenCount", usage.get("prompt_tokens"))
+
+
+# ---------------------------------------------------------------- the run
+
+class Runner:
+    def __init__(self, record, client, pause, gap_scale, cap, dry=False, out=None):
+        self.record, self.client, self.pause, self.gap_scale, self.cap = record, client, pause, gap_scale, cap
+        self.dry, self.out, self.seq, self.spent, self.slept = dry, out, 0, 0, 0.0
+        self.session_end: dict = {}
+
+    def sleep(self, seconds):
+        self.slept += seconds
+        if not self.dry and seconds > 0:
+            time.sleep(seconds)
+
+    def send(self, call: Call, ctx: Ctx, exp: dict) -> Result:
+        self.seq += 1
+        est = est_tokens(call.body) if call.billed and call.body else 0
+        if call.body and call.body.get("cachedContent"):
+            est += ctx.cache_tokens
+        row = {"seq": self.seq, "model": ctx.model, "experiment": exp["experiment"], "label": call.label,
+               "session": call.session, "api": call.api, "method": call.method, "path": call.path,
+               "stream": call.stream, "request": summarize(call.body), "sent_at": now_iso(), "t": round(time.time(), 2)}
+        if row["request"]:
+            row["request"]["est_prompt_tokens"] = est  # with the cachedContents entry's size, when one is used
+        if call.session in self.session_end:
+            row["gap_s"] = round(time.time() - self.session_end[call.session], 2)
+        exp["calls"].append(row)
+        if self.dry:
+            row.update(status=200, usage=None)
+            return Result(200, None, {"name": f"cachedContents/dry-{self.seq}"})
+        if self.cap and call.billed and self.spent + est > self.cap:
+            row.update(status=None, skipped="budget cap reached (--max-prompt-tokens)")
+            print(f"  {ctx.model} {exp['experiment']:9s} {call.label:40s} skipped: budget cap", flush=True)
+            return Result(0)
+        status, raw, secs, retried = self.client.request(call)
+        self.session_end[call.session] = time.time()
+        usage, extras, data = parse(call, status, raw)
+        row.update(status=status, secs=round(secs, 2), retries=len(retried), retry_statuses=retried, usage=usage)
+        if extras:
+            row["response"] = extras
+        if not 200 <= status < 300:
+            row["error"] = raw[:1000]
+        if call.billed:
+            self.spent += prompt_tokens(usage) or (est if 200 <= status < 300 else 0)
+        res = Result(status, usage, data)
+        u = usage or {}
+        p = prompt_tokens(u)
+        print(f"  {ctx.model} {exp['experiment']:9s} {call.label:40s} {status}  prompt {p}  cached "
+              f"{res.cached if u else None}" + (f"  ERROR {scrub(raw, self.client.key)[:160]}" if row.get("error")
+                                                 else ""), flush=True)
+        return res
+
+    def start(self, ctx, name):
+        exp = {"model": ctx.model, "experiment": name, "status": "running", "started": now_iso(), "calls": []}
+        self.record["experiments"].append(exp)
+        return exp
+
+    @staticmethod
+    def finish(exp, error=None):
+        calls = [c for c in exp["calls"] if c.get("status") is not None]
+        ok = [c for c in calls if 200 <= (c["status"] or 0) < 300]
+        if error:
+            exp["status"], exp["error"] = "failed", error
+        elif not exp["calls"]:
+            exp["status"] = "ok"
+        elif not ok:
+            exp["status"] = "failed"
+        else:
+            exp["status"] = "ok" if len(ok) == len(exp["calls"]) else "partial"
+        exp["finished"] = now_iso()
+
+    def drive(self, gen, ctx, exp):
+        try:
+            item, after_sleep = next(gen), False
+            while True:
+                if isinstance(item, Sleep):
+                    self.sleep(item.seconds * self.gap_scale)
+                    res, after_sleep = None, True
+                else:
+                    if not after_sleep and self.seq:
+                        self.sleep(self.pause)
+                    res, after_sleep = self.send(item, ctx, exp), False
+                item = gen.send(res)
+        except StopIteration:
+            self.finish(exp)
+        except Exception as e:  # noqa: BLE001 - one failed experiment is recorded; the rest go on
+            self.finish(exp, f"{type(e).__name__}: {e}")
+            if not self.dry:
+                print(f"  {ctx.model} {exp['experiment']}: FAILED {type(e).__name__}: {e}", flush=True)
+        self.save()
+
+    def lockstep(self, pairs):
+        """Run one generator per model side by side, so every model's idle gaps pass together."""
+        live = []
+        for gen, ctx, exp in pairs:
+            try:
+                live.append([gen, ctx, exp, next(gen)])
+            except StopIteration:
+                self.finish(exp)
+        while live:
+            calls = [x for x in live if isinstance(x[3], Call)]
+            if calls:
+                for x in calls:
+                    if self.seq:
+                        self.sleep(self.pause)
+                    x.append(self.send(x[3], x[1], x[2]))
+            else:
+                self.sleep(max(x[3].seconds for x in live) * self.gap_scale)
+                for x in live:
+                    x.append(None)
+            for x in list(live):
+                try:
+                    x[3] = x[0].send(x.pop())
+                except StopIteration:
+                    self.finish(x[2])
+                    live.remove(x)
+                except Exception as e:  # noqa: BLE001
+                    self.finish(x[2], f"{type(e).__name__}: {e}")
+                    live.remove(x)
+            self.save()
+
+    def save(self):
+        if self.dry or not self.out:
+            return
+        tmp = self.out.with_suffix(".tmp")
+        tmp.write_text(json.dumps(scrub(self.record, self.client.key), indent=1))
+        os.replace(tmp, self.out)
+
+
+def scrub(obj, key):
+    """Replace the key wherever it appears, in case an error body or a URL ever echoed it."""
+    if not key:
+        return obj
+    if isinstance(obj, str):
+        return obj.replace(key, "[REDACTED]")
+    if isinstance(obj, dict):
+        return {k: scrub(v, key) for k, v in obj.items()}
+    if isinstance(obj, list):
+        return [scrub(v, key) for v in obj]
+    return obj
+
+
+def run_all(runner, models, selected, mode, seed, thinking, reasoning, ctxs=None):
+    ctxs = [] if ctxs is None else ctxs  # the caller's list, so it holds every model's caches if interrupted
+    for model in models:
+        ctx = Ctx(model, seed, thinking, reasoning)
+        ctxs.append(ctx)
+        runner.drive(exp_preflight(ctx), ctx, runner.start(ctx, "preflight"))
+        if not ctx.available:
+            print(f"  {model}: skipped, {ctx.reason}", flush=True)
+            for name in selected:
+                exp = runner.start(ctx, name)
+                exp.update(status="skipped", error=ctx.reason, finished=now_iso())
+            continue
+        for name in selected:
+            if name != "idle":
+                runner.drive(RUNS[name](ctx), ctx, runner.start(ctx, name))
+    if "idle" in selected:
+        live = [c for c in ctxs if c.available]
+        runner.lockstep([(exp_idle(c, IDLE_GAPS[mode]), c, runner.start(c, "idle")) for c in live])
+    return ctxs
+
+
+def plan(mode, models, selected=EXPERIMENTS, seed=7, pause=2.0, gap_scale=1.0):
+    """The run's requests and estimated tokens, from the same generators the run uses (no reads assumed,
+    so the minimum experiment's early stop never comes: an upper bound)."""
+    record = {"experiments": []}
+    runner = Runner(record, None, pause, gap_scale, None, dry=True)
+    run_all(runner, models, selected, mode, seed, "low", "low")
+    per = {}
+    for exp in record["experiments"]:
+        m = per.setdefault(exp["model"], {})
+        e = m.setdefault(exp["experiment"], {"requests": 0, "billed": 0, "prompt_tokens": 0})
+        for c in exp["calls"]:
+            e["requests"] += 1
+            if c["method"] == "POST" and not c["path"].endswith("/cachedContents"):
+                e["billed"] += 1  # a call that can return output
+            if c["method"] == "POST":
+                e["prompt_tokens"] += (c["request"] or {}).get("est_prompt_tokens", 0)
+    return per, runner.seq, runner.slept
+
+
+def estimate_text(mode, models, selected, pause, gap_scale, seed):
+    per, n, slept = plan(mode, models, selected, seed, pause, gap_scale)
+    lines = [f"Plan: {mode} run, models {', '.join(models)}, experiments {', '.join(selected)}", "",
+             f"  {'model':24s} {'requests':>8s} {'prompt tokens (est.)':>21s} {'output (max)':>13s} {'USD, all uncached':>18s}"]
+    total_tokens, total_usd = 0, 0.0
+    for model, exps in per.items():
+        req = sum(e["requests"] for e in exps.values())
+        toks = sum(e["prompt_tokens"] for e in exps.values())
+        out = sum(e["billed"] for e in exps.values()) * MAX_OUTPUT
+        pin, _, pout = PRICES.get(model, UNKNOWN_PRICE)
+        usd = toks / 1e6 * pin + out / 1e6 * pout
+        total_tokens, total_usd = total_tokens + toks, total_usd + usd
+        lines.append(f"  {model:24s} {req:8d} {toks:21,d} {out:13,d} {usd:17.2f}"
+                     + ("  (price unknown: the highest assumed)" if model not in PRICES else ""))
+    minutes = (n * SECS_PER_REQUEST + slept) / 60  # slept: the pauses and the deliberate gaps
+    lines += [f"  {'total':24s} {n:8d} {total_tokens:21,d} {'':13s} {total_usd:17.2f}", "",
+              f"About {minutes:.0f} minutes ({slept / 60:.0f} of them pauses and deliberate gaps). The cost is an upper "
+              "bound: it prices every prompt token as uncached, and implicit reads are billed at about a tenth. "
+              "Prices are from web listings (README.md); check Google's pricing page.",
+              f"The run stops sending once its prompt tokens reach {round(total_tokens * 1.25):,} "
+              "(--max-prompt-tokens)."]
+    return "\n".join(lines), total_tokens
+
+
+# ---------------------------------------------------------------- the summary
+
+def calls_of(record, model, experiment):
+    for exp in record["experiments"]:
+        if exp["model"] == model and exp["experiment"] == experiment:
+            return exp, [c for c in exp["calls"] if c.get("status") and 200 <= c["status"] < 300 and c.get("usage")]
+    return None, []
+
+
+def read_of(c) -> int:
+    u = c.get("usage") or {}
+    if "cachedContentTokenCount" in u:
+        return u["cachedContentTokenCount"] or 0
+    return (u.get("prompt_tokens_details") or {}).get("cached_tokens") or 0
+
+
+def block_guess(pairs):
+    """From (read, previous prompt) pairs with a read, what rounding they fit."""
+    pairs = [(r, p) for r, p in pairs if r > 0 and p]
+    if not pairs:
+        return "no reads"
+    if all(p - r <= max(16, 0.01 * p) for r, p in pairs):
+        return "each read is the whole previous prompt (within 1%)"
+    if len(pairs) < 2:
+        return "one short read: too few to tell the rounding"
+    for b in (16384, 8192, 4096, 2048, 1024, 512, 256, 128):
+        if all((-r) % b <= 64 and p - r < b + 64 for r, p in pairs):
+            off = max((-r) % b for r, _ in pairs)
+            return f"reads sit at or up to {off} tokens under a multiple of {b}, and each is within {b} of the " \
+                   f"previous prompt: blocks of about {b} tokens"
+    return "reads are short of the previous prompt but fit no block size from 128 to 16384"
+
+
+def analyse(record):
+    out = {}
+    for model in record["models"]:
+        s = out[model] = {}
+        exp, pre = calls_of(record, model, "preflight")
+        if exp and exp["status"] == "failed" and not pre:
+            s["preflight"] = "failed: " + str(exp.get("error") or "no successful call")
+        fields = sorted({k for e in record["experiments"] if e["model"] == model for c in e["calls"]
+                         for k in (c.get("usage") or {})})
+        s["usage fields seen"] = fields
+        rows = {}
+        for name in ("growth", "stream"):
+            _, cs = calls_of(record, model, name)
+            prev, rows[name] = None, []
+            for c in cs:
+                p = prompt_tokens(c["usage"])
+                rows[name].append({"label": c["label"], "prompt": p, "read": read_of(c), "previous prompt": prev,
+                                   "cachedContentTokenCount present": "cachedContentTokenCount" in c["usage"]})
+                prev = p
+            if cs:
+                s[name] = {"turns": rows[name],
+                           "rounding": block_guess([(r["read"], r["previous prompt"]) for r in rows[name]])}
+        if rows.get("growth") and rows.get("stream"):
+            g = {r["label"]: r["read"] for r in rows["growth"]}
+            diffs = [f"{r['label']}: {g.get(r['label'])} vs {r['read']} streamed" for r in rows["stream"]
+                     if r["label"] in g and g[r["label"]] != r["read"]]
+            s["stream"]["same as not streamed"] = "yes, turn for turn" if not diffs else "no: " + "; ".join(diffs)
+        _, cs = calls_of(record, model, "order")
+        by = {c["label"]: c for c in cs}
+        if cs:
+            full = read_of(by["unchanged 2"]) if "unchanged 2" in by else 0
+            tools = read_of(by["tools changed"]) if "tools changed" in by else None
+            system = read_of(by["systemInstruction changed"]) if "systemInstruction changed" in by else None
+            req = (by.get("unchanged 1") or by.get("unchanged 2") or {}).get("request") or {}
+            o = {"unchanged read": full, "read with only the tools changed": tools,
+                 "read with only the systemInstruction changed": system,
+                 "systemInstruction est. tokens": (req.get("systemInstruction") or {}).get("est_tokens"),
+                 "tools est. tokens": (req.get("tools") or {}).get("est_tokens")}
+            small = 0.15 * full
+            if not full or tools is None or system is None:
+                o["order"] = "inconclusive: the unchanged request did not read, or a changed one failed"
+            elif system <= small < tools:
+                o["order"] = "systemInstruction, tools, contents"
+            elif tools <= small < system:
+                o["order"] = "tools, systemInstruction, contents"
+            else:
+                o["order"] = "inconclusive: both changes read about the same"
+            s["order"] = o
+        allreads = [(prompt_tokens(c["usage"]), read_of(c), e["experiment"]) for e in record["experiments"]
+                    if e["model"] == model for c in e["calls"] if c.get("usage") and c["method"] == "POST"
+                    and "cachedContents" not in c["path"] and (c.get("request") or {}).get("cachedContent") is None]
+        hits = [x for x in allreads if x[1] > 0 and x[0]]
+        _, cs = calls_of(record, model, "minimum")
+        sizes = {}
+        for c in cs:
+            sizes.setdefault(c["session"], []).append((prompt_tokens(c["usage"]), read_of(c)))
+        m = {"tries": [{"prompt": v[0][0], "reads": [r for _, r in v]} for v in sizes.values()]}
+        never = [v[0][0] for v in sizes.values() if all(r == 0 for _, r in v) and len(v) >= MINIMUM_TRIES]
+        if hits:
+            p, r, e = min(hits)
+            m["smallest prompt that read (any experiment)"] = {"prompt": p, "read": r, "experiment": e}
+        if never:
+            m["largest prompt that never read in 3 tries"] = max(never)
+        s["minimum"] = m
+        _, cs = calls_of(record, model, "short")
+        if cs:
+            reads = [read_of(c) for c in cs]
+            later = reads[1:]
+            best = max(reads)
+            s["short"] = {"reads": reads, "gaps_s": [c.get("gap_s") for c in cs][1:],
+                          "repeats that read nothing": sum(1 for r in later if r == 0),
+                          "repeats that read part": sum(1 for r in later if 0 < r < best - 64),
+                          "repeats that read the most seen": sum(1 for r in later if r >= best - 64 and r > 0),
+                          "of": len(later)}
+        _, cs = calls_of(record, model, "idle")
+        if cs:
+            s["idle"] = [{"label": c["label"], "gap_s": c.get("gap_s"), "prompt": prompt_tokens(c["usage"]),
+                          "read": read_of(c)} for c in cs]
+        exp, cs = calls_of(record, model, "explicit")
+        if exp:
+            x = {"status": exp["status"]}
+            if exp.get("error"):
+                x["error"] = exp["error"]
+            for c in cs:
+                if c["method"] == "GET":
+                    x["cache size (GET usageMetadata)"] = c["usage"]
+            gen = [c for c in cs if (c.get("request") or {}).get("cachedContent")]
+            x["calls"] = [{"promptTokenCount": c["usage"].get("promptTokenCount"),
+                           "cachedContentTokenCount": c["usage"].get("cachedContentTokenCount"),
+                           "new contents est. tokens": c["request"]["contents"]["est_tokens"]} for c in gen]
+            if gen:
+                u, new = gen[0]["usage"], gen[0]["request"]["contents"]["est_tokens"]
+                p, c_ = u.get("promptTokenCount") or 0, u.get("cachedContentTokenCount")
+                if c_ is None:
+                    x["promptTokenCount includes the cache"] = "unknown: no cachedContentTokenCount"
+                else:
+                    x["promptTokenCount includes the cache"] = "yes" if p >= c_ + 0.3 * new else "no"
+            s["explicit"] = x
+        exp, cs = calls_of(record, model, "openai")
+        if exp:
+            s["openai"] = {"status": exp["status"], "usages": [c["usage"] for c in cs],
+                           "reports prompt_tokens_details.cached_tokens":
+                               any("cached_tokens" in (c["usage"].get("prompt_tokens_details") or {}) for c in cs)}
+        exp, _ = calls_of(record, model, "v1")
+        if exp:
+            s["v1"] = [{"label": c["label"], "status": c.get("status"), "prompt": prompt_tokens(c.get("usage")),
+                        "read": read_of(c) if c.get("usage") else None,
+                        "error": (c.get("error") or "")[:200] or None} for c in exp["calls"]]
+        s["experiment status"] = {e["experiment"]: e["status"] for e in record["experiments"] if e["model"] == model}
+    return out
+
+
+def observed_cost(record):
+    tot = {}
+    for e in record["experiments"]:
+        pin, pc, pout = PRICES.get(e["model"], UNKNOWN_PRICE)
+        t = tot.setdefault(e["model"], {"prompt": 0, "cached": 0, "output": 0, "usd": 0.0})
+        for c in e["calls"]:
+            u = c.get("usage") or {}
+            if not u or c["method"] != "POST":
+                continue
+            p, r = prompt_tokens(u) or u.get("totalTokenCount", 0), read_of(c)  # a created cache: its size
+            o = (u.get("candidatesTokenCount") or 0) + (u.get("thoughtsTokenCount") or 0) + (u.get("completion_tokens") or 0)
+            t["prompt"], t["cached"], t["output"] = t["prompt"] + p, t["cached"] + r, t["output"] + o
+            t["usd"] += (p - r) / 1e6 * pin + r / 1e6 * pc + o / 1e6 * pout
+    for t in tot.values():
+        t["usd"] = round(t["usd"], 4)
+    return tot
+
+
+def summary_md(record):
+    lines = [f"# Gemini cache probe, {record['mode']} run, {record['started'][:10]}", "",
+             f"Models: {', '.join(record['models'])}. Base: `{record['base']}`. Started {record['started']}, "
+             f"finished {record.get('finished')}. Raw record: `{record.get('file')}`.", ""]
+    for model, t in record.get("cost", {}).items():
+        if not record["preflight"].get(model, {}).get("available", True):
+            lines.append(f"- {model}: not run ({record['preflight'][model]['reason']}).")
+            continue
+        lines.append(f"- {model}: {t['prompt']:,} prompt tokens ({t['cached']:,} read from cache), {t['output']:,} "
+                     f"output, about ${t['usd']:.3f} at the probe's prices.")
+    for model, s in record.get("summary", {}).items():
+        lines += ["", f"## {model}", "", f"Experiments: " + ", ".join(f"{k} {v}" for k, v in s["experiment status"].items()),
+                  f"Usage fields seen: {', '.join(s['usage fields seen']) or 'none'}."]
+        for name in ("growth", "stream"):
+            if name in s:
+                lines += ["", f"**{name}:** {s[name]['rounding']}."
+                          + (f" Same as not streamed: {s[name]['same as not streamed']}." if "same as not streamed" in s[name] else ""),
+                          "", "| turn | prompt | read | previous prompt |", "|---|---|---|---|"]
+                lines += [f"| {r['label']} | {r['prompt']} | {r['read']} | {r['previous prompt'] or '-'} |"
+                          for r in s[name]["turns"]]
+        if "order" in s:
+            o = s["order"]
+            lines += ["", f"**order:** {o['order']}. Unchanged read {o['unchanged read']}; only tools changed: "
+                          f"{o['read with only the tools changed']}; only systemInstruction changed: "
+                          f"{o['read with only the systemInstruction changed']} (systemInstruction ~{o['systemInstruction est. tokens']} "
+                          f"tokens, tools ~{o['tools est. tokens']})."]
+        m = s.get("minimum", {})
+        sm = m.get("smallest prompt that read (any experiment)")
+        lines += ["", "**minimum:** " + (f"smallest prompt that read: {sm['prompt']} tokens (read {sm['read']}, in "
+                                         f"{sm['experiment']})" if sm else "no prompt read")
+                  + (f"; largest that never read in 3 tries: {m['largest prompt that never read in 3 tries']}"
+                     if "largest prompt that never read in 3 tries" in m else "") + ". Tries: "
+                  + "; ".join(f"{t['prompt']}: {t['reads']}" for t in m.get("tries", []))]
+        if "short" in s:
+            x = s["short"]
+            lines += ["", f"**short gaps:** of {x['of']} repeats, {x['repeats that read nothing']} read nothing and "
+                          f"{x['repeats that read part']} read part. Reads {x['reads']}, gaps {x['gaps_s']} s."]
+        if "idle" in s:
+            lines += ["", "**idle:** " + "; ".join(f"{r['label']} (gap {r['gap_s']} s): read {r['read']} of {r['prompt']}"
+                                                  for r in s["idle"])]
+        if "explicit" in s:
+            x = s["explicit"]
+            lines += ["", f"**explicit:** {x['status']}" + (f" ({x['error']})" if x.get("error") else "")
+                      + (f". promptTokenCount includes the cache: {x['promptTokenCount includes the cache']}"
+                         if "promptTokenCount includes the cache" in x else "")
+                      + f". Calls: {x['calls']}. Cache: {x.get('cache size (GET usageMetadata)')}."]
+        if "openai" in s:
+            x = s["openai"]
+            lines += ["", f"**OpenAI-compatible:** {x['status']}; reports prompt_tokens_details.cached_tokens: "
+                          f"{'yes' if x['reports prompt_tokens_details.cached_tokens'] else 'no'}. Usage: "
+                          + "; ".join(json.dumps(u) for u in x["usages"])]
+        if "v1" in s:
+            lines += ["", "**v1:** " + "; ".join(f"{r['label']} {r['status']}, read {r['read']} of {r['prompt']}"
+                                                 + (f" ({r['error'][:120]})" if r["error"] else "") for r in s["v1"])]
+    return "\n".join(lines) + "\n"
+
+
+# ---------------------------------------------------------------- main
+
+def main(argv=None) -> int:
+    p = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
+    which = p.add_mutually_exclusive_group(required=True)
+    which.add_argument("--quick", action="store_true", help="every experiment; idle gap of 1 minute only")
+    which.add_argument("--full", action="store_true", help="every experiment; idle gaps of 1, 3, 5, 10, 20 minutes")
+    p.add_argument("--yes", action="store_true", help="send the requests (without it: print the plan and stop)")
+    p.add_argument("--models", default=",".join(DEFAULT_MODELS), help="comma-separated model ids")
+    p.add_argument("--only", help=f"comma-separated subset of {','.join(EXPERIMENTS)}")
+    p.add_argument("--out-dir", default=str(Path(__file__).resolve().parent / "runs"))
+    p.add_argument("--base", default=BASE, help="API base URL (a local fake, for the tests)")
+    p.add_argument("--pause", type=float, default=2.0, help="seconds between requests (6 on the free tier)")
+    p.add_argument("--retries", type=int, default=4, help="retries of a 429, 5xx or dropped connection")
+    p.add_argument("--max-wait", type=float, default=60.0, help="longest wait before a retry, seconds")
+    p.add_argument("--gap-scale", type=float, default=1.0, help="multiplies the short and idle gaps (tests: 0)")
+    p.add_argument("--thinking-level", default="low", help="thinkingConfig.thinkingLevel; 'none' sends none")
+    p.add_argument("--reasoning-effort", default="low", help="OpenAI-compatible reasoning_effort; 'none' sends none")
+    p.add_argument("--max-prompt-tokens", type=int, help="stop once this many prompt tokens are spent "
+                                                         "(default: 1.25 x the estimate)")
+    p.add_argument("--seed", type=int, default=7)
+    a = p.parse_args(argv)
+    mode = "full" if a.full else "quick"
+    models = [m.strip() for m in a.models.split(",") if m.strip()]
+    selected = [x.strip() for x in (a.only or ",".join(EXPERIMENTS)).split(",") if x.strip()]
+    unknown = [x for x in selected if x not in EXPERIMENTS]
+    if unknown or not models:
+        p.error(f"unknown experiments {unknown}; choose from {', '.join(EXPERIMENTS)}" if unknown else "no models")
+    thinking = None if a.thinking_level == "none" else a.thinking_level
+    reasoning = None if a.reasoning_effort == "none" else a.reasoning_effort
+
+    report, est_total = estimate_text(mode, models, selected, a.pause, a.gap_scale, a.seed)
+    print(report, flush=True)
+    if not a.yes:
+        print("\nNothing sent. Run again with --yes to send these requests.")
+        return 0
+    key = os.environ.get("GEMINI_API_KEY", "").strip()
+    if not key:
+        print("GEMINI_API_KEY is not set.", file=sys.stderr)
+        return 1
+
+    out_dir = Path(a.out_dir)
+    out_dir.mkdir(parents=True, exist_ok=True)
+    stamp = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H%M%SZ")
+    out = out_dir / f"{stamp}-{mode}.json"
+    cap = a.max_prompt_tokens or round(est_total * 1.25)
+    record = {"probe": "experiments/gemini/probe.py", "record_version": 1, "issue": 170, "mode": mode,
+              "started": now_iso(), "finished": None, "file": out.name, "models": models, "base": a.base,
+              "args": {"experiments": selected, "idle_gaps_s": list(IDLE_GAPS[mode]), "pause": a.pause,
+                       "retries": a.retries, "max_wait": a.max_wait, "gap_scale": a.gap_scale,
+                       "thinking_level": thinking, "reasoning_effort": reasoning, "max_prompt_tokens": cap,
+                       "seed": a.seed, "max_output_tokens": MAX_OUTPUT, "tokens_per_word": TOKENS_PER_WORD},
+              "prices_usd_per_1m": {m: PRICES.get(m, UNKNOWN_PRICE) for m in models},
+              "estimate": {"prompt_tokens": est_total}, "preflight": {}, "experiments": []}
+    client = Client(a.base, key, a.retries, a.max_wait)
+    runner = Runner(record, client, a.pause, a.gap_scale, cap, out=out)
+    print(f"\nWriting {out}", flush=True)
+    ctxs = []
+    try:
+        run_all(runner, models, selected, mode, a.seed, thinking, reasoning, ctxs)
+    except KeyboardInterrupt:
+        record["interrupted"] = True
+        print("Interrupted: writing what was measured.", flush=True)
+    finally:
+        for ctx in ctxs or []:
+            for name in list(ctx.caches):  # a cache left behind is billed by the hour
+                status, _, _, _ = client.request(Call("delete leftover cache", "DELETE", f"/v1beta/{name}",
+                                                      billed=False))
+                print(f"  deleted leftover {name}: {status}", flush=True)
+        for ctx in ctxs or []:
+            record["preflight"][ctx.model] = {"available": ctx.available, "reason": ctx.reason,
+                                              "thinking_level": ctx.thinking, "reasoning_effort": ctx.reasoning,
+                                              "model": {k: (ctx.info or {}).get(k) for k in (
+                                                  "name", "version", "displayName", "inputTokenLimit",
+                                                  "outputTokenLimit", "supportedGenerationMethods", "thinking")
+                                                  if k in (ctx.info or {})}}
+        record["finished"] = now_iso()
+        md = None
+        try:
+            record["cost"] = observed_cost(record)
+            record["summary"] = analyse(record)
+            md = scrub(summary_md(record), key)
+        except Exception as e:  # noqa: BLE001 - the raw record matters more than its summary
+            record["summary_error"] = f"{type(e).__name__}: {e}"
+        runner.save()
+        md = md or scrub(f"# Gemini cache probe\n\nThe summary failed ({record['summary_error']}); the raw record "
+                         f"is `{out.name}`.\n", key)
+        out.with_suffix(".md").write_text(md)
+        print("\n" + md, flush=True)
+        print(f"Record: {out}\nSummary: {out.with_suffix('.md')}", flush=True)
+    return 0 if any(c.available for c in ctxs) else 3
+
+
+if __name__ == "__main__":
+    sys.exit(main())
