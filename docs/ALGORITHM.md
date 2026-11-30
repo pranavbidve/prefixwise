@@ -28,6 +28,7 @@ prefix cache matches it:
 |---|---|
 | Anthropic, OpenAI and OpenAI-compatible APIs | tools, system, conversation |
 | A self-hosted engine (vLLM, SGLang) | system, tools, conversation (chat templates render the system prompt first) |
+| Gemini (`generateContent`) | explicit cache, system instruction, tools, conversation: **assumed, not measured** (1.2) |
 
 The conversation is the messages and tool results **in the order they were sent**.
 
@@ -99,7 +100,8 @@ where reported, tokens `written` to it. From these:
 - **Served all**: `cached_curr >= R`, or short of `R` by less than one reporting unit (the read
   slack): reads are reported in whole blocks (an engine whose events showed its block size: that size
   plus 16 tokens of generation tail; any other provider but Anthropic: 128 tokens), never more than an
-  eighth of `R`; Anthropic's counts are exact.
+  eighth of `R`; Anthropic's counts are exact. Gemini 4 is the exception, provisionally (1.2): 2,178
+  tokens, never more than half of `R`.
 - **Half read**: where only usage decides between a hit and a miss (2.3), the test is
   `cached_curr >= min(prompt_prev, prompt_curr) / 2` (half of this prompt when the previous turn has
   no usage), without the cap on `R`. The engine join's own hit test uses half of this prompt
@@ -178,6 +180,68 @@ same fallback model answers again is judged against its previous turn like any o
 requested model answers again is compared with that model's own previous turn. The API does not keep a
 fallback model's turn in a thread, and neither does the edge.
 
+### 1.2 Gemini (`generateContent`)
+
+Gemini's own API is read (`src/prefixwise/gemini.py`) and priced under provider `gemini`, by the same
+rules as every other provider. No edge records it yet: the proxy routes, the LiteLLM callback,
+`prefixwise.wrap` and the mock come in later steps of #173. The request and response shapes are
+Google's REST reference (`GenerateContentRequest`, `GenerateContentResponse`), and both spellings of a
+field are read (`systemInstruction` and `system_instruction`).
+
+**Blocks.** The system instruction's parts are the system block (a string is one text part; the
+`role` of a system instruction means nothing and is left out). Each function declaration is a tool
+block, and so is each built-in tool (`googleSearch`, `codeExecution`, ...), so the same declarations
+reordered are a `tool_reserialize` and one added, removed or edited is a `tool_catalog_change`; the
+same declarations in the same order, regrouped into other `Tool` objects, are the same blocks. Each
+Content of `contents` is a message, or a tool result when all its parts are `functionResponse` (or
+`toolResponse`). `cachedContent`, the name of an explicit cache, is a block of its own at the front.
+Gemini has no cache markers, so nothing is removed before hashing. `toolConfig` is a parameter, and so
+are the fields of `generationConfig` that can change what the model is given (`thinkingConfig`,
+`responseMimeType`, `responseSchema`, `responseJsonSchema`, `responseFormat`, `mediaResolution`);
+sampling settings are not.
+
+**Causes.** The tables of section 2 apply as they are, walking the head of the prompt in Gemini's
+assumed order, and with no rule about markers: implicit caching is automatic, so a Gemini request is
+never `breakpoint_misplaced`. Two rules are Gemini's own:
+
+- A changed `cachedContent` (another cache named, or one named where the previous turn named none, or
+  none where it named one) is a `system_edit`, legitimacy not counted, and the "first changed" block is
+  the cache. A cache holds a system instruction, tools and contents of its own, and is the front of
+  the prompt. It is compared by name only: a cache name holds an id, which the masked hash would
+  hide, so it is never a `volatile_system`.
+- The same explicit cache as the previous turn, read again at least as fully as on that turn, with
+  less than half of `R` read: `unknown`. The cache served all it holds; whether Gemini's implicit
+  caching also covers the contents after an explicit cache is not known (#170, step 6), so no miss
+  of them, routing miss or expiry is claimed (2.3).
+
+**Usage.** `promptTokenCount` is the whole prompt and includes `cachedContentTokenCount`, the read (an
+explicit cache's or an implicit hit). The API leaves a zero out of its JSON, so a response without
+`cachedContentTokenCount` read 0: the cache is reported. Output is `candidatesTokenCount` plus
+`thoughtsTokenCount` (the pricing page bills output "including thinking tokens"; the total adds them
+apart). `toolUsePromptTokenCount` is apart from the prompt and billed at the input rate; it is not
+part of `R`, of the long-context test, or of the ledger's uncached tokens, only of the cost. No cache
+write is reported (implicit caching charges none; an explicit cache is written when it is created, by
+another call), so the write is "not reported", never 0: `R` is not capped by what the previous turn
+left, and no expiry figure is given. No lifetime is stated, so a Gemini cache's lifetime is learned
+from the ledger (2.3).
+
+**Prices.** The rows are the Gemini API's standard tier, checked against Vertex AI's page: Vertex's
+Global endpoint charges the same, and its "Non-global" endpoints 1.1x where the page lists them
+(`vertex_premium`, on an id that names a location). A request with no rate is not priced: another
+service tier (`usageMetadata.serviceTier` flex or priority), or audio in the prompt of a model whose
+audio input costs more than text. Explicit cache storage (per hour) is not modelled. A Gemini row prices
+Gemini's own usage only: a Gemini call recorded in OpenAI's shape (the LiteLLM callback's rebuilt chat
+completion) stays unpriced until that edge reads the Gemini body it sent.
+
+**Provisional until the probe (#170) measures them.** Each is kept in one place, in
+`src/prefixwise/gemini.py`, and nowhere else:
+
+| Assumption | Where | Today |
+|---|---|---|
+| Prefix order | `PREFIX_ORDER` | explicit cache, then `systemInstruction`, then `tools`, then `contents`. Google does not state the order of the system instruction and the tools; Anthropic and OpenAI put tools first. It decides which change is named when both changed, and where the first changed block is said to be |
+| Minimum cacheable prefix | `min_prefix(model)` | Google's caching page: 4,096 for Gemini 4 Carbon, Argon, Neon and Hydrogen, 3.8 Flash, 3.6 Flash and 3.1 Pro Preview; 2,048 for 2.5 Pro and 2.5 Flash; a model the page does not list gets the lowest, 2,048 |
+| Read rounding | `read_slack(model, R)` | 128 tokens, at most an eighth of `R`, as for any provider whose reads are not exact; on Gemini 4, 2,178 (the 2,050-token tail Google's caching page says a short turn re-processes, plus 128), at most half of `R` |
+
 ## 2. The decision procedure
 
 The rules are applied in this order; the first that matches decides.
@@ -208,6 +272,7 @@ rendered hash, 1.1):
 | system: masked differs | `system_edit` | not counted (a deliberate edit may or may not be worth its cost) | the wording changed |
 | a message | `history_edit` (`compaction_rewrite` with a compaction event) | yes (no) | an earlier message was rewritten, not appended to |
 | a tool result | `tool_result_mutation` (`compaction_rewrite` with a compaction event) | yes (no) | a tool's output was re-rendered or removed after it was sent |
+| Gemini's explicit cache (`cachedContent`) | `system_edit` | not counted | the request reads another cache, or starts or stops reading one (1.2) |
 
 One exception: **a new conversation is not an edit of the previous one.** It is decided only when the
 walk reaches the conversation, so a change in the tools or the system prompt is named first, against
@@ -309,6 +374,7 @@ and nothing is cached until the markers are there too.
 | No usage at all | `unknown` |
 | The server reports no cached-token count (Ollama, most llama.cpp builds), and no engine evidence | `unknown` |
 | Half read (section 1) | `none` |
+| Gemini: the same explicit cache as the previous turn, read again at least as fully as then (1.2) | `unknown` |
 | Anthropic: this is the first turn carrying a breakpoint and less than half was read | `first_write` |
 | A new conversation (2.2) whose shared tools and system prompt are not known to have been cached and missed | `first_write`, legitimacy left open |
 | The previous turn left nothing in the cache (2.2), and nothing was read | `below_min_prefix`, or `unknown` when its markers covered clearly more than the minimum (2.2): there was nothing for a router to miss, nothing to expire, and nothing a retry could have read |
@@ -530,6 +596,12 @@ Anthropic's request shape, and the Anthropic early-breakpoint case (each has han
   each time) are each waste, with the shorter of the two prompts counted as avoidable, though a
   marker would have cached only the shared part. The rule is older than the new-conversation rule
   and comes before it.
+- **Gemini is judged on assumptions until #170 measures them** (1.2): the prefix order, the minimum
+  and the read rounding. Two more are open. A change in the contents after an explicit cache that was
+  read in full is named as for any change (a `history_edit` is waste), though whether Gemini caches
+  those contents behind an explicit cache is not known. Declarations regrouped into other `Tool`
+  objects, in the same order, are the same blocks, so if Gemini renders the grouping, such a change
+  is not seen. Thought parts in the history are compared as sent.
 - **Not measured at scale yet.** Accuracy is measured on injected causes (120 of 120 on vLLM, LMCache
   and SGLang), against Anthropic's own reasons (32 of 32) and by realised savings, not yet on large
   volumes of real agent traffic.

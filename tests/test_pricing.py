@@ -13,8 +13,8 @@ T = PriceTable.load()
 
 
 def test_builtin_table_is_dated_and_sourced():
-    assert T.as_of == "2026-11-29"
-    official = {"anthropic": "platform.claude.com", "openai": "developers.openai.com"}
+    assert T.as_of == "2026-11-30"
+    official = {"anthropic": "platform.claude.com", "openai": "developers.openai.com", "gemini": "ai.google.dev"}
     for name, r in T.models.items():
         assert official[r["provider"]] in r["source"], name  # official pages only
         assert all(isinstance(r[k], (int, float)) for k in ("input", "output", "cache_read")), name
@@ -89,7 +89,7 @@ def test_proxy_records_cost_and_report_shows_dollars(tmp_path, capsys):
             "system": [{"type": "text", "text": "x", "cache_control": {"type": "ephemeral"}}]}
     proxy.handle("anthropic", dict(body))
     _, entry = proxy.handle("anthropic", dict(body))
-    assert entry.cost is not None and entry.cost > 0 and entry.price_as_of == "2026-11-29"
+    assert entry.cost is not None and entry.cost > 0 and entry.price_as_of == "2026-11-30"
     proxy.handle("openai", {"model": "gpt-5.6", "session_id": "o", "messages": []})  # unpriced
     main(["report", "--ledger", path])
     out = capsys.readouterr().out

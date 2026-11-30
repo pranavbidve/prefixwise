@@ -68,6 +68,7 @@ from .details import Facts, body_facts, cache_key_digest, keeps_thinking, usage_
 from .diagnostics import anthropic_diagnostics
 from .fingerprint import Fingerprinter, cache_markers, without_cache_markers
 from .fixes import apply_fixes, auto_breakpoints, cache_key_for, parse_fixes
+from .gemini import extract_blocks as gemini_blocks
 from . import api
 from .pricing import PriceTable, breakdown, cache_reported, completion_tokens_of, normalize_usage  # noqa: F401 (re-exported)
 from .pricing import (AZURE_SETTING, WarnOnce, azure_declared, azure_misnamed_warning,
@@ -86,8 +87,13 @@ def extract_blocks(body: dict, provider: str) -> list[tuple[str, object]]:
 
     OpenAI order is tools before developer/system (OpenAI Prompt
     Caching 201, verified Nov 2026); Anthropic is tools, system,
-    messages. This is the v2 order, not the v1 assumption.
+    messages. This is the v2 order, not the v1 assumption. Gemini
+    (`generateContent`) is read by prefixwise.gemini, in the order it
+    assumes until measured: explicit cache, system instruction, tools,
+    contents. It has no cache markers, so nothing is removed.
     """
+    if provider == "gemini":
+        return gemini_blocks(body)
     blocks = [(role, _strip_cache_markers(value)) for role, value in _extract_blocks_raw(body, provider)]
     if provider == "anthropic":
         blocks = [(role, _anthropic_text_blocks(role, value)) for role, value in blocks]

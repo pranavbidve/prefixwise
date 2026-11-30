@@ -73,7 +73,7 @@ class RecordError(ValueError):
 @dataclass
 class TurnRecord:
     # -- identity --------------------------------------------------------------------------
-    provider: str  # anthropic | openai (any OpenAI-compatible server)
+    provider: str  # anthropic | openai (any OpenAI-compatible server) | gemini (generateContent)
     api: str  # chat | responses
     model: str  # as requested
     session_id: str

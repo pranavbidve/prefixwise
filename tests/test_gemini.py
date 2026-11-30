@@ -1,0 +1,560 @@
+"""Gemini's own API (`generateContent`): its request read as blocks, its usage as Prefixwise's usage,
+its misses classified, and its tokens priced (#173, step 1: no edge records it yet).
+
+Every request and response here is built from the REST shapes in Google's reference, read
+2026-11-30 (https://ai.google.dev/api/generate-content, which now redirects to
+https://aistudio.google.com/api-reference/generate-content):
+
+- GenerateContentRequest: `contents` (Content[]), `systemInstruction` (Content), `tools` (Tool[]),
+  `toolConfig`, `generationConfig`, `cachedContent` ("cachedContents/{id}");
+- Content: `role` ("user" or "model") and `parts`; Part: `text`, `inlineData` {mimeType, data},
+  `fileData` {mimeType, fileUri}, `functionCall` {name, args}, `functionResponse` {name, response};
+- Tool: `functionDeclarations` (FunctionDeclaration: name, description, parameters as a Schema with
+  upper-case types), `googleSearch`, `codeExecution`, ...;
+- GenerateContentResponse: `candidates`, `usageMetadata` {promptTokenCount, cachedContentTokenCount,
+  candidatesTokenCount, toolUsePromptTokenCount, thoughtsTokenCount, totalTokenCount,
+  promptTokensDetails, serviceTier}, `modelVersion`, `responseId`.
+
+Prices are from the Gemini API's pricing page (https://ai.google.dev/gemini-api/docs/pricing, now
+https://aistudio.google.com/docs/pricing) and Vertex AI's (https://cloud.google.com/model-garden/pricing),
+both read 2026-11-30.
+"""
+
+import itertools
+import json
+from datetime import date
+
+import pytest
+
+from prefixwise import gemini
+from prefixwise.classifier import RequestSnapshot, classify, served_all
+from prefixwise.collector import Collector
+from prefixwise.details import body_facts
+from prefixwise.fingerprint import Fingerprinter
+from prefixwise.ledger import Ledger
+from prefixwise.pricing import (
+    PriceTable,
+    breakdown,
+    cache_reported,
+    completion_tokens_of,
+    normalize_usage,
+    priced_as,
+    write_reported,
+)
+from prefixwise.proxy import extract_blocks
+from prefixwise.records import TurnRecord
+
+T = PriceTable.load()
+MODEL = "gemini-4-neon"  # implicit caching only; minimum 4,096 tokens (Google's caching page)
+T0 = 1_800_000_000.0
+
+# -- request and response shapes (Google's reference) ---------------------------------------------
+
+SYSTEM = {"parts": [{"text": "You are a careful coding agent working in a large repository. " * 40}]}
+WEATHER = {"name": "get_weather", "description": "Current weather for a city.",
+           "parameters": {"type": "OBJECT", "properties": {"location": {"type": "STRING"},
+                                                           "unit": {"type": "STRING", "enum": ["c", "f"]}},
+                          "required": ["location", "unit"]}}
+SEARCH = {"name": "search_files", "description": "Search the repository.",
+          "parameters": {"type": "OBJECT", "properties": {"query": {"type": "STRING"}}, "required": ["query"]}}
+TOOLS = [{"functionDeclarations": [WEATHER, SEARCH]}, {"googleSearch": {}}]
+
+
+def user(text):
+    return {"role": "user", "parts": [{"text": text}]}
+
+
+def model_says(text):
+    return {"role": "model", "parts": [{"text": text}]}
+
+
+CALL = {"role": "model", "parts": [{"functionCall": {"name": "get_weather", "args": {"location": "Paris", "unit": "c"}}}]}
+RESULT = {"role": "user", "parts": [{"functionResponse": {"name": "get_weather", "response": {"temp_c": 12}}}]}
+MEDIA = {"role": "user", "parts": [{"text": "What is in these?"},
+                                   {"inlineData": {"mimeType": "image/png", "data": "iVBORw0KGgoAAAANSUhEUg=="}},
+                                   {"fileData": {"mimeType": "application/pdf",
+                                                 "fileUri": "https://generativelanguage.googleapis.com/v1beta/files/abc"}}]}
+HISTORY = [user("What's the weather in Paris?"), CALL, RESULT, model_says("12 degrees and cloudy."),
+           user("And should I take an umbrella?")]
+
+
+def request(contents=None, *, system=SYSTEM, tools=TOOLS, **extra):
+    body = {"contents": list(HISTORY if contents is None else contents)}
+    if system is not None:
+        body["systemInstruction"] = system
+    if tools is not None:
+        body["tools"] = tools
+    body.update(extra)
+    return body
+
+
+def usage(prompt, cached=0, out=100, thoughts=0, tool_use=0, **extra):
+    """usageMetadata as the API sends it: a zero count is left out (proto3 JSON)."""
+    u = {"promptTokenCount": prompt, "candidatesTokenCount": out,
+         "totalTokenCount": prompt + out + thoughts + tool_use,
+         "promptTokensDetails": [{"modality": "TEXT", "tokenCount": prompt}]}
+    if cached:
+        u["cachedContentTokenCount"] = cached
+    if thoughts:
+        u["thoughtsTokenCount"] = thoughts
+    if tool_use:
+        u["toolUsePromptTokenCount"] = tool_use
+    u.update(extra)
+    return u
+
+
+def response(meta, model=MODEL):
+    return {"candidates": [{"content": {"role": "model", "parts": [{"text": "Yes."}]}, "finishReason": "STOP"}],
+            "usageMetadata": meta, "modelVersion": model, "responseId": "resp-1"}
+
+
+_ids = itertools.count()
+
+
+class Run:
+    """A collector fed Gemini turns, as an edge will feed it (later steps of #173)."""
+
+    def __init__(self, prices=T):
+        self.c = Collector(Ledger(), prices)
+        self.fp = Fingerprinter()
+        self.t = T0
+
+    def turn(self, body, meta, *, model=MODEL, gap=10.0, session="s", ttl=None):
+        self.t += gap
+        sent = self.t
+        self.t += 2.0  # the response takes 2 s
+        rec = TurnRecord(provider="gemini", api="generate_content", model=model, session_id=session, agent_id="a",
+                         request_id=f"r{next(_ids)}", sent_at=sent, done_at=self.t,
+                         **{**gemini.read_request(body, self.fp, model=model), "ttl_seconds": ttl},
+                         **gemini.read_response(response(meta, model)))
+        verdict, entry = self.c.ingest(rec)
+        return verdict, entry
+
+
+def cause(run_turns):
+    return [v["cause"] for v, _ in run_turns]
+
+
+# -- each block kind -------------------------------------------------------------------------------
+
+def test_each_block_kind_in_the_order_assumed():
+    body = request(HISTORY + [MEDIA])
+    blocks = gemini.extract_blocks(body)
+    roles = [r for r, _ in blocks]
+    # PREFIX_ORDER (provisional, #170): the system instruction, then tools, then contents.
+    assert roles == ["system", "tools", "tools", "tools",
+                     "messages", "messages", "tool_results", "messages", "messages", "messages"]
+    assert blocks[0][1] == SYSTEM["parts"]  # the system instruction's parts (its role means nothing there)
+    # one block per function declaration, and one per built-in tool
+    assert blocks[1][1] == {"functionDeclarations": [WEATHER]}
+    assert blocks[2][1] == {"functionDeclarations": [SEARCH]}
+    assert blocks[3][1] == {"googleSearch": {}}
+    # the same declarations, in the same order, regrouped into one Tool object each: the same blocks
+    regrouped = {**body, "tools": [{"functionDeclarations": [WEATHER]}, {"functionDeclarations": [SEARCH]},
+                                   {"googleSearch": {}}]}
+    assert gemini.extract_blocks(regrouped) == blocks
+    # a model turn with a functionCall is a message; a user turn of functionResponse parts is a tool result
+    assert blocks[5][1] is CALL and blocks[6][1] is RESULT
+    # inlineData and fileData parts stay in their message, as sent
+    assert blocks[-1][1] is MEDIA
+    assert gemini.PREFIX_ORDER == ("cached_content", "system", "tools", "conversation")
+    assert gemini.HEAD_ROLES == ("cached_content", "system", "system_dynamic", "tools")
+
+
+def test_cached_content_is_its_own_block_ahead_of_the_contents():
+    # caching guide (aistudio.google.com/docs/caching): generateContent with "cachedContent": "<name>"
+    body = {"contents": [user("Please summarize this transcript")], "cachedContent": "cachedContents/abc123"}
+    assert gemini.extract_blocks(body) == [("cached_content", "cachedContents/abc123"),
+                                           ("messages", user("Please summarize this transcript"))]
+    a, b = (Fingerprinter().fingerprint_blocks(gemini.extract_blocks({**body, "cachedContent": name}))
+            for name in ("cachedContents/abc123", "cachedContents/def456"))
+    assert a[0].raw != b[0].raw and a[1].raw == b[1].raw
+
+
+def test_both_spellings_of_a_field_are_read():
+    # The API's proto JSON takes snake_case too; Google's own curl example sends "inline_data".
+    camel = request(generationConfig={"thinkingConfig": {"thinkingLevel": "LOW"}}, cachedContent="cachedContents/x")
+    snake = {"contents": camel["contents"], "system_instruction": camel["systemInstruction"],
+             "tools": [{"function_declarations": [WEATHER, SEARCH]}, {"googleSearch": {}}],
+             "generation_config": {"thinking_config": {"thinkingLevel": "LOW"}}, "cached_content": "cachedContents/x"}
+    assert gemini.extract_blocks(snake) == gemini.extract_blocks(camel)
+    assert gemini.request_params(snake) == gemini.request_params(camel)
+    tool_result = {"role": "user", "parts": [{"function_response": {"name": "f", "response": {}}}]}
+    assert gemini.extract_blocks({"contents": [tool_result]})[0][0] == "tool_results"
+
+
+def test_a_system_instruction_is_one_block_however_it_is_written():
+    fp = Fingerprinter()
+    text = "Answer briefly."
+    forms = [{"parts": [{"text": text}]}, {"role": "system", "parts": [{"text": text}]}, text]
+    hashes = {fp.fingerprint_blocks(gemini.extract_blocks({"contents": [], "systemInstruction": s}))[0].raw
+              for s in forms}
+    assert len(hashes) == 1
+    assert gemini.extract_blocks({"contents": [], "systemInstruction": {"parts": []}}) == []
+
+
+def test_prompt_affecting_parameters_only():
+    body = request(toolConfig={"functionCallingConfig": {"mode": "ANY", "allowedFunctionNames": ["get_weather"]}},
+                   generationConfig={"temperature": 0.2, "maxOutputTokens": 512, "topP": 0.9,
+                                     "thinkingConfig": {"thinkingLevel": "HIGH"},
+                                     "responseMimeType": "application/json",
+                                     "responseJsonSchema": {"type": "object"}})
+    assert set(gemini.request_params(body)) == {"toolConfig", "generationConfig.thinkingConfig",
+                                                "generationConfig.responseMimeType",
+                                                "generationConfig.responseJsonSchema"}
+    assert gemini.request_params(request(generationConfig={"temperature": 1.0})) == {}
+
+
+def test_the_shared_extractor_reads_gemini_bodies_unchanged():
+    # A `cache_control` key is no marker on Gemini (it has none): a tool call's args keep it.
+    call = {"role": "model", "parts": [{"functionCall": {"name": "f", "args": {"cache_control": {"type": "x"}}}}]}
+    body = request([user("hi"), call])
+    assert extract_blocks(body, "gemini") == gemini.extract_blocks(body)
+    assert extract_blocks(body, "gemini")[-1][1] is call
+
+
+def test_a_record_holds_no_prompt_text():
+    secret = "zqx-the-quick-brown-fox-7f3a"
+    body = request([user(f"please {secret}")], system={"parts": [{"text": f"You know {secret}."}]},
+                   tools=[{"functionDeclarations": [{**WEATHER, "description": secret}]}],
+                   toolConfig={"functionCallingConfig": {"allowedFunctionNames": [secret]}},
+                   cachedContent=f"cachedContents/{secret}")
+    rec = TurnRecord(provider="gemini", api="generate_content", model=MODEL, session_id="s", agent_id="a",
+                     request_id="r", **gemini.read_request(body), **gemini.read_response(response(usage(5000))))
+    wire = json.dumps(rec.to_dict())
+    assert secret not in wire and "quick" not in wire and "You know" not in wire
+    assert TurnRecord.from_dict(json.loads(wire)).blocks == rec.blocks
+    assert rec.response_model == MODEL and rec.response_id == "resp-1" and not rec.has_breakpoint
+
+
+def test_request_facts():
+    f = body_facts("gemini", request(), model=MODEL)
+    assert f.prefix_key and len(f.msgs) == len(HISTORY) and not f.breakpoints and f.cache_key is None
+    # another explicit cache is another prefix, even with the same tools and system instruction
+    g = body_facts("gemini", request(cachedContent="cachedContents/a"), model=MODEL)
+    assert g.prefix_key != f.prefix_key
+
+
+# -- the causes ------------------------------------------------------------------------------------
+
+def test_an_unchanged_growing_conversation_that_reads_is_a_hit():
+    r = Run()
+    first = r.turn(request(HISTORY[:3]), usage(6_000))
+    hit = r.turn(request(HISTORY), usage(6_400, cached=6_000))
+    assert cause([first, hit]) == ["first_write", "none"]
+    assert hit[1].divergence_role == "messages"  # the first block after the previous prompt: appended
+
+
+@pytest.mark.parametrize("change, expected, legit", [
+    # the same declarations in another order: the same tools
+    (lambda b: {**b, "tools": [{"functionDeclarations": [SEARCH, WEATHER]}, {"googleSearch": {}}]},
+     "tool_reserialize", False),
+    # the same schema with its `required` in another order is the same tool
+    (lambda b: {**b, "tools": [{"functionDeclarations": [
+        {**WEATHER, "parameters": {**WEATHER["parameters"], "required": ["unit", "location"]}}, SEARCH]},
+        {"googleSearch": {}}]}, "tool_reserialize", False),
+    # a tool added, or a built-in tool removed
+    (lambda b: {**b, "tools": TOOLS + [{"codeExecution": {}}]}, "tool_catalog_change", True),
+    (lambda b: {**b, "tools": TOOLS[:1]}, "tool_catalog_change", True),
+    # the system instruction reworded, or only a date in it changed
+    (lambda b: {**b, "systemInstruction": {"parts": [{"text": "You are a terse agent."}]}}, "system_edit", None),
+    (lambda b: {**b, "systemInstruction": {"parts": SYSTEM["parts"] + [{"text": "Today is 2026-11-30."}]}},
+     "system_edit", None),
+    # an earlier message rewritten, an earlier tool result changed
+    (lambda b: {**b, "contents": [user("What's the weather in Lyon?")] + b["contents"][1:]}, "history_edit", False),
+    (lambda b: {**b, "contents": b["contents"][:2] + [
+        {"role": "user", "parts": [{"functionResponse": {"name": "get_weather", "response": {"temp_c": 13}}}]}]
+        + b["contents"][3:]}, "tool_result_mutation", False),
+])
+def test_one_change_is_named(change, expected, legit):
+    r = Run()
+    r.turn(request(), usage(8_000))
+    before = request()
+    after = change(before)
+    after["contents"] = after["contents"] + [model_says("Probably not."), user("Thanks.")]
+    v, entry = r.turn(after, usage(8_300))
+    assert (v["cause"], v["legit"]) == (expected, legit), v["evidence"]
+    # the "first changed" block lies in the section the cause names (a tool added or removed shifts the
+    # blocks after it: "tools -> messages", "messages -> tools")
+    section = {"tool_reserialize": "tools", "tool_catalog_change": "tools", "system_edit": "system",
+               "history_edit": "messages", "tool_result_mutation": "tool_results"}[expected]
+    assert section in entry.divergence_role.split(" -> ")
+    if legit is False:
+        assert entry.avoidable_tokens == 8_000  # the whole previous prompt could have been read
+
+
+def test_a_volatile_value_in_the_system_instruction_is_named_as_such():
+    r = Run()
+    stamp = lambda day: {"parts": [{"text": SYSTEM["parts"][0]["text"] + f" Today is 2026-11-{day}."}]}
+    r.turn(request(system=stamp(29)), usage(8_000))
+    v, _ = r.turn(request(system=stamp(30)), usage(8_000))
+    assert v["cause"] == "volatile_system" and v["legit"] is False
+
+
+def test_the_system_instruction_is_named_before_the_tools():
+    # Both changed: the cause is the one earlier in the prefix order assumed (systemInstruction first;
+    # provisional until #170 measures it). Anthropic and OpenAI, tools first, would name the tools.
+    r = Run()
+    r.turn(request(), usage(8_000))
+    v, entry = r.turn(request(system={"parts": [{"text": "Another agent."}]}, tools=TOOLS[:1]), usage(8_000))
+    assert v["cause"] == "system_edit" and entry.divergence_role == "system"
+    assert "tool_catalog_change" not in (entry.secondary_causes or "")
+
+
+def test_a_change_the_cache_read_past_costs_nothing():
+    r = Run()
+    r.turn(request(), usage(8_000))
+    v, _ = r.turn(request(tools=TOOLS[:1]), usage(8_000, cached=8_000))
+    assert v["cause"] == "none" and "tool_catalog_change" in v["evidence"]
+
+
+def test_model_switch_first_write_and_a_new_conversation():
+    r = Run()
+    assert r.turn(request(), usage(8_000))[0]["cause"] == "first_write"
+    assert r.turn(request(), usage(8_000), model="gemini-4-hydrogen")[0]["cause"] == "model_switch"
+    # a one-shot side call, then another opening: a new conversation on the same tools and system
+    r.turn(request([user("Title this chat.")]), usage(5_000))
+    v, _ = r.turn(request([user("Summarize the file.")]), usage(5_000))
+    assert v["cause"] == "first_write" and v["legit"] is None
+
+
+def test_expiry_and_routing_with_no_stated_lifetime():
+    # Gemini states no lifetime for implicit caching: within 5 minutes an unchanged prefix that read
+    # nothing reached a cache that did not hold it (inferred); after that, expiry and routing look alike.
+    for gap, expected in ((60.0, "routing_miss"), (1_800.0, "unknown")):
+        r = Run()
+        r.turn(request(HISTORY[:3]), usage(8_000))
+        v, _ = r.turn(request(HISTORY), usage(8_400), gap=gap)
+        assert v["cause"] == expected, v["evidence"]
+        assert (expected != "routing_miss") or v["evidence"].startswith("inferred")
+
+
+def test_expiry_with_a_stated_lifetime():
+    r = Run()
+    r.turn(request(HISTORY[:3]), usage(8_000), ttl=600.0)
+    v, _ = r.turn(request(HISTORY), usage(8_400), gap=900.0, ttl=600.0)
+    assert v["cause"] == "ttl_expired" and v["legit"] is True
+
+
+def test_below_the_minimum_per_model():
+    # 3,000 tokens: below Gemini 4's 4,096 (nothing could be cached), above Gemini 2.5 Flash's 2,048.
+    r = Run()
+    r.turn(request(HISTORY[:3]), usage(3_000))
+    assert r.turn(request(HISTORY), usage(3_300))[0]["cause"] == "below_min_prefix"
+    r = Run()
+    r.turn(request(HISTORY[:3]), usage(3_000), model="gemini-2.5-flash")
+    assert r.turn(request(HISTORY), usage(3_300), model="gemini-2.5-flash")[0]["cause"] == "routing_miss"
+    assert gemini.min_prefix("gemini-4-carbon") == 4096 and gemini.min_prefix("gemini-3.1-pro-preview") == 4096
+    assert gemini.min_prefix("gemini-2.5-pro") == 2048
+    assert gemini.min_prefix("gemini-2.5-flash-lite") == gemini.MIN_PREFIX_FLOOR == 2048  # not listed: the floor
+
+
+def test_a_changed_parameter_and_a_retry():
+    r = Run()
+    r.turn(request(generationConfig={"thinkingConfig": {"thinkingLevel": "LOW"}}), usage(8_000))
+    v, _ = r.turn(request(generationConfig={"thinkingConfig": {"thinkingLevel": "HIGH"}}), usage(8_000))
+    assert v["cause"] == "param_rendered"
+    r = Run()
+    r.turn(request(), usage(8_000))
+    assert r.turn(request(), usage(8_000), gap=5.0)[0]["cause"] == "retry_replay"
+
+
+def test_no_cache_markers_on_gemini():
+    # Implicit caching is automatic: a request without cache_control is never breakpoint_misplaced.
+    r = Run()
+    r.turn(request(HISTORY[:3]), usage(8_000))
+    v, _ = r.turn(request(HISTORY), usage(8_400), gap=30.0)
+    assert v["cause"] != "breakpoint_misplaced" and "breakpoint_misplaced" not in v["evidence"]
+
+
+# -- cachedContent ---------------------------------------------------------------------------------
+
+EXPLICIT = "gemini-3.8-flash"  # explicit caching is on Gemini 3 and 2.5 models, not Gemini 4 (caching guide)
+
+
+def cached(name, contents):
+    return {"contents": contents, "cachedContent": name}  # no systemInstruction or tools beside a cache
+
+
+def test_switching_explicit_caches_is_a_change():
+    r = Run()
+    r.turn(cached("cachedContents/aaa111", HISTORY[:3]), usage(33_000, cached=32_000), model=EXPLICIT)
+    v, entry = r.turn(cached("cachedContents/bbb222", HISTORY), usage(21_500, cached=20_000), model=EXPLICIT)
+    assert v["cause"] == "system_edit" and "names another explicit cache" in v["evidence"]
+    assert entry.divergence_role == "cached_content"
+    # a cache name holds an id, which the masked hash hides: still an edit, never volatile_system
+    assert v["cause"] != "volatile_system"
+
+
+def test_starting_and_stopping_an_explicit_cache_is_a_change():
+    r = Run()
+    r.turn({"contents": HISTORY[:3]}, usage(9_000), model=EXPLICIT)
+    v, _ = r.turn(cached("cachedContents/aaa111", HISTORY), usage(9_400, cached=2_000), model=EXPLICIT)
+    assert v["cause"] == "system_edit" and "where the previous turn named none" in v["evidence"]
+    v, _ = r.turn({"contents": HISTORY}, usage(9_400), model=EXPLICIT)
+    assert v["cause"] == "system_edit" and "names no explicit cache" in v["evidence"]
+
+
+def test_an_explicit_cache_read_in_full_claims_no_miss_of_what_follows_it():
+    # The same cache, read in full both times; 38,000 tokens of contents after it, in no explicit cache.
+    # Whether implicit caching also covers them is not known (#170): no routing miss is inferred.
+    r = Run()
+    contents = HISTORY[:3]
+    r.turn(cached("cachedContents/aaa111", contents), usage(70_000, cached=32_000), model=EXPLICIT)
+    v, _ = r.turn(cached("cachedContents/aaa111", HISTORY), usage(75_000, cached=32_000), model=EXPLICIT)
+    assert v["cause"] == "unknown" and "explicit cache" in v["evidence"], v["evidence"]
+    # read less than before: the explicit cache did not serve all it held, judged as any prefix
+    v, _ = r.turn(cached("cachedContents/aaa111", HISTORY + [user("more")]), usage(76_000), model=EXPLICIT)
+    assert v["cause"] == "routing_miss"
+
+
+# -- read rounding (provisional, #170) -------------------------------------------------------------
+
+def _pair(model, prev_prompt, prompt, cached):
+    prev = RequestSnapshot(model=model, provider="gemini", prompt_tokens=prev_prompt)
+    curr = RequestSnapshot(model=model, provider="gemini", prompt_tokens=prompt, cached_tokens=cached)
+    return prev, curr
+
+
+def test_gemini_4_reprocesses_the_last_2050_tokens_of_a_short_turn():
+    # Google's caching page: on Gemini 4 a turn that adds under 2,050 tokens re-processes the last
+    # 2,050 of the previous request. A read that far short of it is the cache serving all it could.
+    assert served_all(*_pair("gemini-4-neon", 10_000, 11_000, 10_000 - 2_050))
+    assert not served_all(*_pair("gemini-4-neon", 10_000, 11_000, 10_000 - 2_050 - 200))
+    # other Gemini models: one 128-token reporting unit, as for any provider whose reads are not exact
+    assert not served_all(*_pair("gemini-3.1-pro-preview", 10_000, 11_000, 10_000 - 2_050))
+    assert served_all(*_pair("gemini-3.1-pro-preview", 10_000, 11_000, 10_000 - 100))
+    assert gemini.read_slack("gemini-4-carbon", 10_000) == 2_178 and gemini.read_slack("gemini-4-carbon", 3_000) == 1_500
+    assert gemini.read_slack("gemini-2.5-pro", 10_000) == 128 and gemini.read_slack("gemini-2.5-pro", 800) == 100
+
+
+def test_a_change_inside_the_gemini_4_tail_cost_nothing():
+    r = Run()
+    r.turn(request(HISTORY[:3]), usage(10_000))
+    # the last message of the previous turn re-sent edited, read up to the 2,050-token tail
+    edited = HISTORY[:2] + [{"role": "user", "parts": [{"functionResponse": {"name": "get_weather",
+                                                                            "response": {"temp_c": 13}}}]}]
+    v, _ = r.turn(request(edited + HISTORY[3:]), usage(10_900, cached=7_950))
+    assert v["cause"] == "none" and "tool_result_mutation" in v["evidence"]
+    classify(*_pair(MODEL, 1, 1, 0))  # (a snapshot pair with no blocks classifies without error)
+
+
+# -- usage -----------------------------------------------------------------------------------------
+
+def test_usage_mapping_with_thoughts_and_tool_use_prompt():
+    meta = usage(10_000, cached=6_000, out=500, thoughts=1_500, tool_use=1_000)
+    assert normalize_usage("gemini", meta) == (10_000, 6_000)  # promptTokenCount includes the cached part
+    b = breakdown("gemini", meta)
+    assert (b.uncached_input, b.cache_read, b.writes, b.output, b.tool_use_input) == (4_000, 6_000, 0, 2_000, 1_000)
+    assert b.prompt == 10_000  # the tool-use prompt is apart from the request's prompt
+    assert completion_tokens_of("gemini", meta) == 2_000  # candidates + thoughts, both billed as output
+    # no cache-write count: the write is "not reported", never a zero
+    assert write_reported("gemini", meta) is False
+    # no cachedContentTokenCount (the API leaves a zero out) is a read of 0, reported
+    plain = usage(10_000)
+    assert "cachedContentTokenCount" not in plain and cache_reported("gemini", plain)
+    assert normalize_usage("gemini", plain) == (10_000, 0)
+    # the SDKs' snake_case dumps read the same
+    snake = {"prompt_token_count": 10_000, "cached_content_token_count": 6_000, "candidates_token_count": 500,
+             "thoughts_token_count": 1_500, "tool_use_prompt_token_count": 1_000}
+    assert breakdown("gemini", snake) == b
+
+
+def test_the_ledger_row_carries_the_mapped_usage():
+    r = Run()
+    r.turn(request(HISTORY[:3]), usage(10_000))
+    _, entry = r.turn(request(HISTORY), usage(10_500, cached=10_000, out=300, thoughts=700, tool_use=250))
+    assert (entry.prompt_tokens, entry.cached_tokens, entry.uncached_tokens) == (10_500, 10_000, 500)
+    assert entry.completion_tokens == 1_000 and entry.cache_write_tokens == 0
+    assert entry.missed_tokens is None  # what the previous turn left is not known: Gemini reports no writes
+
+
+# -- prices ----------------------------------------------------------------------------------------
+
+GEMINI_ROWS = ("gemini-4-carbon", "gemini-4-argon", "gemini-4-neon", "gemini-4-hydrogen", "gemini-3.8-flash",
+               "gemini-3.6-flash", "gemini-3.5-flash-lite", "gemini-3.1-flash-lite", "gemini-3.1-pro-preview",
+               "gemini-3-flash-preview", "gemini-2.5-pro", "gemini-2.5-flash", "gemini-2.5-flash-lite")
+
+
+def test_rows_from_google_s_pages():
+    for name in GEMINI_ROWS:
+        r = T.models[name]
+        assert r["provider"] == "gemini"
+        assert "ai.google.dev/gemini-api/docs/pricing" in r["source"] and "read 2026-11-30" in r["source"]
+        assert "cloud.google.com" in r["source"]  # Vertex AI's page, checked against
+        assert not any(k.startswith("cache_write") for k in r), name  # Gemini reports no write
+        assert "not modelled" in r["note"] or "Implicit caching only" in r["note"]
+    assert {k for k, v in T.models.items() if v.get("provider") == "gemini"} == set(GEMINI_ROWS)
+
+
+def test_request_cost_by_hand():
+    meta = usage(10_000, cached=6_000, out=500, thoughts=1_500, tool_use=1_000)
+    # Gemini 4 Neon: input $3.00, output $15.00, cache read $0.15 per 1M
+    # 4,000 uncached x 3.00 + 1,000 tool-use prompt x 3.00 + 6,000 read x 0.15 + 2,000 output x 15.00
+    # = 12,000 + 3,000 + 900 + 30,000 = 45,900 per 1M
+    assert T.request_cost(MODEL, "gemini", meta) == pytest.approx(45_900e-6)
+    parts = T.request_cost_parts(MODEL, "gemini", meta)
+    assert parts == pytest.approx({"input": 15_000e-6, "cache_read": 900e-6, "cache_write": 0.0, "output": 30_000e-6})
+    # Gemini 2.5 Flash-Lite: 9,000 x 0.10 + 1,000 x 0.01 + 100 x 0.40 = 900 + 10 + 40 = 950 per 1M
+    assert T.request_cost("gemini-2.5-flash-lite", "gemini", usage(10_000, cached=1_000)) == pytest.approx(950e-6)
+
+
+def test_the_long_context_tier():
+    # Gemini 3.1 Pro Preview: prompts over 200K at $4.00 input, $18.00 output, $0.40 cache read
+    # 250,000-token prompt, 200,000 read: 50,000 x 4.00 + 200,000 x 0.40 + 1,000 x 18.00 = 298,000 per 1M
+    assert T.request_cost("gemini-3.1-pro-preview", "gemini",
+                          usage(250_000, cached=200_000, out=1_000)) == pytest.approx(0.298)
+    # exactly 200,000 is the short tier ("prompts <= 200k tokens"): 200,000 x 2.00 + 1,000 x 12.00
+    assert T.request_cost("gemini-3.1-pro-preview", "gemini", usage(200_000, out=1_000)) == pytest.approx(0.412)
+    # Gemini 2.5 Pro over 200K: 210,000 x 2.50 + 1,000 x 15.00 = 540,000 per 1M; under: 1.25 and 10.00
+    assert T.request_cost("gemini-2.5-pro", "gemini", usage(210_000, out=1_000)) == pytest.approx(0.54)
+    assert T.request_cost("gemini-2.5-pro", "gemini", usage(100_000, out=1_000)) == pytest.approx(0.135)
+    # the tool-use prompt does not move a request into the long tier: the tier is the prompt's
+    assert T.request_cost("gemini-3.1-pro-preview", "gemini", usage(199_000, out=0, tool_use=5_000)) == pytest.approx(
+        (199_000 + 5_000) * 2.00 / 1e6)
+
+
+def test_vertex_endpoints():
+    # Vertex AI: the Global endpoint is the Gemini API's price; Non-global is 1.1x where the page lists it.
+    regional = priced_as(MODEL, MODEL, "us-central1")
+    assert regional == f"locations/us-central1/publishers/google/models/{MODEL}"
+    assert T.rates_for(regional)["input"] == pytest.approx(3.30) and T.rates_for(regional)["cache_read"] == pytest.approx(0.165)
+    assert T.rates_for(priced_as(MODEL, MODEL, "global"))["input"] == 3.0
+    assert T.rates_for(priced_as("gemini-4-carbon", None, "eu"))["output"] == pytest.approx(22.0)
+    # listed on the Global endpoint only: no premium
+    assert T.rates_for(priced_as("gemini-3.1-pro-preview", None, "us-east5"))["input"] == 2.0
+    # without a location the id is the model's
+    assert priced_as(MODEL, MODEL) == MODEL
+
+
+def test_what_the_rows_do_not_price_is_unknown_not_wrong():
+    # another service tier (usageMetadata.serviceTier): the rows hold the standard tier
+    assert T.request_cost(MODEL, "gemini", usage(10_000, serviceTier="flex")) is None
+    assert T.request_cost(MODEL, "gemini", usage(10_000, serviceTier="standard")) is not None
+    # audio in the prompt on a model whose audio input costs more than text
+    audio = usage(10_000, promptTokensDetails=[{"modality": "TEXT", "tokenCount": 4_000},
+                                               {"modality": "AUDIO", "tokenCount": 6_000}])
+    assert T.request_cost("gemini-2.5-flash", "gemini", audio) is None
+    assert T.request_cost("gemini-3.5-flash-lite", "gemini", audio) is not None  # one price for every modality
+    # an introductory price ends: unpriced after it, until the page is read again
+    assert T.resolve("gemini-3.8-flash", today=date(2026, 12, 31))[1] is not None
+    assert T.resolve("gemini-3.8-flash", today=date(2027, 1, 1))[1] is None
+    # no usage at all: no cost, not $0
+    assert T.request_cost(MODEL, "gemini", {}) is None
+    # a Gemini call recorded in OpenAI's shape (the LiteLLM callback's rebuilt chat completion) stays
+    # unpriced, as before these rows, until that edge reads the Gemini body it sent (#173, step 3)
+    chat = {"prompt_tokens": 10_000, "completion_tokens": 100, "prompt_tokens_details": {"cached_tokens": 6_000}}
+    assert T.request_cost(MODEL, "openai", chat) is None and T.miss_rate(MODEL, "openai", 10_000) is None
+    assert T.miss_rate(MODEL, "gemini", 10_000) == pytest.approx((3.00 - 0.15) / 1e6)
+
+
+def test_avoidable_cost_of_a_waste_verdict():
+    r = Run()
+    r.turn(request(), usage(10_000))
+    v, entry = r.turn(request(tools=[{"functionDeclarations": [SEARCH, WEATHER]}, {"googleSearch": {}}]),
+                      usage(10_500))
+    assert v["cause"] == "tool_reserialize" and entry.avoidable_tokens == 10_000
+    # 10,000 tokens sent uncached at $3.00 that a hit would have read at $0.15: 10,000 x 2.85 per 1M
+    assert entry.avoidable_cost == pytest.approx(0.0285)
+    # the request itself: 10,500 x 3.00 + 100 x 15.00 = 33,000 per 1M
+    assert entry.cost == pytest.approx(0.033) and entry.price_as_of == T.as_of

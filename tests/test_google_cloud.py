@@ -122,6 +122,9 @@ VERTEX_PREMIUM = {"claude-fable-5-2", "claude-haiku-5-5", "claude-sonnet-5-5", "
                   "claude-sonnet-5", "claude-fable-5-1", "claude-fable-5", "claude-opus-4-8", "claude-opus-4-7",
                   "claude-opus-4-6", "claude-opus-4-5", "claude-sonnet-4-6", "claude-sonnet-4-5", "claude-haiku-4-5",
                   "claude-mythos-5", "claude-mythos-5-1", "claude-mythos-5-2"}  # Anthropic's pricing page, not Google's
+# The Gemini rows whose "Non-global" price on Google's Model Garden page (read 2026-11-30) is 1.1x Global.
+VERTEX_PREMIUM |= {"gemini-4-carbon", "gemini-4-argon", "gemini-4-neon", "gemini-4-hydrogen", "gemini-3.8-flash",
+                   "gemini-3.6-flash", "gemini-3.5-flash-lite", "gemini-3.1-flash-lite"}
 
 
 def test_exactly_the_rows_google_prices_higher_off_the_global_endpoint_carry_the_premium():

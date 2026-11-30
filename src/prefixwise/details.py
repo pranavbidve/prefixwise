@@ -97,6 +97,7 @@ from collections import OrderedDict
 
 from .classifier import MARKERS_MIN_PROMPT  # twice the largest minimum cacheable prefix of any Claude model
 from .fingerprint import cache_markers, mask_only, mask_volatiles, rendered_bytes, schema_sets, without_cache_markers
+from .gemini import facts_view as gemini_facts_view, field as gemini_field
 
 LOOKBACK_POSITIONS = 20  # Anthropic: positions checked per breakpoint, the breakpoint itself first
 LOOKBACK_CLAIM = LOOKBACK_POSITIONS + 2  # claim only this far out: block counting may differ slightly
@@ -220,6 +221,23 @@ def body_facts(provider: str, body: dict, model: str = "", credential: str = "",
     keyed, like the block hashes. rendered: the request is of a conversation that uses message
     threads, whose assistant messages are digested as rendered."""
     f = Facts(provider=provider, model=model or str(body.get("model") or ""))
+    if provider == "gemini":
+        # Gemini's request (prefixwise.gemini): each tool definition, the system instruction's parts and
+        # `contents`. It has no cache markers and no cache key; an explicit cache is part of what a
+        # prefix is shared with, like a salt: a request on another cache could never share it.
+        tools, system, items = gemini_facts_view(body)
+        cache = gemini_field(body, "cachedContent")
+        if cache:
+            credential = f"{credential}:{_digest(str(cache).encode('utf-8', 'surrogatepass'), hmac_key, 12)}"
+        if tools or system:
+            f.prefix_key = _h([provider, f.model, credential, tools, system], hmac_key)
+            (f.prefix_key_canonical, f.prefix_key_masked, f.prefix_key_masked_time,
+             f.prefix_key_masked_id) = _prefix_keys(f.prefix_key, provider, f.model, credential, tools, system,
+                                                    hmac_key)
+        for m in items:
+            f.msgs.append(_h(m, hmac_key))
+            f.nothink.append(_h(m, hmac_key))
+        return f
     tools = body.get("tools") or []
     f.server_tools = any(isinstance(t, dict) and t.get("type") and t.get("type") != "custom"
                          and "input_schema" not in t for t in tools)
