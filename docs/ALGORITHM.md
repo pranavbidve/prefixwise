@@ -216,10 +216,13 @@ another model (below). Four rules are Gemini's own:
   caching also covers the contents after an explicit cache is not known (#170, step 6), so no miss
   of them, routing miss or expiry is claimed (2.3).
 - A model that does not cache implicitly (Google's caching page: "Implicit caching is enabled by default for
-  all Gemini 2.5 and newer models"; so not Gemini 2.0 or 1.5, Gemma, or an id that names no Gemini version)
-  and read nothing: its usage reports no cache (`cache_reported`), and any verdict but `none` becomes
-  `unknown`, legitimate, with no detail, as behind an engine that keeps no prefix cache (2.4). A read above
-  0 (an explicit cache) is reported on any model.
+  all Gemini 2.5 and newer models"; so not Gemini 2.0 or 1.5, or Gemma) and read nothing: its usage reports
+  no cache (`cache_reported`), and any verdict but `none` becomes `unknown`, legitimate, with no detail, as
+  behind an engine that keeps no prefix cache (2.4). A `-latest` alias (`gemini-flash-latest`) points at a
+  2.5-or-later model and is taken to cache. Any other id that names no Gemini version (`gemini-exp-1206`, a
+  tuned model) is not placed: with no `modelVersion` to place it, any verdict but `none` becomes `unknown`
+  with its legitimacy left open, since whether it caches is not known. The model judged is the one the
+  response names, else the one requested. A read above 0 (an explicit cache) is reported on any model.
 - A request that resumes a generation that stopped (`continuationToken`) sends the same contents again, by
   the API's own rule: an identical request within the retry window is then `unknown`, never `retry_replay`.
 

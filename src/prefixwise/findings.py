@@ -383,14 +383,38 @@ def findings(ledger, since: float | None = None, until: float | None = None,
             "ttl": ttl_advice(ledger, prices=table, **window),
             "unread_writes": unread_writes(ledger, **window),
             "unpriced_models": sorted(unpriced), "approximate_prices": sorted(approximate),
-            # of those, the models today's table has a row for: their rows did not price these requests
-            "unpriced_listed": sorted(m for m in unpriced if table.row_of(m)[1] is not None),
+            # of those, the models today's table has a row for: these requests were not priced when recorded
+            "unpriced_listed": sorted(listed := [m for m in unpriced if table.row_of(m)[1] is not None]),
+            # ... and of those, the models whose unpriced requests were all recorded before the row's priced_since
+            "unpriced_before_row": sorted(m for m in listed if _recorded_before_row(ledger, m, table, since, until)),
             "no_usage_requests": no_usage, "priced_at_an_earlier_rate": sorted(earlier_rate),
             "bill": bill(ledger, **window),
             "cache_not_reported": not_reported,
             "unexplained_share": unexplained_share(ledger, since, until),
             "observed_lifetimes": observed_lifetimes(ledger, since, until),
             "tasks": task_costs(ledger, since, until)}
+
+
+def _recorded_before_row(ledger, model: str, table: PriceTable, since: float | None, until: float | None) -> bool:
+    """Whether every unpriced request of `model` (answered, with usage, no cost) was recorded before the date its
+    row joined the table (`priced_since`): then the table of the day had no row for it. False when the row has
+    no such date, so the ledger cannot tell (a row older than the field, or one from a price file)."""
+    from datetime import datetime, timezone
+    row = table.row_of(model)[1] or {}
+    joined = row.get("priced_since")
+    if not joined:
+        return False
+    cut = datetime.fromisoformat(joined).replace(tzinfo=timezone.utc).timestamp()
+    clauses, args = ["model = ?", "cost IS NULL", "error IS NULL", "prompt_tokens > 0"], [model]
+    for col, op, val in (("recorded_at", ">=", since), ("recorded_at", "<", until)):
+        if val is not None:
+            clauses.append(f"{col} {op} ?")
+            args.append(val)
+    where = " AND ".join(clauses)
+    with ledger.reader() as conn:
+        total, before = conn.execute(f"SELECT COUNT(*), SUM(CASE WHEN recorded_at IS NULL OR recorded_at < ? THEN 1 "
+                                     f"ELSE 0 END) FROM entries WHERE {where}", [cut, *args]).fetchone()
+    return bool(total) and before == total
 
 
 def task_costs(ledger, since: float | None = None, until: float | None = None) -> dict | None:
@@ -648,11 +672,18 @@ f"{n:,} request{'' if n == 1 else 's'} on {m} (recorded before the table of {sin
         if missing:
             lines.append("Not priced: " + ", ".join(missing)
                          + " (not in the price table: `prefixwise prices` shows the table, --prices FILE adds rates).")
-        if listed:
-            lines.append("Not priced: " + ", ".join(m for m in f["unpriced_models"] if m in listed)
-                         + " (in the price table, but its rates did not apply to these requests: a rate that has "
-                         "ended, a service tier or a modality the row does not price, cache writes with no write "
-                         "rate, or a Gemini call recorded in another provider's usage shape).")
+        before = set(f.get("unpriced_before_row") or ()) & listed
+        for names, why in (
+                (sorted(before), "recorded before the price table had {rows}; stored costs are kept as computed then"),
+                (sorted(listed - before), "the price table now has {rows}; these requests were not priced when "
+                                          "recorded: by an older table without {the}, or because {the} did not price "
+                                          "them (a rate that had ended, a service tier, modality or cache write "
+                                          "{the} does not price, or a Gemini call recorded in another provider's "
+                                          "usage shape)")):
+            if names:
+                one = len(names) == 1
+                lines.append("Not priced: " + ", ".join(names) + " (" + why.format(
+                    rows="a row for it" if one else "a row for each", the="the row" if one else "its row") + ").")
         if f.get("no_usage_requests"):
             n = f["no_usage_requests"]
             lines.append(f"No cost for {n:,} request{'' if n == 1 else 's'} whose response{'' if n == 1 else 's'} "

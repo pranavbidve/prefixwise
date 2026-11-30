@@ -79,13 +79,29 @@ _MIN_PREFIX = ((_GEMINI_4, 4096),
 MIN_PREFIX_FLOOR = 2048  # the lowest minimum the page lists
 
 
-def caches_implicitly(model: str | None) -> bool:
+# A `-latest` alias (gemini-flash-latest, gemini-pro-latest, gemini-flash-lite-latest) names no version but
+# points at the newest model of its line, Gemini 2.5 or later on every line today.
+_LATEST = re.compile(r"^gemini-[a-z][a-z-]*-latest$")
+
+
+def caches_implicitly(model: str | None) -> bool | None:
     """Whether a model caches implicitly, so that a read of 0 is a reported 0: "Implicit caching is
     enabled by default for all Gemini 2.5 and newer models" (Google's caching page, read 2026-11-30).
-    Gemini 2.0 and 1.5, Gemma and any id that names no Gemini version (an alias such as
-    `gemini-flash-latest`) are not taken to: nothing they read is claimed as a miss."""
-    m = _VERSION.match(base_model(model))
-    return bool(m) and (int(m.group(1)), int(m.group(2) or 0)) >= (2, 5)
+
+    True for Gemini 2.5 and later, and for a `-latest` alias (it points at a 2.5-or-later model).
+    False for an earlier Gemini version (2.0, 1.5) and for Gemma: they do not, so nothing they read
+    is claimed as a miss. None for any other id that names no Gemini version (`gemini-exp-1206`, a
+    tuned model): whether it caches is not known, and nothing it reads is claimed as a miss either.
+    Falsy both ways; the caller words the two apart."""
+    m = base_model(model)
+    if m.startswith("gemma-"):
+        return False
+    if _LATEST.match(m):
+        return True
+    v = _VERSION.match(m)
+    if not v:
+        return None
+    return (int(v.group(1)), int(v.group(2) or 0)) >= (2, 5)
 
 
 def min_prefix(model: str) -> int:

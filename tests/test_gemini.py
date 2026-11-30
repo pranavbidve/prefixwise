@@ -660,7 +660,7 @@ def test_the_minimum_is_the_answering_model_s():
     assert v["cause"] == "routing_miss"
 
 
-@pytest.mark.parametrize("model", ["gemini-2.0-flash", "gemini-1.5-pro", "gemma-3-27b-it", "gemini-exp-1206"])
+@pytest.mark.parametrize("model", ["gemini-2.0-flash", "gemini-1.5-pro", "gemma-3-27b-it"])
 def test_a_model_that_does_not_cache_implicitly_names_no_miss(model):
     # "Implicit caching is enabled by default for all Gemini 2.5 and newer models" (caching page): on another
     # model a read of 0 is no miss. As for an engine with no prefix cache: unknown, legitimate, no cause.
@@ -724,4 +724,114 @@ def test_the_report_says_why_a_listed_model_is_unpriced():
     assert f["unpriced_models"] == ["gemini-4-neon", "my-unknown-model"] and f["unpriced_listed"] == ["gemini-4-neon"]
     text = render(f)
     assert "Not priced: my-unknown-model (not in the price table" in text
-    assert "Not priced: gemini-4-neon (in the price table, but its rates did not apply" in text
+    assert ("Not priced: gemini-4-neon (the price table now has a row for it; these requests were not priced when "
+            "recorded") in text
+
+
+# -- round 3 of the review (#221) -------------------------------------------------------------------
+
+def test_requests_recorded_before_the_table_had_the_row():
+    # Two models recorded unpriced under an older table that had no row for them, reported with today's
+    # table, which has: the report says so, and not that a rate did not apply.
+    from prefixwise.findings import findings, render
+    older = PriceTable(models={k: v for k, v in T.models.items() if k not in ("gpt-6-sol", "gpt-6-luna")},
+                       as_of="2026-11-28", sources=["an older table"])
+    c = Collector(Ledger(), older)
+    chat = {"prompt_tokens": 8_000, "completion_tokens": 10, "prompt_tokens_details": {"cached_tokens": 0}}
+    for i, model in enumerate(("gpt-6-sol", "gpt-6-sol", "gpt-6-luna")):
+        c.ingest(TurnRecord(provider="openai", api="chat", model=model, session_id=f"s{i}", agent_id="a",
+                            request_id=f"r{i}", usage=chat))
+    # recorded now, after gpt-6-sol's row joined the table (priced_since 2026-11-29): the ledger cannot tell
+    # whether the table of the day had it, so the wording is neutral
+    f = findings(c.ledger, prices=T)
+    assert f["unpriced_listed"] == ["gpt-6-luna", "gpt-6-sol"] and f["unpriced_before_row"] == []
+    text = render(f)
+    assert ("Not priced: gpt-6-luna, gpt-6-sol (the price table now has a row for each; these requests were not "
+            "priced when recorded") in text
+    assert "its rates" not in text and "not in the price table" not in text
+    # recorded on 2026-11-20, before the rows' priced_since (2026-11-29): said plainly
+    c.ledger.conn.execute("UPDATE entries SET recorded_at = ?", (1_795_132_800.0,))  # 2026-11-20 UTC
+    c.ledger.conn.commit()
+    f = findings(c.ledger, prices=T)
+    assert f["unpriced_before_row"] == ["gpt-6-luna", "gpt-6-sol"]
+    assert ("Not priced: gpt-6-luna, gpt-6-sol (recorded before the price table had a row for each; stored costs "
+            "are kept as computed then).") in render(f)
+    # one model: "a row for it"
+    c.ledger.conn.execute("DELETE FROM entries WHERE model = 'gpt-6-luna'")
+    c.ledger.conn.commit()
+    assert "Not priced: gpt-6-sol (recorded before the price table had a row for it;" in render(findings(c.ledger,
+                                                                                                         prices=T))
+
+
+@pytest.mark.parametrize("alias", ["gemini-flash-latest", "gemini-pro-latest", "gemini-flash-lite-latest"])
+def test_a_latest_alias_caches(alias):
+    # A -latest alias points at the newest model of its line (2.5 or later): a real waste cause stays named,
+    # even with no modelVersion in the response.
+    assert gemini.caches_implicitly(alias) is True and cache_reported("gemini", usage(10_000), model=alias)
+    r = Run()
+    r.turn(request(), usage(10_000), model=alias, answered="")
+    v, entry = r.turn(request(tools=[{"functionDeclarations": [SEARCH, WEATHER]}, {"googleSearch": {}}]),
+                      usage(10_500), model=alias, answered="")
+    assert (v["cause"], v["legit"]) == ("tool_reserialize", False) and entry.avoidable_tokens == 10_000
+
+
+def test_an_id_with_no_version_is_unknown_whether_it_caches():
+    # Not "does not cache implicitly": whether it does is not known, so no cause and no legitimacy are claimed.
+    for model in ("gemini-exp-1206", "tunedModels/my-model", "gemini-embedding-001"):
+        assert gemini.caches_implicitly(model) is None, model
+    assert gemini.caches_implicitly("gemma-3-27b-it") is False and gemini.caches_implicitly("gemini-2.0-flash") is False
+    r = Run()
+    r.turn(request(HISTORY[:3]), usage(8_000), model="gemini-exp-1206")
+    v, entry = r.turn(request(HISTORY), usage(8_400), model="gemini-exp-1206")
+    assert (v["cause"], v["legit"]) == ("unknown", None), v["evidence"]
+    assert "names no Gemini version" in v["evidence"] and "does not cache implicitly" not in v["evidence"]
+    assert entry.avoidable_tokens == 0 and entry.lifetime_evidence is None
+
+
+def test_the_cache_is_judged_by_the_model_that_answered():
+    # An id that names no version, answered by a model that caches: the answering model decides that the
+    # cache is reported, so a real waste cause is named.
+    r = Run()
+    r.turn(request(), usage(10_000), model="gemini-exp-1206", answered="gemini-4-neon")
+    v, entry = r.turn(request(tools=[{"functionDeclarations": [SEARCH, WEATHER]}, {"googleSearch": {}}]),
+                      usage(10_500), model="gemini-exp-1206", answered="gemini-4-neon")
+    assert (v["cause"], v["legit"]) == ("tool_reserialize", False) and entry.avoidable_tokens == 10_000
+
+
+def test_the_read_rounding_is_the_model_that_answered():
+    # Requested gemini-2.5-pro (128-token rounding), answered by gemini-4-neon: a short turn that read up to
+    # the 2,050-token tail Gemini 4 re-processes served all it could, so the change it carries cost nothing.
+    r = Run()
+    r.turn(request(HISTORY[:3]), usage(10_000), model="gemini-2.5-pro", answered="gemini-4-neon")
+    edited = HISTORY[:2] + [{"role": "user", "parts": [{"functionResponse": {"name": "get_weather",
+                                                                            "response": {"temp_c": 13}}}]}]
+    v, _ = r.turn(request(edited + HISTORY[3:]), usage(10_900, cached=7_950), model="gemini-2.5-pro",
+                  answered="gemini-4-neon")
+    assert v["cause"] == "none" and "tool_result_mutation" in v["evidence"]
+    # the same turn answered by gemini-2.5-pro itself: the change is named
+    r = Run()
+    r.turn(request(HISTORY[:3]), usage(10_000), model="gemini-2.5-pro")
+    v, _ = r.turn(request(edited + HISTORY[3:]), usage(10_900, cached=7_950), model="gemini-2.5-pro")
+    assert v["cause"] == "tool_result_mutation"
+
+
+def test_the_no_cache_override_is_gemini_s_only():
+    # A server that reports no cached-token count (Ollama, in OpenAI's shape) is not a Gemini model that does
+    # not cache: a change it carries is still named, as before.
+    from prefixwise.proxy import extract_blocks as blocks_of
+    fp = Fingerprinter()
+    c = Collector(Ledger(), T)
+    tools = [{"type": "function", "function": {"name": n, "parameters": {"type": "object"}}} for n in ("a", "b")]
+    msgs = [{"role": "system", "content": "You are terse. " * 50}, {"role": "user", "content": "hi"}]
+    t = T0
+    out = []
+    for i, order in enumerate((tools, tools[::-1])):
+        body = {"model": "llama3", "messages": msgs, "tools": order}
+        t += 10
+        rec = TurnRecord(provider="openai", api="chat", model="llama3", session_id="s", agent_id="a",
+                         request_id=f"o{i}", sent_at=t, done_at=t + 1,
+                         blocks=fp.fingerprint_blocks(blocks_of(body, "openai")),
+                         usage={"prompt_tokens": 3_000, "completion_tokens": 5})  # no prompt_tokens_details
+        out.append(c.ingest(rec)[0])
+    assert out[1]["cause"] == "tool_reserialize", out[1]["evidence"]
+    assert "cache implicitly" not in out[1]["evidence"]
