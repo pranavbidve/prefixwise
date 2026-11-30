@@ -86,9 +86,12 @@ class Recorder:
                session_id: str | None = None, agent_id: str | None = None, task_id: str | None = None,
                latency_ms: float | None = None, session_is_user: bool = False,
                genai_provider: str | None = None, ended_at: float | None = None,
-               vertex_location: str | None = None, azure_deployment: str | None = None) -> LedgerEntry | None:
-        """provider: "anthropic" or "openai" (any OpenAI-compatible server): whose caching rules
-        apply; api: "chat", "responses" (OpenAI Responses) or "chat" for Anthropic Messages.
+               vertex_location: str | None = None, azure_deployment: str | None = None,
+               stream: bool | None = None) -> LedgerEntry | None:
+        """provider: "anthropic", "openai" (any OpenAI-compatible server) or "gemini" (Gemini's
+        generateContent, with the model in the body's `model` and the response as Google sends it):
+        whose caching rules apply; api: "chat", "responses" (OpenAI Responses), "chat" for Anthropic
+        Messages, or "generate_content" for Gemini.
         session_is_user: session_id is an end-user id, not a conversation id (kept out of
         OpenTelemetry's gen_ai.conversation.id). genai_provider: the actual provider for
         OpenTelemetry (e.g. "aws.bedrock"). ended_at: unix time the response completed, when the
@@ -96,8 +99,9 @@ class Recorder:
         send time is then ended_at - latency. vertex_location: the Google Cloud location the call
         went to (global, us, eu, us-east5), which sets its price on Google Cloud. azure_deployment:
         the Azure deployment the call went to ("" when not known): priced in the zone
-        PREFIXWISE_AZURE_DEPLOYMENTS declares for it. Returns the row, or None if recording failed
-        (it never raises)."""
+        PREFIXWISE_AZURE_DEPLOYMENTS declares for it. stream: whether the call was streamed, where
+        the request body does not say so (Gemini streams by its URL, not by a body field); by default
+        the body's `stream`. Returns the row, or None if recording failed (it never raises)."""
         ctx = None
         try:
             ctx = self.proxy.prepare(provider, _plain(request), self._headers(session_id, agent_id, task_id), api=api)
@@ -108,6 +112,8 @@ class Recorder:
                 ctx.update(self.proxy.azure_pricing(azure_deployment or None, provider,
                                                     (request or {}).get("model")))
             ctx["session_is_user"] = bool(session_is_user) or bool(ctx.get("session_is_user"))
+            if stream is not None:
+                ctx["stream"] = bool(stream)
             if genai_provider:
                 ctx["genai_provider"] = genai_provider
             if ended_at is not None:

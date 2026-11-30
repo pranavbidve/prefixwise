@@ -4,16 +4,20 @@ import asyncio
 import json
 import threading
 import time
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 import pytest
 
 litellm = pytest.importorskip("litellm")
 
 from prefixwise.litellm_callback import PrefixwiseCallback
-from prefixwise.proxy import PrefixwiseHTTPServer, PrefixwiseProxy, make_handler
+from prefixwise.pricing import PriceTable, priced_as
+from prefixwise.proxy import PrefixwiseHTTPServer, PrefixwiseProxy, gemini_route, make_handler
 from prefixwise.sdk import Recorder
+from test_gemini_proxy import chunks as g_chunks, reply as g_reply, sse as g_sse, usage as g_usage
 
 SYSTEM = "You are careful. " * 300
+PRICES = PriceTable.load()
 
 
 @pytest.fixture(scope="module")
@@ -1188,3 +1192,593 @@ def test_claude_codes_metadata_names_the_conversation_and_its_device_and_account
     c.log_success_event(_messages_kw(call="m2", litellm_params=plain), _response(usage), None, None)
     _, _, _, kw = spy.calls[1]
     assert kw["session_id"] == "person-1" and kw["session_is_user"] is True
+
+
+# -- Gemini (#173, step 3) -----------------------------------------------------------------------------------------
+# LiteLLM's gemini/ (Google AI Studio) and vertex_ai/ Gemini models, sent to a local server that answers with the
+# REST shapes of Google's reference (tests/test_gemini_proxy.py's helpers, which cite it): the body LiteLLM sent
+# (complete_input_dict) and its usage mapping are LiteLLM's own. Vertex AI's Google token is a dummy (LiteLLM's
+# token fetch is replaced); nothing reaches Google.
+
+GEMINI = "gemini-4-neon"  # implicit caching; minimum 4,096 tokens; 1.1x off Vertex AI's global endpoint
+GSYSTEM = "You are a careful coding agent working in a large repository. " * 120
+GKEY = "dummy-gemini-key-not-a-secret"
+COUNTS = ("promptTokenCount", "cachedContentTokenCount", "candidatesTokenCount", "thoughtsTokenCount",
+          "toolUsePromptTokenCount", "totalTokenCount")
+
+
+class _Google:
+    """Google AI Studio's and Vertex AI's generateContent and streamGenerateContent (alt=sse), cachedContents,
+    and on Vertex AI the paths LiteLLM sends Claude (rawPredict) and Model-as-a-Service models (an OpenAI-
+    compatible chat/completions) to. `script`: the usageMetadata of the next generateContent answers (else
+    `default`); `answer`: the modelVersion they name (None: the path's model); `stream_usage`: False for a
+    stream that carries none; `hops`: how many answers end with finishReason CONTINUATION first (long decode);
+    `grounding`: the groundingMetadata of the answer's candidate (its last chunk's, streamed); `tier`: the
+    x-gemini-service-tier header it answers with."""
+
+    def __init__(self):
+        self.requests, self.script, self.answer, self.cache_tokens = [], [], None, 0
+        self.default, self.stream_usage, self.hops, self.grounding, self.tier = gmeta(8_000), True, 0, None, None
+        outer = self
+
+        class H(BaseHTTPRequestHandler):
+            def log_message(self, *a):
+                pass
+
+            def send(self, obj):
+                data = json.dumps(obj).encode()
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(data)))
+                if outer.tier:
+                    self.send_header("x-gemini-service-tier", outer.tier)
+                self.end_headers()
+                self.wfile.write(data)
+
+            def do_GET(self):
+                outer.requests.append(("GET", self.path, None))
+                self.send({"cachedContents": []})
+
+            def do_POST(self):
+                raw = self.rfile.read(int(self.headers.get("Content-Length") or 0))
+                body = json.loads(raw) if raw else None
+                outer.requests.append(("POST", self.path, body))
+                path = self.path.partition("?")[0]
+                if path.endswith("cachedContents"):  # cachedContents.create
+                    return self.send({"name": "cachedContents/c-1", "model": body.get("model"),
+                                      "usageMetadata": {"totalTokenCount": outer.cache_tokens}})
+                if path.endswith(":rawPredict"):  # Claude on Vertex AI
+                    return self.send({"id": "msg_v1", "type": "message", "role": "assistant", "model": "claude",
+                                      "content": [{"type": "text", "text": "ok"}], "stop_reason": "end_turn",
+                                      "usage": {"input_tokens": 50, "cache_read_input_tokens": 0,
+                                                "cache_creation_input_tokens": 2_500, "output_tokens": 5}})
+                if path.endswith("/chat/completions"):  # a Model-as-a-Service model on Vertex AI
+                    return self.send({"id": "chatcmpl-v1", "object": "chat.completion", "created": 0,
+                                      "model": body.get("model"), "choices": [
+                                          {"index": 0, "message": {"role": "assistant", "content": "ok"},
+                                           "finish_reason": "stop"}],
+                                      "usage": {"prompt_tokens": 3_000, "completion_tokens": 5, "total_tokens": 3_005}})
+                found = gemini_route(path)
+                assert found is not None, path
+                model = found["model"] if outer.answer is None else outer.answer
+                meta = outer.script.pop(0) if outer.script else outer.default
+                if outer.hops:  # an answer cut off where it can be continued
+                    outer.hops -= 1
+                    out = g_reply(model, meta, text="Part one. ", finish="CONTINUATION")
+                    out["candidates"][0]["continuationToken"] = "continue-1"
+                    return self.send(out)
+                if not found["stream"]:
+                    out = g_reply(model, meta)
+                    if outer.grounding:
+                        out["candidates"][0]["groundingMetadata"] = outer.grounding
+                    return self.send(out)
+                events = g_chunks(model, meta)
+                if outer.grounding:
+                    events[-1]["candidates"][0]["groundingMetadata"] = outer.grounding
+                if not outer.stream_usage:
+                    for e in events:
+                        e.pop("usageMetadata")
+                self.send_response(200)
+                self.send_header("Content-Type", "text/event-stream")
+                if outer.tier:
+                    self.send_header("x-gemini-service-tier", outer.tier)
+                self.end_headers()
+                for line in g_sse(events):
+                    self.wfile.write(line)
+                    self.wfile.flush()
+
+        self.server = ThreadingHTTPServer(("127.0.0.1", 0), H)
+        threading.Thread(target=self.server.serve_forever, daemon=True).start()
+        self.url = f"http://127.0.0.1:{self.server.server_address[1]}"
+
+    def sent(self):
+        """The generateContent bodies LiteLLM sent, in order."""
+        return [b for m, p, b in self.requests if m == "POST" and "enerateContent" in p]
+
+
+@pytest.fixture
+def google(monkeypatch):
+    from litellm.llms.vertex_ai.vertex_llm_base import VertexBase
+
+    def token(self, credentials, project_id, *a, **kw):
+        return "ya29.dummy-google-token", project_id or "my-project"
+
+    async def token_async(self, credentials, project_id, *a, **kw):
+        return token(self, credentials, project_id)
+    monkeypatch.setattr(VertexBase, "get_access_token", token)
+    monkeypatch.setattr(VertexBase, "get_access_token_async", token_async)
+    g = _Google()
+    yield g
+    g.server.shutdown()
+
+
+@pytest.fixture
+def recorded(cb, monkeypatch):
+    """What the callback hands the recorder: (provider, body, response, keyword arguments) per call."""
+    seen, record = [], cb.recorder.record
+
+    def keep(provider, body, response, **kw):
+        seen.append((provider, body, response, kw))
+        return record(provider, body, response, **kw)
+
+    monkeypatch.setattr(cb.recorder, "record", keep)
+    cb._warned_gemini = False
+    return seen
+
+
+def grows(cb, n, timeout=10.0):
+    """The ledger's rows (once there are n), with what a Gemini row is judged and priced by."""
+    deadline = time.monotonic() + timeout
+    while True:
+        with cb.recorder.ledger.reader() as c:
+            out = c.execute("SELECT provider, api, model, session_id, cause, prompt_tokens, cached_tokens, "
+                            "completion_tokens, cost, stream FROM entries ORDER BY id").fetchall()
+        if len(out) >= n or time.monotonic() > deadline:
+            return out
+        time.sleep(0.05)
+
+
+def gconv(turns: int, system: str = GSYSTEM) -> list:
+    msgs = [{"role": "system", "content": system}, {"role": "user", "content": "What changed in the parser?"}]
+    for i in range(turns - 1):
+        msgs += [{"role": "assistant", "content": f"Answer {i}."}, {"role": "user", "content": f"And then {i}?"}]
+    return msgs
+
+
+def gcall(google, model, messages, stream=False, asynchronous=False, **kw):
+    """One LiteLLM call to the fake Google, read to its end (a stream too)."""
+    if model.startswith("gemini/"):
+        kw = {"api_base": google.url + "/v1beta", "api_key": GKEY, **kw}
+    else:
+        kw = {"api_base": google.url, "vertex_project": "my-project", **kw}
+
+    async def go():
+        r = await litellm.acompletion(model=model, messages=messages, stream=stream, **kw)
+        if stream:
+            [c async for c in r]
+        await asyncio.sleep(0.5)  # LiteLLM logs in a background task
+        return r
+    if asynchronous:
+        return asyncio.run(go())
+    r = litellm.completion(model=model, messages=messages, stream=stream, **kw)
+    return list(r) if stream else r
+
+
+def gmeta(prompt, cached=0, out=40, thoughts=0, tool_use=0):
+    """A usageMetadata as Google sends it (tests/test_gemini_proxy.py's), with a tools' prompt if asked."""
+    meta = g_usage(prompt, cached=cached, out=out, thoughts=thoughts)
+    if tool_use:
+        meta["toolUsePromptTokenCount"] = tool_use
+        meta["totalTokenCount"] += tool_use
+    return meta
+
+
+def test_a_gemini_api_call_is_recorded_by_geminis_rules_from_the_body_litellm_sent(google, cb, recorded):
+    metas = [gmeta(8_000), gmeta(8_400, cached=8_000), gmeta(8_800)]
+    google.script = list(metas)
+    for turns, system in ((1, GSYSTEM), (2, GSYSTEM), (3, "You are terse. " * 300)):
+        gcall(google, f"gemini/{GEMINI}", gconv(turns, system), litellm_session_id="g1",
+              metadata={"task_id": "t-g", "agent_id": "coder"})
+    got = grows(cb, 3)
+    assert [r[:5] for r in got] == [("gemini", "generate_content", GEMINI, "g1", "first_write"),
+                                    ("gemini", "generate_content", GEMINI, "g1", "none"),
+                                    ("gemini", "generate_content", GEMINI, "g1", "system_edit")]
+    assert [r[5:7] for r in got] == [(8_000, 0), (8_400, 8_000), (8_800, 0)]
+    for row, meta in zip(got, metas):  # the Gemini API's own rates: it has no location
+        assert row[8] == pytest.approx(PRICES.request_cost(GEMINI, "gemini", meta)) and row[8] > 0
+    for (provider, body, response, kw), sent, meta in zip(recorded, google.sent(), metas):
+        assert provider == "gemini" and body == {**sent, "model": GEMINI}  # as sent, with the model of its URL
+        assert response["usageMetadata"] == meta  # Google's own, as LiteLLM received it
+        assert (response["modelVersion"], response["responseId"]) == (GEMINI, "mR8vafqLBdW5nvgP2Ka1oAo")
+        assert response["candidates"] == [{"index": 0, "finishReason": "STOP"}]  # never the text
+        assert (kw["api"], kw["stream"], kw["vertex_location"], kw["genai_provider"]) == (
+            "generate_content", False, None, "gcp.gemini")
+        assert (kw["session_id"], kw["task_id"], kw["agent_id"]) == ("g1", "t-g", "coder")
+        assert kw["latency_ms"] > 0 and kw["ended_at"] <= time.time()
+    with cb.recorder.ledger.reader() as c:
+        assert set(c.execute("SELECT agent_id, task_id FROM entries")) == {("coder", "t-g")}
+
+
+def test_thoughts_and_a_tools_prompt_are_counted_as_google_reports_them(google, cb, recorded):
+    meta = gmeta(9_000, cached=8_192, out=55, thoughts=20, tool_use=300)
+    google.script = [meta]
+    r = gcall(google, f"gemini/{GEMINI}", gconv(1), litellm_session_id="g-thoughts")
+    # LiteLLM's own usage adds the tools' prompt to prompt_tokens and the thoughts to completion_tokens
+    assert (r.usage.prompt_tokens, r.usage.completion_tokens) == (9_300, 75)
+    [row] = grows(cb, 1)
+    assert row[5:8] == (9_000, 8_192, 75)  # the prompt is promptTokenCount; output, candidates and thoughts
+    assert recorded[0][2]["usageMetadata"] == meta
+    assert row[8] == pytest.approx(PRICES.request_cost(GEMINI, "gemini", meta))  # the tools' prompt priced too
+
+
+@pytest.mark.parametrize("asynchronous", [False, True])
+def test_a_gemini_stream_is_recorded_with_googles_usage(google, cb, recorded, asynchronous):
+    metas = [gmeta(8_000), gmeta(8_400, cached=8_000, out=55, thoughts=20, tool_use=300)]
+    google.script = list(metas)
+    session = f"gs{asynchronous}"
+    gcall(google, f"gemini/{GEMINI}", gconv(1), litellm_session_id=session)
+    gcall(google, f"gemini/{GEMINI}", gconv(2), stream=True, asynchronous=asynchronous, litellm_session_id=session)
+    got = grows(cb, 2)
+    assert [(r[4], r[9]) for r in got] == [("first_write", 0), ("none", 1)]
+    assert got[1][5:8] == (8_400, 8_000, 75)
+    _, body, response, kw = recorded[1]
+    assert body == {**google.sent()[1], "model": GEMINI} and kw["stream"] is True
+    assert {k: response["usageMetadata"].get(k) for k in COUNTS} == {k: metas[1].get(k) for k in COUNTS}
+    assert (response["modelVersion"], response["responseId"]) == (GEMINI, "mR8vafqLBdW5nvgP2Ka1oAo")
+    assert got[1][8] == pytest.approx(PRICES.request_cost(GEMINI, "gemini", metas[1]))
+    assert _released(cb)
+
+
+@pytest.mark.parametrize("stream", [False, True])
+def test_a_search_grounded_answer_keeps_its_tools_prompt_apart(google, cb, recorded, stream):
+    """Grounded with Google Search, LiteLLM leaves toolUsePromptTokenCount out of prompt_tokens (Google bills the
+    search apart); otherwise it adds it. Either way the prompt recorded is promptTokenCount."""
+    google.grounding = {"webSearchQueries": ["weather in paris"],
+                        "groundingChunks": [{"web": {"uri": "https://example.com"}}]}
+    meta = gmeta(9_000, cached=8_192, out=55, tool_use=300)
+    google.script = [meta]
+    gcall(google, f"gemini/{GEMINI}", gconv(1), stream=stream, litellm_session_id=f"g-grounded{stream}")
+    [row] = grows(cb, 1)
+    assert row[5:8] == (9_000, 8_192, 55)
+    assert {k: recorded[0][2]["usageMetadata"].get(k) for k in COUNTS} == {k: meta.get(k) for k in COUNTS}
+
+
+def test_a_gemini_call_is_priced_as_the_model_that_answered(google, cb, recorded):
+    google.answer = "gemini-3.8-flash"  # gemini-2.5-pro, served as another model (Google's deprecations page)
+    meta = gmeta(10_000, out=1_000)
+    google.script = [meta, meta]
+    gcall(google, "gemini/gemini-2.5-pro", gconv(1), stream=True, litellm_session_id="g-served")
+    gcall(google, "gemini/gemini-2.5-pro", gconv(1), litellm_session_id="g-served-plain")
+    got = grows(cb, 2)
+    assert [r[2] for r in got] == ["gemini-2.5-pro"] * 2  # the row keeps the model asked for
+    assert PRICES.request_cost("gemini-3.8-flash", "gemini", meta) != PRICES.request_cost("gemini-2.5-pro", "gemini",
+                                                                                              meta)
+    for row, (_, _, response, _) in zip(got, recorded):
+        assert response["modelVersion"] == "gemini-3.8-flash"
+        assert row[8] == pytest.approx(PRICES.request_cost("gemini-3.8-flash", "gemini", meta))
+
+
+def test_a_gemini_stream_without_googles_usage_is_not_recorded(google, cb, recorded, capsys):
+    """With no usageMetadata in the stream, LiteLLM 1.108 leaves its usage at 0 and 1.111 counts the prompt
+    with its own tokenizer: neither is Google's, and neither is recorded."""
+    google.stream_usage = False
+    for _ in range(2):
+        gcall(google, f"gemini/{GEMINI}", gconv(1), stream=True, litellm_session_id="g-nousage")
+    time.sleep(0.5)
+    assert grows(cb, 1, timeout=0.5) == [] and recorded == []
+    assert capsys.readouterr().err.count("without Google's usage") == 1
+
+
+@pytest.mark.parametrize("given,env,location,factor,stream", [
+    ("global", None, "global", 1.0, False),
+    ("us-east5", None, "us-east5", 1.1, False),
+    (None, None, "us-central1", 1.1, False),  # LiteLLM's default, named only in the URL it called
+    (None, "eu", "eu", 1.1, True),  # VERTEXAI_LOCATION, a multi-region
+])
+def test_a_vertex_ai_gemini_call_is_priced_in_the_location_litellm_called(google, cb, recorded, monkeypatch,
+                                                                          given, env, location, factor, stream):
+    if env:
+        monkeypatch.setenv("VERTEXAI_LOCATION", env)
+    else:
+        monkeypatch.delenv("VERTEXAI_LOCATION", raising=False)
+    meta = gmeta(10_000, cached=6_000)
+    google.script = [meta]
+    kw = {"vertex_location": given} if given else {}
+    gcall(google, f"vertex_ai/{GEMINI}", gconv(1), stream=stream, litellm_session_id="v1", **kw)
+    [row] = grows(cb, 1)
+    assert row[:5] == ("gemini", "generate_content", GEMINI, "v1", "first_write") and row[9] == int(stream)
+    assert f"/locations/{location}/publishers/google/models/{GEMINI}:" in google.requests[-1][1]
+    _, body, _, kw = recorded[0]
+    assert (kw["vertex_location"], kw["genai_provider"]) == (location, "gcp.vertex_ai")
+    assert body == {**google.sent()[0], "model": GEMINI}
+    assert row[8] == pytest.approx(PRICES.request_cost(priced_as(GEMINI, GEMINI, location), "gemini", meta))
+    assert row[8] == pytest.approx(PRICES.request_cost(GEMINI, "gemini", meta) * factor)
+
+
+@pytest.mark.parametrize("stream", [False, True])
+def test_an_explicit_cache_litellm_creates_is_judged_from_the_request_that_reads_it(google, cb, recorded, stream):
+    """cache_control on a Gemini call: LiteLLM creates a cachedContents (a request of its own, logged before the
+    call but never as a success) and sends cachedContent with the contents left. LiteLLM adds the cache's tokens
+    to its prompt_tokens; the usage recorded is Google's, which does not count them."""
+    google.cache_tokens = 6_000
+    meta = gmeta(8_000, cached=6_000)
+    google.script = [meta]
+    msgs = [{"role": "system", "content": [{"type": "text", "text": GSYSTEM, "cache_control": {"type": "ephemeral"}}]},
+            {"role": "user", "content": "What changed in the parser?"}]
+    gcall(google, f"gemini/{GEMINI}", msgs, stream=stream, litellm_session_id=f"g-explicit{stream}")
+    creates = [b for m, p, b in google.requests if m == "POST" and p.split("?")[0].endswith("cachedContents")]
+    assert len(creates) == 1  # LiteLLM created the cache
+    [sent] = google.sent()
+    assert sent["cachedContent"] == "cachedContents/c-1"
+    assert not {"systemInstruction", "system_instruction"} & set(sent)  # it is in the cache
+    time.sleep(0.5)
+    [row] = grows(cb, 1)  # the cache's creation is no row of its own
+    assert row[4:7] == ("first_write", 8_000, 6_000)
+    _, body, response, _ = recorded[0]
+    assert body == {**sent, "model": GEMINI}
+    assert {k: response["usageMetadata"].get(k) for k in COUNTS} == {k: meta.get(k) for k in COUNTS}
+    assert row[8] == pytest.approx(PRICES.request_cost(GEMINI, "gemini", meta))
+
+
+def test_gemma_sent_natively_is_judged_by_geminis_rules(google, cb):
+    google.script = [gmeta(8_000), gmeta(8_400)]
+    for turns in (1, 2):
+        gcall(google, "gemini/gemma-3-27b-it", gconv(turns), litellm_session_id="gemma")
+    got = grows(cb, 2)
+    assert [(r[0], r[2], r[4]) for r in got] == [("gemini", "gemma-3-27b-it", "unknown")] * 2
+    with cb.recorder.ledger.reader() as c:  # no implicit cache, so a read of 0 is no miss (gemini.caches_implicitly)
+        assert all("does not cache implicitly" in e for (e,) in c.execute("SELECT evidence FROM entries"))
+
+
+def test_a_gemini_answer_litellm_continued_over_several_requests_is_not_recorded(google, cb, recorded, capsys):
+    """LiteLLM's long decode: an answer Google ends with finishReason CONTINUATION is continued with its
+    continuationToken, and LiteLLM reports the requests' usage summed. That is no one request's: not recorded."""
+    google.hops = 1
+    google.script = [gmeta(8_000, out=100), gmeta(8_000, out=40)]
+    r = gcall(google, f"gemini/{GEMINI}", gconv(1), max_tokens=500, litellm_session_id="g-hops")
+    if len(google.sent()) == 1:
+        pytest.skip("this LiteLLM does not continue Gemini answers")
+    assert r.usage.prompt_tokens == 16_000  # summed
+    time.sleep(0.5)
+    assert grows(cb, 1, timeout=0.5) == [] and recorded == []
+    assert "several requests" in capsys.readouterr().err
+
+
+@pytest.mark.parametrize("stream", [False, True])
+def test_gemini_through_litellms_messages_api_is_recorded(google, cb, recorded, stream):
+    """Claude Code through LiteLLM to a Gemini model: a Messages API call LiteLLM sends on as generateContent."""
+    if stream:
+        pytest.importorskip("backoff")
+        pytest.importorskip("litellm.proxy.pass_through_endpoints.success_handler")
+    google.script = [gmeta(8_000), gmeta(8_400, cached=8_000)]
+    session = f"g-msgs{stream}"
+
+    async def go():
+        msgs = [{"role": "user", "content": "What changed in the parser?"}]
+        for i in range(2):
+            r = await litellm.anthropic.messages.acreate(
+                model=f"gemini/{GEMINI}", max_tokens=50, system=GSYSTEM, messages=msgs, stream=stream,
+                api_base=google.url + "/v1beta", api_key=GKEY, litellm_session_id=session)
+            if stream:
+                async for _ in r:
+                    pass
+            msgs = msgs + [{"role": "assistant", "content": [{"type": "text", "text": f"ok {i}"}]},
+                           {"role": "user", "content": f"go {i}"}]
+        await asyncio.sleep(1)
+    asyncio.run(go())
+    got = grows(cb, 2)
+    assert [r[:5] for r in got] == [("gemini", "generate_content", GEMINI, session, "first_write"),
+                                    ("gemini", "generate_content", GEMINI, session, "none")]
+    assert [r[9] for r in got] == [int(stream)] * 2
+    assert [b for _, b, _, _ in recorded] == [{**s, "model": GEMINI} for s in google.sent()]
+    assert _released(cb)
+
+
+def test_claude_and_maas_models_on_vertex_ai_are_recorded_as_before(google, cb, recorded):
+    """Not Gemini's body, not Gemini's rules: Claude on Vertex AI (Anthropic's body, by rawPredict) and a
+    Model-as-a-Service model (Llama: an OpenAI-compatible chat completion)."""
+    gcall(google, "vertex_ai/claude-sonnet-4-5@20250929", gconv(1), vertex_location="us-east5",
+          litellm_session_id="v-claude")
+    gcall(google, "vertex_ai/meta/llama-4-maverick-17b-128e-instruct-maas", gconv(1), vertex_location="us-east5",
+          litellm_session_id="v-llama")
+    got = grows(cb, 2)
+    assert sorted((r[0], r[3]) for r in got) == [("anthropic", "v-claude"), ("openai", "v-llama")]
+    by = {kw["session_id"]: body for _, body, _, kw in recorded}
+    assert "anthropic_version" in by["v-claude"] and isinstance(by["v-claude"]["messages"], list)
+    assert by["v-llama"]["messages"][0]["role"] == "system"
+    assert all("contents" not in body for _, body, _, _ in recorded)
+
+
+def test_a_gemini_calls_span_is_the_proxys(google, cb, recorded):
+    pytest.importorskip("opentelemetry.sdk")
+    from opentelemetry import trace
+    from opentelemetry.sdk.trace import TracerProvider
+    from opentelemetry.sdk.trace.export import SimpleSpanProcessor
+    from opentelemetry.sdk.trace.export.in_memory_span_exporter import InMemorySpanExporter
+    from prefixwise.proxy import _spans
+
+    exporter = InMemorySpanExporter()
+    if isinstance(trace.get_tracer_provider(), trace.ProxyTracerProvider):
+        trace.set_tracer_provider(TracerProvider())
+    trace.get_tracer_provider().add_span_processor(SimpleSpanProcessor(exporter))
+    cb.recorder.proxy.spans = _spans("genai")
+    google.answer = "gemini-3.8-flash"
+    meta = gmeta(9_000, cached=8_192, out=55, thoughts=20)
+    google.script = [meta, meta]
+    for stream in (False, True):
+        gcall(google, f"vertex_ai/{GEMINI}", gconv(1), stream=stream, litellm_session_id="g-otel",
+              max_tokens=256, seed=7)
+    grows(cb, 2)
+    deadline = time.monotonic() + 5
+    while len(exporter.get_finished_spans()) < 2 and time.monotonic() < deadline:
+        time.sleep(0.02)
+    plain, streamed = [dict(s.attributes, _name=s.name) for s in exporter.get_finished_spans()]
+    exporter.shutdown()
+    for span in (plain, streamed):
+        assert span["_name"] == f"generate_content {GEMINI}"
+        assert span["gen_ai.operation.name"] == "generate_content"
+        assert span["gen_ai.provider.name"] == "gcp.vertex_ai"
+        assert span["gen_ai.request.model"] == GEMINI and span["gen_ai.response.model"] == "gemini-3.8-flash"
+        assert span["gen_ai.response.id"] == "mR8vafqLBdW5nvgP2Ka1oAo"
+        assert span["gen_ai.usage.input_tokens"] == 9_000
+        assert span["gen_ai.usage.cache_read.input_tokens"] == 8_192
+        assert span["gen_ai.usage.output_tokens"] == 75 and span["gen_ai.usage.reasoning.output_tokens"] == 20
+        assert (span["gen_ai.request.max_tokens"], span["gen_ai.request.seed"]) == (256, 7)
+        assert span["gen_ai.conversation.id"] == "g-otel"
+    assert tuple(plain["gen_ai.response.finish_reasons"]) == ("STOP",)  # Google's own, from its response
+    assert "gen_ai.request.stream" not in plain and streamed["gen_ai.request.stream"] is True
+
+
+def _litellm_usage(meta, candidates=None, created=0):
+    """LiteLLM's own usage for a Gemini response, as a callback sees it: its usage mapping, and the grounding
+    counts it adds (VertexGeminiConfig._calculate_usage and _set_grounding_usage_counters)."""
+    from litellm.llms.vertex_ai.gemini.vertex_and_google_ai_studio_gemini import VertexGeminiConfig
+    candidates = candidates or [{"content": {"role": "model", "parts": []}, "finishReason": "STOP"}]
+    usage = VertexGeminiConfig._calculate_usage({"usageMetadata": meta, "candidates": candidates},
+                                                cache_creation_tokens=created)
+    VertexGeminiConfig._set_grounding_usage_counters(usage, [c["groundingMetadata"] for c in candidates
+                                                             if "groundingMetadata" in c])
+    return usage.model_dump()
+
+
+@pytest.mark.parametrize("case", ["plain", "cached", "thoughts_and_tools", "grounded", "audio", "created"])
+def test_googles_usage_is_rebuilt_exactly_from_litellms(case):
+    from prefixwise.litellm_callback import _gemini_usage
+    from prefixwise.pricing import breakdown
+    meta, candidates, created = gmeta(8_000), None, 0
+    if case == "cached":
+        meta = gmeta(8_000, cached=6_000)
+    elif case == "thoughts_and_tools":
+        meta = gmeta(8_000, cached=4_096, out=55, thoughts=20, tool_use=300)
+    elif case == "grounded":  # Search grounding: LiteLLM leaves the tools' prompt out of prompt_tokens
+        meta = gmeta(8_000, tool_use=300)
+        candidates = [{"content": {"role": "model", "parts": []}, "finishReason": "STOP",
+                       "groundingMetadata": {"webSearchQueries": ["weather paris"]}}]
+    elif case == "audio":
+        meta = gmeta(8_000, cached=2_000)
+        meta["promptTokensDetails"] = [{"modality": "TEXT", "tokenCount": 7_000},
+                                       {"modality": "AUDIO", "tokenCount": 1_000}]
+        meta["cacheTokensDetails"] = [{"modality": "AUDIO", "tokenCount": 500},
+                                      {"modality": "TEXT", "tokenCount": 1_500}]
+    elif case == "created":  # an explicit cache LiteLLM created for this call: added to its prompt_tokens
+        meta, created = gmeta(8_000, cached=6_000), 6_000
+    rebuilt = _gemini_usage(_litellm_usage(meta, candidates, created))
+    assert {k: rebuilt.get(k) for k in COUNTS} == {k: meta.get(k) for k in COUNTS}
+    assert breakdown("gemini", rebuilt) == breakdown("gemini", meta)
+    if case == "audio":  # what prices an audio prompt apart: the audio counts, as Google sent them
+        assert rebuilt["promptTokensDetails"] == [{"modality": "AUDIO", "tokenCount": 1_000}]
+        assert rebuilt["cacheTokensDetails"] == [{"modality": "AUDIO", "tokenCount": 500}]
+
+
+def test_usage_without_googles_details_is_not_googles():
+    from prefixwise.litellm_callback import _gemini_usage
+    assert _gemini_usage({"prompt_tokens": 1_217, "completion_tokens": 3, "total_tokens": 1_220,
+                          "prompt_tokens_details": None}) is None  # LiteLLM 1.111's estimate
+    assert _gemini_usage({"prompt_tokens": 0, "completion_tokens": 0, "prompt_tokens_details": None}) is None
+
+
+def test_the_model_and_location_are_read_from_the_url_litellm_called():
+    from prefixwise.litellm_callback import _gemini_url
+    assert _gemini_url("https://us-east5-aiplatform.googleapis.com/v1/projects/p/locations/us-east5/publishers/"
+                       "google/models/gemini-2.5-flash:streamGenerateContent?alt=sse") == ("gemini-2.5-flash",
+                                                                                         "us-east5")
+    assert _gemini_url("https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash:generateContent"
+                       "?key=*****abcd") == ("gemini-2.5-flash", None)
+    assert _gemini_url("https://gateway.example/vertex:generateContent") == (None, None)  # an api_base with a path
+    assert _gemini_url("https://x/v1/projects/p/locations/us/endpoints/123:generateContent") == (None, None)
+    assert _gemini_url(None) == (None, None)
+
+
+@pytest.mark.parametrize("stream", [False, True])
+def test_a_call_served_on_another_tier_than_standard_is_not_priced(google, cb, recorded, stream):
+    """Google's x-gemini-service-tier header, as LiteLLM reads it (service_tier): flex and priority have rates of
+    their own, which the price table does not hold, so their cost is unknown rather than wrong."""
+    google.tier = "flex"
+    meta = gmeta(8_000)
+    google.script = [meta, meta]
+    r = gcall(google, f"gemini/{GEMINI}", gconv(1), stream=stream, litellm_session_id=f"g-flex{stream}")
+    [row] = grows(cb, 1)
+    if stream and not any(getattr(c, "service_tier", None) == "flex" for c in r):
+        pytest.skip("this LiteLLM keeps no service tier on a stream")
+    assert recorded[0][2]["usageMetadata"]["serviceTier"] == "flex"
+    assert row[5] == 8_000 and row[8] is None
+    google.tier = "standard"
+    gcall(google, f"gemini/{GEMINI}", gconv(1), stream=stream, litellm_session_id=f"g-std{stream}")
+    assert grows(cb, 2)[1][8] == pytest.approx(PRICES.request_cost(GEMINI, "gemini", meta))
+
+
+class _GeminiResponse:
+    """A response object as LiteLLM hands it to a callback: its dump, and its _hidden_params."""
+
+    def __init__(self, usage, model=GEMINI, id="r-litellm", hidden=None):
+        self.data, self._hidden_params = {"id": id, "model": model, "usage": usage}, hidden or {}
+
+    def model_dump(self):
+        return self.data
+
+
+def _gkw(call="gm1", stream=False, provider="gemini", url=None, sent=None, original=None, **over):
+    sent = sent if sent is not None else {"contents": [{"role": "user", "parts": [{"text": "hi"}]}],
+                                          "system_instruction": {"parts": [{"text": GSYSTEM}]}}
+    url = url or f"https://generativelanguage.googleapis.com/v1beta/models/{GEMINI}:generateContent"
+    kw = {"model": GEMINI, "messages": [{"role": "user", "content": "hi"}], "litellm_call_id": call,
+          "call_type": "completion", "stream": stream, "additional_args": {"complete_input_dict": sent},
+          "litellm_params": {"custom_llm_provider": provider, "metadata": {"session_id": "s"}, "api_base": url},
+          "original_response": original}
+    kw.update(over)
+    return kw
+
+
+GUSAGE = {"prompt_tokens": 8_000, "completion_tokens": 40, "total_tokens": 8_040,
+          "prompt_tokens_details": {"cached_tokens": 6_000, "text_tokens": 2_000}}
+
+
+def test_a_sync_gemini_stream_takes_the_body_logged_before_it():
+    """A sync stream's success callback may carry no body: the one logged before the call stands in."""
+    spy = _Spy()
+    c = PrefixwiseCallback(recorder=spy)
+    c.log_pre_api_call(GEMINI, [], _gkw(stream=True))
+    c.log_success_event(_gkw(stream=True, additional_args={}),
+                        _GeminiResponse(GUSAGE, hidden={"provider_response_model": "gemini-4-neon-001",
+                                                        "received_model_id": "rid-9"}), None, None)
+    [(provider, body, response, kw)] = spy.calls
+    assert provider == "gemini" and body["contents"] and body["model"] == GEMINI and kw["stream"] is True
+    assert response == {"usageMetadata": {"promptTokenCount": 8_000, "candidatesTokenCount": 40,
+                                          "cachedContentTokenCount": 6_000, "totalTokenCount": 8_040},
+                        "modelVersion": "gemini-4-neon-001", "responseId": "rid-9"}
+    assert not c._stream_bodies
+
+
+def test_the_model_is_the_one_in_the_url_and_only_vertex_ai_has_a_location():
+    spy = _Spy()
+    c = PrefixwiseCallback(recorder=spy)
+    vertex = f"https://x/v1/projects/p/locations/us-east5/publishers/google/models/{GEMINI}:generateContent"
+    for call, provider in (("a", "vertex_ai"), ("b", "vertex_ai_beta"), ("c", "gemini")):
+        c.log_success_event(_gkw(call=call, provider=provider, url=vertex, model="my-gemini-alias"),
+                            _GeminiResponse(GUSAGE), None, None)
+    got = [(body["model"], kw["vertex_location"], kw["genai_provider"]) for _, body, _, kw in spy.calls]
+    assert got == [(GEMINI, "us-east5", "gcp.vertex_ai"), (GEMINI, "us-east5", "gcp.vertex_ai"),
+                   (GEMINI, None, "gcp.gemini")]  # the Gemini API has no location, whatever its URL
+    c.log_success_event(_gkw(call="d", provider="vertex_ai", url="https://gw.example/vertex:generateContent"),
+                        _GeminiResponse(GUSAGE), None, None)
+    assert spy.calls[-1][1]["model"] == GEMINI and spy.calls[-1][3]["vertex_location"] is None  # not named: global
+
+
+def test_googles_own_response_is_used_only_when_it_is_this_calls():
+    """A call not streamed: Google's response as LiteLLM logged it, when its responseId is the one LiteLLM
+    returned. Otherwise the usage is rebuilt from LiteLLM's, and the model that answered is not claimed when
+    LiteLLM names only the model asked for."""
+    meta = gmeta(8_000, cached=6_000)
+    raw = json.dumps({"usageMetadata": meta, "modelVersion": "gemini-4-neon-001", "responseId": "r-google",
+                      "candidates": [{"content": {"parts": [{"text": "secret answer"}]}, "finishReason": "STOP"}]})
+    spy = _Spy()
+    c = PrefixwiseCallback(recorder=spy)
+    c.log_success_event(_gkw(call="a", original=raw), _GeminiResponse(GUSAGE, id="r-google"), None, None)
+    c.log_success_event(_gkw(call="b", original=raw), _GeminiResponse(GUSAGE, id="r-other"), None, None)
+    c.log_success_event(_gkw(call="c", original="not json"),
+                        _GeminiResponse(GUSAGE, hidden={"provider_response_model": GEMINI}), None, None)
+    own, other, unread = (response for _, _, response, _ in spy.calls)
+    assert own == {"usageMetadata": meta, "modelVersion": "gemini-4-neon-001", "responseId": "r-google",
+                   "candidates": [{"finishReason": "STOP"}]}  # never the text
+    assert other["usageMetadata"]["promptTokenCount"] == 8_000 and "promptTokensDetails" not in other["usageMetadata"]
+    assert "modelVersion" not in unread
