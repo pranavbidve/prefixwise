@@ -31,13 +31,17 @@ Google's caching page (`https://ai.google.dev/gemini-api/docs/caching`, read 202
 - **No explicit caching on Gemini 4:** "Explicit caching is not supported for Gemini 4 models."
 
 The probe takes none of this on trust:
-- `bigstep` adds ~4.1k, ~1.9k, ~2.2k and ~2.2k tokens, on both sides of 2,050.
-  - The ~4.1k, the ~1.9k and the second ~2.2k additions follow prompts ~1.0k above a multiple of 4,096. So a
-    2,050-token tail, or the lack of one, moves the read by a whole block even if reads are also rounded to
-    4,096-token blocks, as they seemed to be on 2026-11-24.
+- `bigstep` adds ~4.1k, ~1.9k, ~2.2k and ~2.2k tokens in one conversation, then ~2.2k in a second, on both sides
+  of 2,050.
+  - The ~4.1k, the ~1.9k, the second ~2.2k and the second session's ~2.2k additions follow prompts ~1.0k above a
+    multiple of 4,096. So a 2,050-token tail, or the lack of one, moves the read by a whole block even if reads
+    are also rounded to 4,096-token blocks, as they seemed to be on 2026-11-24.
   - The ~1.9k addition follows a prompt of ~9.2k, so even with the tail its read stays above the 4,096 minimum.
-  - Under 4,096-token blocks the threshold is therefore bracketed between ~1.9k and ~2.2k. Under exact reads,
-    three requests (~2.2k twice and ~4.1k) support the upper side.
+  - Under 4,096-token blocks the threshold is therefore bracketed between ~1.9k and ~2.2k. The upper side rests on
+    three reads under blocks (the two aligned ~2.2k additions and the ~4.1k), and four under exact reads (~2.2k
+    three times, and ~4.1k).
+  - A bracket with fewer than 2 distinct reads on either side is marked tentative, since one routing miss there
+    would move it.
 - How the summary fits the reads:
   - The reads of every session are fitted to a model: the whole previous prompt, or the prompt less a fixed
     tail. Either may be rounded down to blocks, or not.
@@ -47,6 +51,9 @@ The probe takes none of this on trust:
     together ("1024 or 2048").
   - Repeats of one request count once. A tail is reported only when the reads it is reported for follow at least
     two different previous prompts, so repeats can't fake one.
+  - A tail must also explain at least 2 more distinct reads than the best fit without one, so a stray read or two
+    can't outvote repeats that agree. On the quick plan, with 20% of reads a random number of blocks short, this
+    leaves 1 false tail in 400 seeded runs, against 17 without it (a test).
   - With fewer than 6 distinct reads that fit, the summary says "too few reads to state a rule" and gives the best
     fit only as tentative.
 - `minimum` brackets 4,096.
@@ -89,7 +96,7 @@ Never paste it into a cell, never print it, and never commit it or a notebook th
    ```
    !python experiments/gemini/probe.py --quick
    ```
-5. Run the quick run, about 16 minutes:
+5. Run the quick run, about 17 minutes:
    ```
    !python experiments/gemini/probe.py --quick --yes
    ```
@@ -102,7 +109,7 @@ Never paste it into a cell, never print it, and never commit it or a notebook th
 
    Stop and send the JSON back only if most experiments of a model failed: for example, every call returned 403
    or 429.
-6. Run the full run, about 55 minutes. It is the same, with idle gaps of 1, 3, 5, 10 and 20 minutes. Keep the
+6. Run the full run, about 56 minutes. It is the same, with idle gaps of 1, 3, 5, 10 and 20 minutes. Keep the
    tab open.
    ```
    !python experiments/gemini/probe.py --full --yes
@@ -137,13 +144,13 @@ in as `interrupted`, and exits with 130.
 
 | Run | Requests | Prompt tokens (est.) | Upper bound, all uncached | Likely, with reads at the cached price | Time |
 |---|---|---|---|---|---|
-| `quick`, the three default models | 182 | ~1,391k | $1.23 | about $0.73 | about 16 min |
-| `full`, the three default models | 194 | ~1,494k | $1.32 | about $0.74 | about 55 min |
-| quick, adding `gemini-4-argon` | +60 | +464k | +$1.93 | about +$1.11 | +5 min |
+| `quick`, the three default models | 188 | ~1,452k | $1.29 | about $0.76 | about 17 min |
+| `full`, the three default models | 200 | ~1,555k | $1.38 | about $0.77 | about 56 min |
+| quick, adding `gemini-4-argon` | +62 | +484k | +$2.01 | about +$1.17 | +5 min |
 
-The totals include `rerouted`: 2 requests and ~28 prompt tokens per run. Per model, a quick run is 60 requests and
-~464k prompt tokens, and a full run is 64 and ~498k. Of the three defaults, `gemini-4-hydrogen` costs the most: $0.72
-at most in a quick run, about $0.42 likely. Its `explicit` experiment is expected to fail, because Gemini 4 caches
+The totals include `rerouted`: 2 requests and ~28 prompt tokens per run. Per model, a quick run is 62 requests and
+~484k prompt tokens, and a full run is 66 and ~518k. Of the three defaults, `gemini-4-hydrogen` costs the most: $0.75
+at most in a quick run, about $0.44 likely. Its `explicit` experiment is expected to fail, because Gemini 4 caches
 implicitly only. That failure is recorded, and the estimate still counts its tokens.
 
 The probe prints this plan, with the requests, tokens and stopping point per model, before it sends anything, and
@@ -209,7 +216,7 @@ With `--seed` (default 7), the same words come back on a rerun.
 
 ### The quick run, per model
 
-The quick run sends 60 requests and about 464k prompt tokens per model, plus `rerouted` once per run.
+The quick run sends 62 requests and about 484k prompt tokens per model, plus `rerouted` once per run.
 
 <!-- quick-plan -->
 | Experiment | Requests | Prompt tokens (est.) | What it sends |
@@ -217,7 +224,7 @@ The quick run sends 60 requests and about 464k prompt tokens per model, plus `re
 | `preflight` | 4 | ~120 | `GET models/<id>` (free). A 10-token `generateContent` with `thinkingLevel: LOW`, then `low`, then none if refused. A tiny two-turn call with a fixed model turn: if it is refused, `growth`, `stream`, `bigstep` and `idle` are skipped for the model. A 10-token OpenAI-compatible call with `reasoning_effort`, sent again without it if refused |
 | `growth` | 8 | ~66,544 | One conversation, never edited: a ~3.4k-token `systemInstruction`, then a ~1.1k-token user turn added each turn, with a fixed one-line model reply in between. ~4.4k to ~12k tokens, so it crosses 8,192. On Gemini 4 each turn adds under 2,050 tokens |
 | `stream` | 4 | ~24,456 | The first 4 turns of the same words (new nonce), on `streamGenerateContent?alt=sse`; the usage is the last chunk's |
-| `bigstep` | 5 | ~54,301 | One conversation: a ~5.0k-token `systemInstruction` and a short first turn (~5.1k), then turns that add ~4.1k, ~1.9k, ~2.2k and ~2.2k tokens, on both sides of Gemini 4's 2,050, to ~15.6k. The ~4.1k, the ~1.9k and the second ~2.2k additions follow prompts of ~5.1k, ~9.2k and ~13.3k: each ~1.0k above a multiple of 4,096, so the tail shows even under 4,096-token blocks. The first ~2.2k addition brings the prompt back to such a place |
+| `bigstep` | 7 | ~74,873 | One conversation: a ~5.0k-token `systemInstruction` and a short first turn (~5.1k), then turns that add ~4.1k, ~1.9k, ~2.2k and ~2.2k tokens, on both sides of Gemini 4's 2,050, to ~15.6k. Then a second, two-turn conversation: ~9.2k, then ~2.2k more. The ~4.1k, the ~1.9k, the second ~2.2k and the second conversation's ~2.2k additions follow prompts of ~5.1k, ~9.2k, ~13.3k and ~9.2k: each ~1.0k above a multiple of 4,096, so the tail shows even under 4,096-token blocks, and each side of the threshold has at least two reads. The first ~2.2k addition brings the prompt back to such a place |
 | `order` | 6 | ~94,292 | `systemInstruction` ~7k tokens, 6 `tools` ~8.4k, `contents` ~0.3k (both large parts are over 4,096 + 2,050). Sent unchanged twice. Then with only the first tool's description changed at its start, twice with different markers (`CHANGED-A`, `CHANGED-B`). Then with only the `systemInstruction` changed at its start, twice the same way |
 | `minimum` | 15 | ~89,905 | Prefixes of ~2.2k, 3.8k, 4.4k, 5.0k and 6.5k tokens (around 4,096). Each is sent once, then twice extended by a different ~2.4k-token turn, so that Gemini 4's rule can't cut the read. Stops after the first size that reads (15 is the most). Without multi-turn, each prefix is repeated instead |
 | `short` | 6 | ~49,818 | One ~8.3k-token request sent 6 times, with 1, 2, 3, 4 and 5 s between them |
@@ -229,7 +236,7 @@ The quick run sends 60 requests and about 464k prompt tokens per model, plus `re
 <!-- /quick-plan -->
 
 **The full run** is the same, except that `idle` sends a turn after each of 1, 3, 5, 10 and 20 minutes idle (6
-requests and ~51k tokens per model). That makes 64 requests and ~498k tokens per model, and about 39 minutes
+requests and ~51k tokens per model). That makes 66 requests and ~518k tokens per model, and about 39 minutes
 of waiting.
 
 **One sample per gap.** `short` and `idle` send one request per gap, per model.

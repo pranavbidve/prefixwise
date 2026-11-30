@@ -14,6 +14,7 @@ with a 429. `gemini-3.7-flash` is served with `modelVersion` "gemini-3.8-flash".
 """
 
 import json
+import random
 import re
 import sys
 import threading
@@ -338,7 +339,9 @@ def test_quick_run_against_the_fake(server, tmp_path, capsys, monkeypatch):
     assert gb["tail range"][0] <= G4_STEP <= gb["tail range"][1]
     lo, hi = gb["threshold between"]
     assert 1800 < lo < G4_STEP <= hi < 2300  # bigstep brackets it tightly even under blocks
-    assert gb["reads with the tail"] >= 2 and gb["reads whole above it"] >= 2
+    # Under blocks the upper side rests on the ~4.1k addition and the two aligned ~2.2k ones; exact, on four.
+    assert gb["reads with the tail"] >= 2 and gb["reads whole above it"] == 3 and "threshold tentative" not in gb
+    assert g["reads whole above it"] == 4 and "threshold tentative" not in g
     assert ": tail" in rec["summary"]["fake-g4b"]["bigstep"]["reads"]
     # Identical repeats alone cannot make a fit.
     assert rec["summary"]["fake-nomulti"]["read pattern (growth, stream, bigstep, short, idle)"]["pattern"] == "too few"
@@ -539,6 +542,76 @@ def test_repeats_and_one_stray_do_not_make_a_tail():
     assert not got["pattern"].startswith("fixed tail"), got["text"]
     assert got["pattern"] == "blocks" and got["block"] == 4096
     assert sorted(o["label"] for o in got["outliers"]) == ["repeat 2", "turn 5"]
+
+
+def test_a_tail_seen_after_one_prompt_only_is_not_reported():
+    # Three different small additions to one prompt all read short, and would clear the margin; but the tail they
+    # show follows a single prompt, so it is not reported.
+    whole = [{"label": f"w{i}", "previous prompt": p, "added": 2600, "read": p} for i, p in enumerate(WHOLE)]
+    one_prompt = [{"label": f"s{a}", "previous prompt": 20600, "added": a, "read": 20600 - 2050} for a in (100, 200, 300)]
+    got = probe.fit_reads(whole + one_prompt)
+    assert got["pattern"] == "whole" and sorted(o["label"] for o in got["outliers"]) == ["s100", "s200", "s300"]
+
+
+def test_two_strays_do_not_outvote_repeats_that_agree():
+    # The reviewer's case: whole reads everywhere, but one short repeat and the idle turn read a block short.
+    # Counted once, the four agreeing repeats are one read; a tail must still beat the no-tail fit by two.
+    growth = [{"label": f"turn {i + 2}", "experiment": "growth", "previous prompt": p, "added": 1085, "read": p}
+              for i, p in enumerate((6026, 7111, 8196, 9281, 10366, 11451, 12536))]
+    short = [{"label": f"repeat {i}", "experiment": "short", "previous prompt": 8296, "added": 0, "read": 8296}
+             for i in range(2, 6)]
+    short.append({"label": "repeat 6", "experiment": "short", "previous prompt": 8296, "added": 0, "read": 8296 - 4096})
+    idle = [{"label": "after 1 min idle", "experiment": "idle", "previous prompt": 8338, "added": 52,
+             "read": 8338 - 4096}]
+    got = probe.fit_reads(growth + short + idle)
+    assert got["pattern"] == "whole", got["text"]
+    assert sorted(o["label"] for o in got["outliers"]) == ["after 1 min idle", "repeat 6"]
+
+
+def pooled_plan(mode="quick"):
+    """The steps the probe's own plan gives one model's pooled fit (estimated prompts), without reads."""
+    record = {"experiments": []}
+    runner = probe.Runner(record, None, 0, 0, None, dry=True)
+    probe.run_all(runner, ["m"], ("growth", "stream", "bigstep", "short", "idle"), mode, 7, "LOW", "low")
+    steps, prev = [], {}
+    for e in record["experiments"]:
+        for c in e["calls"]:
+            if c["method"] != "POST" or e["experiment"] == "preflight":
+                continue
+            p, s = c["request"]["est_prompt_tokens"], c["session"]
+            if s in prev:
+                steps.append({"experiment": e["experiment"], "label": c["label"], "previous prompt": prev[s],
+                              "added": p - prev[s]})
+            prev[s] = p
+    return steps
+
+
+def test_false_tails_stay_rare_under_routing_noise():
+    # A plain 4,096-block model, with 20% of reads a random number of whole blocks short (routing misses), over
+    # the probe's own quick plan. Seeded, so the count is fixed: 1 in 400 with the margin, 17 without it.
+    plan, runs, wrong = pooled_plan(), 400, 0
+    for seed in range(runs):
+        rng = random.Random(seed)
+        steps = []
+        for x in plan:
+            read = x["previous prompt"] // 4096 * 4096
+            if read and rng.random() < 0.2:
+                read -= 4096 * rng.randint(1, read // 4096)
+            steps.append(dict(x, read=read))
+        wrong += probe.fit_reads(steps)["pattern"].startswith("fixed tail")
+    assert wrong <= 6, f"{wrong} false tails in {runs} runs"
+
+
+def test_a_bracket_resting_on_one_read_is_tentative():
+    below = [{"label": f"t{i}", "previous prompt": p, "added": 1100, "read": p - 2050}
+             for i, p in enumerate((6000, 7100, 8200, 9300, 10400))]
+    one_above = [{"label": "a", "previous prompt": 11500, "added": 2300, "read": 11500}]
+    got = probe.fit_reads(below + one_above)
+    assert got["pattern"] == "fixed tail" and got["threshold tentative"] is True
+    assert "tentative: one distinct read above it" in got["text"]
+    two_above = one_above + [{"label": "b", "previous prompt": 13800, "added": 2300, "read": 13800}]
+    got = probe.fit_reads(below + two_above)
+    assert got["threshold between"] == [1100, 2300] and "threshold tentative" not in got
 
 
 def test_block_sizes_that_fit_equally_are_both_named():

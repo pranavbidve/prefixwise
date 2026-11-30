@@ -11,7 +11,7 @@ and never printed. Every string written or printed is also scrubbed of it (and o
 Each session's prompt starts with a fresh nonce, so no earlier run's cache can serve it.
 
   python experiments/gemini/probe.py --quick            # print the plan and its cost; sends nothing
-  python experiments/gemini/probe.py --quick --yes      # about 16 minutes for the three default models
+  python experiments/gemini/probe.py --quick --yes      # about 17 minutes for the three default models
   python experiments/gemini/probe.py --full --yes       # the same, plus idle gaps up to 20 minutes
   python experiments/gemini/probe.py --full --only idle --yes    # only the long idle gaps
 
@@ -21,8 +21,9 @@ Experiments, per model (README.md has the requests and tokens of each):
              skipped for the model
   growth     an unchanged conversation growing ~1.1k tokens a turn for 8 turns: what each turn reads
   stream     the first 4 turns of the same conversation, streamed: is the read the same?
-  bigstep    a conversation growing ~1.9k to ~4.1k tokens a turn, either side of the 2,050 tokens Google
-             documents for Gemini 4: does a large addition read the whole previous request, a small one not?
+  bigstep    a conversation growing ~1.9k to ~4.1k tokens a turn, and a second one adding ~2.2k, either side of
+             the 2,050 tokens Google documents for Gemini 4: does a large addition read the whole previous
+             request, a small one not?
   order      a large systemInstruction and large tools; then only the tools changed, then only the
              systemInstruction, each twice: which of the two comes first in the cached prefix
   minimum    prefixes of ~2.2k to ~6.5k tokens, each sent, then extended by ~2.4k tokens twice: the smallest
@@ -95,6 +96,7 @@ BIGSTEP_SYSTEM_WORDS, BIGSTEP_FIRST_WORDS = 4130, 100
 # with the tail its read stays above the 4,096 minimum. The first ~2.2k addition brings the next prompt back to
 # such a place. Under 4,096-token blocks the threshold is then bracketed by ~1.9k and ~2.2k.
 BIGSTEP_STEPS = (3400, 1580, 1830, 1830)
+BIGSTEP2_SYSTEM_WORDS, BIGSTEP2_STEP_WORDS = 7530, 1830  # a second session: ~9.2k, then ~2.2k more
 ORDER_SYSTEM_WORDS, ORDER_TOOLS, ORDER_TOOL_WORDS, ORDER_CONTENTS_WORDS = 5800, 6, 1150, 250
 ORDER_MARKERS = ("CHANGED-A", "CHANGED-B")
 MINIMUM_WORDS = (1800, 3150, 3650, 4150, 5400)   # ~2.2k, 3.8k, 4.4k, 5.0k, 6.5k tokens: either side of 4,096
@@ -359,6 +361,15 @@ def exp_bigstep(ctx):
     for k, words in enumerate(BIGSTEP_STEPS, 2):
         turns.append(text(rng, words))
         yield ctx.generate(f"turn {k} (+~{round(words * TOKENS_PER_WORD)})", ctx.body(system, turns), session=n)
+    # A second session, for a second ~2.2k addition after an aligned prompt: under 4,096-token blocks the upper side
+    # of the threshold then rests on two reads, not one.
+    n = ctx.nonce()
+    system = f"[probe {n}] " + text(rng, BIGSTEP2_SYSTEM_WORDS)
+    turns = [text(rng, BIGSTEP_FIRST_WORDS)]
+    yield ctx.generate("second session, turn 1", ctx.body(system, turns), session=n)
+    turns.append(text(rng, BIGSTEP2_STEP_WORDS))
+    yield ctx.generate(f"second session, turn 2 (+~{round(BIGSTEP2_STEP_WORDS * TOKENS_PER_WORD)})",
+                       ctx.body(system, turns), session=n)
 
 
 def exp_order(ctx):
@@ -847,6 +858,8 @@ FIT_TOLERANCE = 64       # tokens: reads on 2026-11-24 sat ~20 under a multiple 
 FIT_TAILS = range(16, 4097, 16)
 FIT_SHARE = 2 / 3        # a fit must explain at least this share of the reads; the rest are listed as outliers
 FIT_MIN_READS = 6        # fewer distinct reads than this that fit: "too few reads", the best fit only as tentative
+FIT_TAIL_MARGIN = 2      # a tail must explain this many more distinct reads than the best fit without one
+FIT_SIDE_MIN = 2         # a threshold side with fewer distinct reads than this makes the bracket tentative
 
 
 def _round(x, b):
@@ -929,6 +942,10 @@ def fit_reads(steps):
                 top[1]["tail values"].append(t)
         if top:
             cands.append((top[0], 0, b, top[1]))
+    # A tail must earn its place: it is only reported if it explains FIT_TAIL_MARGIN more distinct reads than the
+    # best fit without one, so that a stray read or two cannot outvote repeats that agree (counted once).
+    no_tail = max(c[0] for c in cands if c[1] == 1)
+    cands = [c for c in cands if c[1] == 1 or c[0] >= no_tail + FIT_TAIL_MARGIN]
     best_key = max((c[0], c[1]) for c in cands)  # most explained; then no tail
     tied = [c for c in cands if (c[0], c[1]) == best_key]
     blocks = sorted(c[2] for c in tied)
@@ -982,6 +999,10 @@ def fit_reads(steps):
             out["reads whole above it"] = len(bigger)
             text += (f"; after additions of {min(bigger)} or more, the whole previous prompt{rounding} ({len(bigger)} "
                      f"distinct reads): the threshold is between {lo} and {min(bigger)} tokens added")
+            thin = [side for side, n in (("below", len(tail_steps)), ("above", len(bigger))) if n < FIT_SIDE_MIN]
+            if thin:  # one read on a side: a single routing miss there would move the bracket
+                out["threshold tentative"] = True
+                text += f" (tentative: one distinct read {' and '.join(thin)} it)"
         else:
             text += "; no larger addition was seen to read the whole previous prompt"
         if fit["either"]:
