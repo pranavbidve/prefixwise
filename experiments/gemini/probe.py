@@ -46,15 +46,22 @@ from datetime import datetime, timezone
 from pathlib import Path
 
 BASE = "https://generativelanguage.googleapis.com"
-# Gemini text models on Google's pricing page, as far as a web search could tell on 2026-11-30 (the page itself
-# could not be fetched): see README.md. Pass --models to change them.
+# The current Flash and Flash-Lite models on Google's pricing page (https://ai.google.dev/gemini-api/docs/pricing,
+# which redirects to aistudio.google.com/docs/pricing; read 2026-11-30). Pass --models to change them.
 DEFAULT_MODELS = ("gemini-3.8-flash", "gemini-3.5-flash-lite")
-PRICES = {  # USD per 1M tokens: input, cached input, output (thinking included). Unconfirmed; upper figures kept.
-    "gemini-3.8-flash": (0.75, 0.075, 3.75),       # doubles on 2027-01-01
-    "gemini-3.5-flash-lite": (0.30, 0.03, 2.50),   # sources differ ($0.15 / $1.25 also seen); the higher is kept
-    "gemini-4-argon": (4.00, 0.20, 20.00),         # from 2026-12-01; not on the free tier
+PRICES = {  # USD per 1M text tokens, Standard paid tier: input, context-cache read, output (thinking included).
+    "gemini-3.8-flash": (0.75, 0.075, 3.75),       # through 2026-12-31; doubles on 2027-01-01
+    "gemini-3.6-flash": (0.75, 0.075, 3.75),       # through 2026-12-31; doubles on 2027-01-01
+    "gemini-3.5-flash-lite": (0.30, 0.03, 2.50),   # context caching not available on the free tier
+    "gemini-3.1-flash-lite": (0.25, 0.025, 1.50),
+    "gemini-3-flash-preview": (0.50, 0.05, 3.00),  # "legacy"; the model of the 2026-11-24 run
+    "gemini-3.1-pro-preview": (2.00, 0.20, 12.00),  # prompts up to 200k tokens; not on the free tier
+    "gemini-4-hydrogen": (1.50, 0.075, 7.50),      # Gemini 4: implicit caching only (no cachedContents)
+    "gemini-4-neon": (3.00, 0.15, 15.00),          # implicit only; not on the free tier
+    "gemini-4-argon": (4.00, 0.20, 20.00),         # from 2026-12-01 (half that before); implicit only; paid only
+    "gemini-4-carbon": (4.00, 0.20, 20.00),        # from 2026-12-01 (half that before); implicit only; paid only
 }
-UNKNOWN_PRICE = (4.00, 0.40, 20.00)
+UNKNOWN_PRICE = (4.00, 0.40, 20.00)  # above every listed model's, so an unknown model is not underestimated
 TOKENS_PER_WORD = 1.2  # measured for these words on 2026-11-24: 5,100 words gave 6,115 prompt tokens
 
 WORDS = ("alpha bravo charlie delta echo foxtrot golf hotel india juliet kilo lima mike november oscar papa "
@@ -651,7 +658,7 @@ def estimate_text(mode, models, selected, pause, gap_scale, seed):
     lines += [f"  {'total':24s} {n:8d} {total_tokens:21,d} {'':13s} {total_usd:17.2f}", "",
               f"About {minutes:.0f} minutes ({slept / 60:.0f} of them pauses and deliberate gaps). The cost is an upper "
               "bound: it prices every prompt token as uncached, and implicit reads are billed at about a tenth. "
-              "Prices are from web listings (README.md); check Google's pricing page.",
+              "Prices: Google's pricing page, Standard paid tier, as read on 2026-11-30 (README.md).",
               f"The run stops sending once its prompt tokens reach {round(total_tokens * 1.25):,} "
               "(--max-prompt-tokens)."]
     return "\n".join(lines), total_tokens

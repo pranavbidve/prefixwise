@@ -15,8 +15,13 @@ appears in no output file.
 
 ## Run it in Colab (for Muse)
 
-Use a key from a project with billing on. The first run, on 2026-11-24, used a free-tier key, and most of its calls
-got 429 or 503. On the free tier, add `--pause 6` and expect retries; `gemini-4-argon` isn't on the free tier at all.
+Use a key from a project with billing on (the paid tier):
+- The first run, on 2026-11-24, used a free-tier key, and most of its calls got 429 or 503.
+- The pricing page lists context caching as not available on the free tier for `gemini-3.5-flash-lite`, so a
+  free key may measure nothing there.
+- `gemini-4-argon` isn't on the free tier at all.
+
+If only a free key is available, add `--pause 6` and expect retries. The free tier costs nothing.
 
 1. In Colab's **Secrets** panel (the key icon on the left), add `GEMINI_API_KEY` and turn on notebook access.
 2. Get the repository. Nothing needs installing; the probe uses only the standard library.
@@ -62,32 +67,50 @@ experiment, so it keeps everything measured up to that point.
 
 | Run | Requests | Prompt tokens (est.) | Upper bound, all uncached | Likely, with reads at the cached price | Time |
 |---|---|---|---|---|---|
-| quick, two default models | 98 | ~647k | $0.36 | about $0.19 | about 10 min |
-| full, two default models | 106 | ~716k | $0.40 | about $0.20 | about 50 min |
-| quick, adding `gemini-4-argon` | +49 | +324k | +$1.35 | about +$0.69 | +5 min |
+| quick, two default models | 98 | ~647k | $0.36 | about $0.21 | about 10 min |
+| full, two default models | 106 | ~716k | $0.40 | about $0.21 | about 50 min |
+| quick, adding `gemini-4-hydrogen` | +49 | +324k | +$0.51 | about +$0.28 | +5 min |
+| quick, adding `gemini-4-argon` | +49 | +324k | +$1.35 | about +$0.74 | +5 min |
 
-The probe prints this plan, and the requests and tokens per model, before it sends anything, and it only sends with
-`--yes`. The upper bound prices every prompt token as uncached. "Likely" assumes that a repeated prefix is read in
-4,096-token blocks, as on 2026-11-24, and billed at a tenth. Output is capped at 64 tokens per call. On the first run, with a
-16-token cap, thinking used 11 or 12 tokens a call, which suggests that thinking counts inside the cap. The probe
-also asks for `thinkingLevel: low` and records `thoughtsTokenCount`. The run stops sending once its prompt tokens reach 1.25 times the estimate
-(`--max-prompt-tokens` changes that). The record's `cost` gives what the run actually used, at the prices below.
+The probe prints this plan, with the requests and tokens per model, before it sends anything, and it sends only
+with `--yes`.
+- **Upper bound:** every prompt token priced as uncached.
+- **Likely:** assumes a repeated prefix is read in 4,096-token blocks, as on 2026-11-24, and billed at the
+  context-cache price, a tenth of the input price for these models.
+- **Output:** capped at 64 tokens a call; both columns include it at that cap. On the first run, with a 16-token
+  cap, thinking used 11 or 12 tokens a call, which suggests thinking counts inside the cap. The probe also asks for
+  `thinkingLevel: low` and records `thoughtsTokenCount`.
+- **Explicit cache storage:** about 8.4k tokens for at most 10 minutes. At $0.50 to $1.00 per 1M tokens per hour,
+  that is under $0.001.
+- **Hard stop:** the run stops sending once its prompt tokens reach 1.25 times the estimate (change it with
+  `--max-prompt-tokens`).
 
-## Models and prices: not confirmed
+The record's `cost` gives what the run actually used, at the prices below.
 
-Google's pricing page could not be fetched from here, so the defaults and prices come from web searches on
-2026-11-30, and some of the results disagreed with each other. The probe's first step checks each model with
-`GET /v1beta/models/<id>`, which is free. A model that isn't there is skipped and recorded, and the other models
-still run.
+## Models and prices
 
-| Model | Role | Input / cached / output, USD per 1M | Note |
+The defaults and prices are from Google's pricing page, as read on 2026-11-30:
+`https://ai.google.dev/gemini-api/docs/pricing`, which redirects to `https://aistudio.google.com/docs/pricing`.
+The figures are the Standard paid tier, per 1M text tokens. The two defaults are the current Flash and Flash-Lite
+models on the page. The probe's first step checks each model with `GET /v1beta/models/<id>`, which is free. A model
+that isn't there is skipped and recorded, and the other models still run.
+
+| Model | Role | Input / cache read / output, USD per 1M | From the pricing page |
 |---|---|---|---|
-| `gemini-3.8-flash` | default | 0.75 / 0.075 / 3.75 | Listed as stable. These prices double on 2027-01-01 |
-| `gemini-3.5-flash-lite` | default | 0.30 / 0.03 / 2.50 | Sources disagree; $0.15 / $0.015 / $1.25 was also seen. The probe uses the higher figures |
-| `gemini-4-argon` | `--models` only | 4.00 / 0.20 / 20.00 | Flagship, at its price from 2026-12-01. Reportedly implicit caching only, so expect `explicit` to fail on it. Docs show it on the Interactions API; whether `generateContent` takes it is part of the finding |
+| `gemini-3.8-flash` | default | 0.75 / 0.075 / 3.75 | "Our most intelligent Flash model". Prices through 2026-12-31, then 1.50 / 0.15 / 7.50. Cache storage $0.50 per 1M tokens per hour, then $1.00. Free tier available |
+| `gemini-3.5-flash-lite` | default | 0.30 / 0.03 / 2.50 | Cache storage $1.00 per 1M tokens per hour. On the free tier, context caching is listed as not available |
+| `gemini-4-hydrogen` | `--models` | 1.50 / 0.075 / 7.50 | The cheapest Gemini 4 model, and on the free tier. Implicit caching only ("explicit caching is not supported"), so expect `explicit` to fail |
+| `gemini-4-argon` | `--models` | 4.00 / 0.20 / 20.00 | From 2026-12-01; half that through 2026-11-30. Implicit caching only. Not on the free tier |
 
-Add a model with `--models gemini-3.8-flash,gemini-3.5-flash-lite,gemini-4-argon`. A model the probe has no price
-for is estimated at the highest price above.
+Also listed, and priced in the probe: `gemini-4-carbon` (as Argon), `gemini-4-neon` (3.00 / 0.15 / 15.00, implicit
+only), `gemini-3.6-flash` (as 3.8 Flash, "previous generation"), `gemini-3.1-flash-lite` (0.25 / 0.025 / 1.50),
+`gemini-3.1-pro-preview` (2.00 / 0.20 / 12.00 up to 200k tokens) and `gemini-3-flash-preview` (0.50 / 0.05 / 3.00,
+"legacy", the model of the 2026-11-24 run). From 2026-12-01, the page says requests to `gemini-2.5-pro` and
+`gemini-2.5-flash` are routed to `gemini-3.8-flash` and `gemini-3.5-flash-lite` and billed at their rates.
+
+The Gemini 4 models cache implicitly only, and caching rules may differ between model generations. If a Gemini 4
+model is to be supported in #173, add one, for example `--models gemini-3.8-flash,gemini-3.5-flash-lite,gemini-4-hydrogen`.
+A model with no price in the probe is estimated at $4.00 / $0.40 / $20.00, more than any listed model.
 
 ## What each experiment sends
 
