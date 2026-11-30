@@ -10,7 +10,7 @@ dynamic = ["readme"]  # README.md with its relative links made absolute for PyPI
 requires-python = ">=3.10"
 license = "MIT"
 authors = [{name = "Teja Chavali"}]
-keywords = ["llm", "prompt-caching", "kv-cache", "agents", "token-efficiency", "openai", "anthropic", "vllm", "sglang", "lmcache", "proxy"]
+keywords = ["llm", "prompt-caching", "kv-cache", "agents", "token-efficiency", "openai", "anthropic", "gemini", "vllm", "sglang", "lmcache", "proxy"]
 classifiers = [
     "Development Status :: 3 - Alpha",
     "Environment :: Console",
