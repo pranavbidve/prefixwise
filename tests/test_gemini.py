@@ -104,8 +104,11 @@ def usage(prompt, cached=0, out=100, thoughts=0, tool_use=0, **extra):
 
 
 def response(meta, model=MODEL):
-    return {"candidates": [{"content": {"role": "model", "parts": [{"text": "Yes."}]}, "finishReason": "STOP"}],
-            "usageMetadata": meta, "modelVersion": model, "responseId": "resp-1"}
+    out = {"candidates": [{"content": {"role": "model", "parts": [{"text": "Yes."}]}, "finishReason": "STOP"}],
+           "usageMetadata": meta, "responseId": "resp-1"}
+    if model:  # (no modelVersion: a response that names no model)
+        out["modelVersion"] = model
+    return out
 
 
 _ids = itertools.count()
@@ -119,14 +122,14 @@ class Run:
         self.fp = Fingerprinter()
         self.t = T0
 
-    def turn(self, body, meta, *, model=MODEL, gap=10.0, session="s", ttl=None):
+    def turn(self, body, meta, *, model=MODEL, gap=10.0, session="s", ttl=None, answered=None):
         self.t += gap
         sent = self.t
         self.t += 2.0  # the response takes 2 s
         rec = TurnRecord(provider="gemini", api="generate_content", model=model, session_id=session, agent_id="a",
                          request_id=f"r{next(_ids)}", sent_at=sent, done_at=self.t,
                          **{**gemini.read_request(body, self.fp, model=model), "ttl_seconds": ttl},
-                         **gemini.read_response(response(meta, model)))
+                         **gemini.read_response(response(meta, model if answered is None else answered)))
         verdict, entry = self.c.ingest(rec)
         return verdict, entry
 
@@ -424,8 +427,15 @@ def test_gemini_4_reprocesses_the_last_2050_tokens_of_a_short_turn():
     # other Gemini models: one 128-token reporting unit, as for any provider whose reads are not exact
     assert not served_all(*_pair("gemini-3.1-pro-preview", 10_000, 11_000, 10_000 - 2_050))
     assert served_all(*_pair("gemini-3.1-pro-preview", 10_000, 11_000, 10_000 - 100))
-    assert gemini.read_slack("gemini-4-carbon", 10_000) == 2_178 and gemini.read_slack("gemini-4-carbon", 3_000) == 1_500
-    assert gemini.read_slack("gemini-2.5-pro", 10_000) == 128 and gemini.read_slack("gemini-2.5-pro", 800) == 100
+    # ... but only for a turn that added under 2,050 tokens: one that added more caches the whole previous
+    # request (the same page), and a read 2,050 short of it is a miss
+    assert not served_all(*_pair("gemini-4-neon", 10_000, 12_050, 10_000 - 2_050))
+    assert served_all(*_pair("gemini-4-neon", 10_000, 12_050, 10_000 - 100))
+    assert gemini.read_slack("gemini-4-carbon", 10_000, 1_000, 128) == 2_178
+    assert gemini.read_slack("gemini-4-carbon", 3_000, 1_000, 128) == 1_500  # never more than half
+    assert gemini.read_slack("gemini-4-carbon", 10_000, 2_050, 128) is None  # the classifier's general rule
+    assert gemini.read_slack("gemini-4-carbon", 10_000, None, 128) is None
+    assert gemini.read_slack("gemini-2.5-pro", 10_000, 1_000, 128) is None
 
 
 def test_a_change_inside_the_gemini_4_tail_cost_nothing():
@@ -473,7 +483,9 @@ def test_the_ledger_row_carries_the_mapped_usage():
 
 GEMINI_ROWS = ("gemini-4-carbon", "gemini-4-argon", "gemini-4-neon", "gemini-4-hydrogen", "gemini-3.8-flash",
                "gemini-3.6-flash", "gemini-3.5-flash-lite", "gemini-3.1-flash-lite", "gemini-3.1-pro-preview",
-               "gemini-3-flash-preview", "gemini-2.5-pro", "gemini-2.5-flash", "gemini-2.5-flash-lite")
+               "gemini-3.1-pro-preview-customtools", "gemini-3-flash-preview", "gemini-2.5-pro", "gemini-2.5-flash",
+               "gemini-2.5-flash-lite", "publishers/google/models/gemini-2.5-pro",
+               "publishers/google/models/gemini-2.5-flash")
 
 
 def test_rows_from_google_s_pages():
@@ -506,9 +518,11 @@ def test_the_long_context_tier():
                           usage(250_000, cached=200_000, out=1_000)) == pytest.approx(0.298)
     # exactly 200,000 is the short tier ("prompts <= 200k tokens"): 200,000 x 2.00 + 1,000 x 12.00
     assert T.request_cost("gemini-3.1-pro-preview", "gemini", usage(200_000, out=1_000)) == pytest.approx(0.412)
-    # Gemini 2.5 Pro over 200K: 210,000 x 2.50 + 1,000 x 15.00 = 540,000 per 1M; under: 1.25 and 10.00
-    assert T.request_cost("gemini-2.5-pro", "gemini", usage(210_000, out=1_000)) == pytest.approx(0.54)
-    assert T.request_cost("gemini-2.5-pro", "gemini", usage(100_000, out=1_000)) == pytest.approx(0.135)
+    # Gemini 2.5 Pro on Vertex AI (its own row: no end date) over 200K: 210,000 x 2.50 + 1,000 x 15.00 = 540,000
+    # per 1M; under: 100,000 x 1.25 + 1,000 x 10.00 = 135,000 per 1M
+    pro = priced_as("gemini-2.5-pro", "gemini-2.5-pro", "us-central1")
+    assert T.request_cost(pro, "gemini", usage(210_000, out=1_000)) == pytest.approx(0.54)
+    assert T.request_cost(pro, "gemini", usage(100_000, out=1_000)) == pytest.approx(0.135)
     # the tool-use prompt does not move a request into the long tier: the tier is the prompt's
     assert T.request_cost("gemini-3.1-pro-preview", "gemini", usage(199_000, out=0, tool_use=5_000)) == pytest.approx(
         (199_000 + 5_000) * 2.00 / 1e6)
@@ -531,10 +545,14 @@ def test_what_the_rows_do_not_price_is_unknown_not_wrong():
     # another service tier (usageMetadata.serviceTier): the rows hold the standard tier
     assert T.request_cost(MODEL, "gemini", usage(10_000, serviceTier="flex")) is None
     assert T.request_cost(MODEL, "gemini", usage(10_000, serviceTier="standard")) is not None
+    # "unspecified" is the API's name for the default tier, standard (REST reference, ServiceTier)
+    assert T.request_cost(MODEL, "gemini", usage(10_000, serviceTier="unspecified")) == pytest.approx(
+        T.request_cost(MODEL, "gemini", usage(10_000)))
+    assert T.request_cost(MODEL, "gemini", usage(10_000, serviceTier="priority")) is None
     # audio in the prompt on a model whose audio input costs more than text
     audio = usage(10_000, promptTokensDetails=[{"modality": "TEXT", "tokenCount": 4_000},
                                                {"modality": "AUDIO", "tokenCount": 6_000}])
-    assert T.request_cost("gemini-2.5-flash", "gemini", audio) is None
+    assert T.request_cost("gemini-2.5-flash-lite", "gemini", audio) is None
     assert T.request_cost("gemini-3.5-flash-lite", "gemini", audio) is not None  # one price for every modality
     # an introductory price ends: unpriced after it, until the page is read again
     assert T.resolve("gemini-3.8-flash", today=date(2026, 12, 31))[1] is not None
@@ -558,3 +576,152 @@ def test_avoidable_cost_of_a_waste_verdict():
     assert entry.avoidable_cost == pytest.approx(0.0285)
     # the request itself: 10,500 x 3.00 + 100 x 15.00 = 33,000 per 1M
     assert entry.cost == pytest.approx(0.033) and entry.price_as_of == T.as_of
+
+
+# -- round 2 of the review (#221) -------------------------------------------------------------------
+
+# Every Gemini row, as read on 2026-11-30 from https://ai.google.dev/gemini-api/docs/pricing (now
+# https://aistudio.google.com/docs/pricing; Standard tab, paid tier) and https://cloud.google.com/model-garden/pricing
+# (Standard tab): (input, output, cache read, the >200K tier as (input, output, cache read) or None,
+# vertex_premium, valid_until, audio_input_unpriced).
+PINNED = {
+    "gemini-4-carbon": (4.00, 20.00, 0.20, None, 1.1, None, False),   # the rates from 2026-12-01
+    "gemini-4-argon": (4.00, 20.00, 0.20, None, 1.1, None, False),    # the rates from 2026-12-01
+    "gemini-4-neon": (3.00, 15.00, 0.15, None, 1.1, None, False),
+    "gemini-4-hydrogen": (1.50, 7.50, 0.075, None, 1.1, None, False),
+    "gemini-3.8-flash": (0.75, 3.75, 0.075, None, 1.1, "2026-12-31", False),  # introductory
+    "gemini-3.6-flash": (0.75, 3.75, 0.075, None, 1.1, "2026-12-31", False),  # introductory
+    "gemini-3.5-flash-lite": (0.30, 2.50, 0.03, None, 1.1, None, False),
+    "gemini-3.1-flash-lite": (0.25, 1.50, 0.025, None, 1.1, None, True),
+    "gemini-3.1-pro-preview": (2.00, 12.00, 0.20, (4.00, 18.00, 0.40), None, None, False),
+    "gemini-3.1-pro-preview-customtools": (2.00, 12.00, 0.20, (4.00, 18.00, 0.40), None, None, False),
+    "gemini-3-flash-preview": (0.50, 3.00, 0.05, None, None, None, True),
+    "gemini-2.5-pro": (1.25, 10.00, 0.125, (2.50, 15.00, 0.25), None, "2026-11-30", False),  # rerouted 12-01
+    "gemini-2.5-flash": (0.30, 2.50, 0.03, None, None, "2026-11-30", True),  # rerouted 12-01
+    "gemini-2.5-flash-lite": (0.10, 0.40, 0.01, None, None, None, True),
+    "publishers/google/models/gemini-2.5-pro": (1.25, 10.00, 0.125, (2.50, 15.00, 0.25), None, None, False),
+    "publishers/google/models/gemini-2.5-flash": (0.30, 2.50, 0.03, None, None, None, True),
+}
+
+
+@pytest.mark.parametrize("name", sorted(PINNED))
+def test_every_gemini_row_is_pinned(name):
+    inp, out, read, long, premium, until, audio = PINNED[name]
+    r = T.models[name]
+    assert (r["input"], r["output"], r["cache_read"]) == (inp, out, read)
+    lp = r.get("long_prompt")
+    assert (None if lp is None else (lp["above_prompt_tokens"], lp["input"], lp["output"], lp["cache_read"])) == (
+        None if long is None else (200_000, *long))
+    assert r.get("vertex_premium") == premium and r.get("valid_until") == until
+    assert bool(r.get("audio_input_unpriced")) is audio
+
+
+def test_the_pinned_table_is_the_whole_table():
+    assert set(PINNED) == set(GEMINI_ROWS) == {k for k, v in T.models.items() if v.get("provider") == "gemini"}
+
+
+def test_a_read_above_the_prompt_is_clamped():
+    # cachedContentTokenCount is part of promptTokenCount; a count above it is never more than the prompt
+    b = breakdown("gemini", usage(1_000, cached=1_500))
+    assert (b.uncached_input, b.cache_read) == (0, 1_000)
+    assert normalize_usage("gemini", usage(1_000, cached=1_500)) == (1_000, 1_000)
+
+
+def test_the_2_5_rerouting():
+    # Deprecations and pricing pages (read 2026-11-30): from 2026-12-01 Gemini API requests to gemini-2.5-pro
+    # are served and billed as gemini-3.8-flash, and to gemini-2.5-flash as gemini-3.5-flash-lite.
+    for name in ("gemini-2.5-pro", "gemini-2.5-flash"):
+        assert T.resolve(name, today=date(2026, 11, 30))[0] == name
+        assert T.resolve(name, today=date(2026, 12, 1)) == (None, None, False)  # unpriced, not overpriced
+        # Vertex AI keeps its 2.5 prices: the longest key that matches a located id is Vertex's own row
+        for loc in ("global", "us", "us-central1"):
+            vertex = priced_as(name, name, loc)
+            assert T.resolve(vertex, today=date(2027, 6, 1))[0] == f"publishers/google/models/{name}"
+    # a response that names the model that answered is priced as that model
+    assert priced_as("gemini-2.5-pro", "gemini-3.8-flash") == "gemini-3.8-flash"
+    assert priced_as("gemini-2.5-flash", "gemini-3.5-flash-lite") == "gemini-3.5-flash-lite"
+    r = Run()
+    _, entry = r.turn(request(), usage(10_000, out=1_000), model="gemini-2.5-pro", answered="gemini-3.5-flash-lite")
+    # 10,000 x 0.30 + 1,000 x 2.50 = 5,500 per 1M (3.5 Flash-Lite's rates, not 2.5 Pro's)
+    assert entry.cost == pytest.approx(5_500e-6)
+
+
+def test_the_minimum_is_the_answering_model_s():
+    # A 3,000-token repeated prompt on gemini-2.5-pro (minimum 2,048) answered by gemini-3.8-flash (4,096):
+    # nothing could be cached, so it is below the minimum, not a routing miss.
+    r = Run()
+    r.turn(request(HISTORY[:3]), usage(3_000), model="gemini-2.5-pro", answered="gemini-3.8-flash")
+    v, _ = r.turn(request(HISTORY), usage(3_300), model="gemini-2.5-pro", answered="gemini-3.8-flash")
+    assert v["cause"] == "below_min_prefix", v["evidence"]
+    # a response that names no model: the requested model's minimum, as before
+    r = Run()
+    r.turn(request(HISTORY[:3]), usage(3_000), model="gemini-2.5-pro", answered="")
+    v, _ = r.turn(request(HISTORY), usage(3_300), model="gemini-2.5-pro", answered="")
+    assert v["cause"] == "routing_miss"
+
+
+@pytest.mark.parametrize("model", ["gemini-2.0-flash", "gemini-1.5-pro", "gemma-3-27b-it", "gemini-exp-1206"])
+def test_a_model_that_does_not_cache_implicitly_names_no_miss(model):
+    # "Implicit caching is enabled by default for all Gemini 2.5 and newer models" (caching page): on another
+    # model a read of 0 is no miss. As for an engine with no prefix cache: unknown, legitimate, no cause.
+    assert not gemini.caches_implicitly(model) and not cache_reported("gemini", usage(8_000), model=model)
+    r = Run()
+    r.turn(request(HISTORY[:3]), usage(8_000), model=model)
+    v, entry = r.turn(request(HISTORY), usage(8_400), model=model)
+    assert (v["cause"], v["legit"]) == ("unknown", True) and "does not cache implicitly" in v["evidence"]
+    assert entry.avoidable_tokens == 0 and entry.lifetime_evidence is None
+    # a read above 0 (an explicit cache) is reported whatever the model
+    assert cache_reported("gemini", usage(8_000, cached=4_000), model=model)
+
+
+def test_models_that_cache_implicitly():
+    for model in ("gemini-2.5-flash", "gemini-2.5-flash-lite", "gemini-3.1-pro-preview", "gemini-4-neon",
+                  "models/gemini-3.8-flash", "gemini-2.5-flash-001"):
+        assert gemini.caches_implicitly(model), model
+        assert cache_reported("gemini", usage(8_000), model=model)
+    assert cache_reported("gemini", usage(8_000))  # no model given: as before
+
+
+def test_a_continuation_resume_is_not_a_retry():
+    # continuationToken resumes a generation that stopped; contents "must identically replicate the prompt"
+    # (REST reference): the same request again by design, never retry_replay (waste)
+    r = Run()
+    r.turn(request(), usage(8_000))
+    v, _ = r.turn(request(continuationToken="tok-1"), usage(8_000), gap=5.0)
+    assert v["cause"] == "unknown" and "continuationToken" in v["evidence"]
+    rec = TurnRecord(provider="gemini", api="generate_content", model=MODEL, session_id="s", agent_id="a",
+                     request_id="r", **gemini.read_request(request(continuationToken="secret-token")))
+    assert rec.facts.continuation and "secret-token" not in json.dumps(rec.to_dict())
+    # (left out of the wire form when False, so an older collector still reads the record)
+    plain = TurnRecord(provider="gemini", api="generate_content", model=MODEL, session_id="s", agent_id="a",
+                       request_id="r", **gemini.read_request(request()))
+    assert "continuation" not in plain.to_dict()["facts"]
+
+
+def test_versioned_names_and_the_custom_tools_endpoint():
+    # a stable version is its model's row, reported as approximate (the page prices the model)
+    assert T.resolve("gemini-4-neon-002")[0::2] == ("gemini-4-neon", True)
+    located = T.resolve("locations/us/publishers/google/models/gemini-2.5-flash-001")[0]
+    assert located == "publishers/google/models/gemini-2.5-flash"
+    assert T.resolve("gemini-2.5-flash-lite-001")[0] == "gemini-2.5-flash-lite"  # not gemini-2.5-flash
+    assert T.resolve("gemini-4-neon-preview")[0] is None  # a variant is not a version
+    # the Custom Tools endpoint is priced as 3.1 Pro Preview (pricing page), and judged by its minimum
+    assert T.resolve("gemini-3.1-pro-preview-customtools")[0] == "gemini-3.1-pro-preview-customtools"
+    assert gemini.min_prefix("gemini-3.1-pro-preview-customtools") == 4096
+    assert gemini.min_prefix("gemini-3.8-flash-001") == 4096 and gemini.min_prefix("models/gemini-4-argon") == 4096
+
+
+def test_the_report_says_why_a_listed_model_is_unpriced():
+    from prefixwise.findings import findings, render
+    c = Collector(Ledger(), T)
+    # a Gemini call recorded in OpenAI's shape (as the LiteLLM callback does today): the row does not price it
+    chat = {"prompt_tokens": 8_000, "completion_tokens": 10, "prompt_tokens_details": {"cached_tokens": 0}}
+    c.ingest(TurnRecord(provider="openai", api="chat", model=MODEL, session_id="s", agent_id="a", request_id="r1",
+                        usage=chat))
+    c.ingest(TurnRecord(provider="openai", api="chat", model="my-unknown-model", session_id="s2", agent_id="a",
+                        request_id="r2", usage=chat))
+    f = findings(c.ledger, prices=T)
+    assert f["unpriced_models"] == ["gemini-4-neon", "my-unknown-model"] and f["unpriced_listed"] == ["gemini-4-neon"]
+    text = render(f)
+    assert "Not priced: my-unknown-model (not in the price table" in text
+    assert "Not priced: gemini-4-neon (in the price table, but its rates did not apply" in text

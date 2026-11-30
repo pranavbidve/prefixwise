@@ -411,7 +411,11 @@ class Collector:
         curr.engine = rec.engine is not None
         curr.engine_caches = rec.engine_caches
         curr.block_size = rec.engine_block
-        curr.cache_reported = cache_reported(provider, usage)
+        # (Gemini: by the model that answered, `modelVersion`, where the response names one)
+        curr.cache_reported = cache_reported(provider, usage, model=rec.response_model or rec.model)
+        if provider == "gemini":
+            curr.served_model = rec.response_model
+            curr.continuation = rec.facts.continuation
         parts = breakdown(provider, usage)
         curr.cache_written = parts.writes
         curr.write_reported = write_reported(provider, usage)
@@ -525,14 +529,19 @@ class Collector:
                                     result.secondary + [result.cause], native_reason)
         elif why:
             result.evidence = f"{result.evidence}; {why}"
-        if facts.no_prefix_cache and result.cause is not MissCause.NONE:
+        # Gemini: a model that does not cache implicitly (before Gemini 2.5, Gemma) and read nothing from
+        # an explicit cache keeps no prefix for this request to read, like an engine with no prefix cache.
+        no_cache_model = provider == "gemini" and not curr.cache_reported
+        if (facts.no_prefix_cache or no_cache_model) and result.cause is not MissCause.NONE:
             # Nothing could have been read back: not an eviction, not routing, not the client's edit,
             # and no detail's advice (move a timestamp, stagger requests) would change that.
             detail = None
+            why = (f"{rec.response_model or rec.model} does not cache implicitly (Gemini 2.5 and later do) and read "
+                   "nothing from an explicit cache" if no_cache_model else
+                   "the engine keeps no prefix cache (SGLang --disable-radix-cache)")
             result = Classification(MissCause.UNKNOWN, True,
-                                    "the engine keeps no prefix cache (SGLang --disable-radix-cache), so every "
-                                    f"turn recomputes its prompt; no cause applies (classifier: {result.cause.value})",
-                                    [], native_reason)
+                                    f"{why}, so every turn recomputes its prompt; no cause applies (classifier: "
+                                    f"{result.cause.value})", [], native_reason)
 
         # (No "first changed" block on a row judged by its own read: nothing was compared.)
         div = (first_divergence(prev.blocks, curr.blocks, engine=curr.engine)

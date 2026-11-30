@@ -59,52 +59,71 @@ This one constant drives both the block extractor (`extract_blocks`) and the cla
 _HEAD_ROLES = {"cached_content": ("cached_content",), "system": ("system", "system_dynamic"), "tools": ("tools",)}
 HEAD_ROLES = tuple(r for section in PREFIX_ORDER for r in _HEAD_ROLES.get(section, ()))
 
+def base_model(model: str | None) -> str:
+    """A Gemini model id as the rules below read it: lowercased, without a resource path
+    (`models/...`, `.../publishers/google/models/...`) and without a stable-version suffix
+    (`gemini-2.5-flash-001` is `gemini-2.5-flash`)."""
+    m = (model or "").strip().lower().rsplit("/", 1)[-1]
+    return re.sub(r"-\d{3}$", "", m)
+
+
+_GEMINI_4 = re.compile(r"^gemini-4(?![\d.])")  # Gemini 4 Carbon, Argon, Neon, Hydrogen
+_VERSION = re.compile(r"^gemini-(\d+)(?:\.(\d+))?(?![\d.])")
+
 # Minimum input tokens for implicit caching, per model: Google's caching page
 # (aistudio.google.com/docs/caching, read 2026-11-30).
-_MIN_PREFIX = ((re.compile(r"gemini-4(?![\d.])"), 4096),        # Gemini 4 Carbon, Argon, Neon, Hydrogen
-               (re.compile(r"gemini-3\.[68]-flash(?!-)"), 4096),  # Gemini 3.8 Flash, 3.6 Flash
-               (re.compile(r"gemini-3\.1-pro"), 4096),            # Gemini 3.1 Pro Preview
-               (re.compile(r"gemini-2\.5-(pro|flash)(?!-lite)"), 2048))  # Gemini 2.5 Pro, 2.5 Flash
+_MIN_PREFIX = ((_GEMINI_4, 4096),
+               (re.compile(r"^gemini-3\.[68]-flash$"), 4096),  # Gemini 3.8 Flash, 3.6 Flash
+               (re.compile(r"^gemini-3\.1-pro"), 4096),          # Gemini 3.1 Pro Preview (and -customtools)
+               (re.compile(r"^gemini-2\.5-(pro|flash)$"), 2048))  # Gemini 2.5 Pro, 2.5 Flash
 MIN_PREFIX_FLOOR = 2048  # the lowest minimum the page lists
 
 
+def caches_implicitly(model: str | None) -> bool:
+    """Whether a model caches implicitly, so that a read of 0 is a reported 0: "Implicit caching is
+    enabled by default for all Gemini 2.5 and newer models" (Google's caching page, read 2026-11-30).
+    Gemini 2.0 and 1.5, Gemma and any id that names no Gemini version (an alias such as
+    `gemini-flash-latest`) are not taken to: nothing they read is claimed as a miss."""
+    m = _VERSION.match(base_model(model))
+    return bool(m) and (int(m.group(1)), int(m.group(2) or 0)) >= (2, 5)
+
+
 def min_prefix(model: str) -> int:
-    """The minimum cacheable prefix for a Gemini model, in tokens.
+    """The minimum cacheable prefix for a Gemini model, in tokens: of the model that answered
+    (`modelVersion`) where the response names one, since a deprecated id is served by another model.
 
     PROVISIONAL (#170, step 3: the smallest prompt that ever reads). From Google's caching page, which
     lists 4,096 for the Gemini 4 models, 3.8 Flash, 3.6 Flash and 3.1 Pro Preview, and 2,048 for 2.5
     Pro and 2.5 Flash. A model the page does not list (3.5 Flash-Lite, 3.1 Flash-Lite, 3 Flash
     Preview, 2.5 Flash-Lite, a newer one) gets the lowest minimum it lists, 2,048, so "below the
     minimum" is claimed for it only where no listed model could have cached the prompt either."""
-    m = (model or "").lower()
+    m = base_model(model)
     for pattern, tokens in _MIN_PREFIX:
         if pattern.search(m):
             return tokens
     return MIN_PREFIX_FLOOR
 
 
-READ_GRANULARITY = 128  # tokens: the rounding assumed for any provider whose reads are not exact
 GEMINI_4_TAIL = 2050  # tokens: the tail of the previous request Gemini 4 re-processes (caching page)
-_GEMINI_4 = re.compile(r"gemini-4(?![\d.])")
 
 
-def read_slack(model: str, target: int) -> int:
+def read_slack(model: str, target: int, added: int | None, granularity: int) -> int | None:
     """How many tokens short of the reusable prefix (`target`) a read may be and still count as the
-    cache serving all of it.
+    cache serving all of it, where Gemini has a rule of its own; None where it has none, and the
+    classifier's rule for every provider whose reads are not exact applies (`granularity`, 128
+    tokens, at most an eighth of the prefix).
 
     PROVISIONAL (#170, step 1: is a read the whole previous prompt, or rounded to a block, and what
-    size?). Two rules, until measured:
-
-    - Gemini 4: Google's caching page (read 2026-11-30) says a turn caches the full previous request
-      only if it adds at least 2,050 tokens; for a smaller addition the last 2,050 tokens of the
-      previous request are processed again at the input rate. So a full read may be 2,050 tokens
-      short, plus the 128 tokens of rounding assumed for every provider whose reads are not exact.
-      Never more than half the prefix: a read of less than half is not a hit by any rule.
-    - Every other Gemini model: 128 tokens, at most an eighth of the prefix, as for OpenAI and
-      every other provider whose reads are not exact (classifier.READ_GRANULARITY)."""
-    if _GEMINI_4.search((model or "").lower()):
-        return min(GEMINI_4_TAIL + READ_GRANULARITY, target // 2)
-    return min(READ_GRANULARITY, target // 8)
+    size?). One rule, until measured: on Gemini 4, Google's caching page (read 2026-11-30) says a
+    turn caches the full previous request only if it adds at least 2,050 tokens; for a smaller
+    addition the last 2,050 tokens of the previous request are processed again at the input rate. So
+    a turn that added under 2,050 tokens (`added`: this prompt minus the previous one) may read
+    2,050 tokens short, plus the rounding (`granularity`), never more than half the prefix (a read
+    of less than half is not a hit by any rule). A turn that added 2,050 or more, or whose addition
+    is not known, gets the general rule."""
+    if _GEMINI_4.search(base_model(model)) and added is not None and added < GEMINI_4_TAIL:
+        return min(GEMINI_4_TAIL + granularity, target // 2)
+    return None
 
 
 # -- reading a request ---------------------------------------------------------------------------

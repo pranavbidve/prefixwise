@@ -155,6 +155,9 @@ class Facts:
     # The engine keeps no prefix cache (SGLang --disable-radix-cache, which HiSparse requires and
     # deterministic inference sets on most backends): nothing can be read back, so no cause applies.
     no_prefix_cache: bool = False
+    # Gemini: the request resumes a generation that stopped (`continuationToken`), sending the same
+    # contents again by the API's own rule: never a retry.
+    continuation: bool = False
 
 
 def _digest(data: bytes, key: bytes | None, length: int) -> str:
@@ -227,6 +230,7 @@ def body_facts(provider: str, body: dict, model: str = "", credential: str = "",
         # prefix is shared with, like a salt: a request on another cache could never share it.
         tools, system, items = gemini_facts_view(body)
         cache = gemini_field(body, "cachedContent")
+        f.continuation = bool(gemini_field(body, "continuationToken"))
         if cache:
             credential = f"{credential}:{_digest(str(cache).encode('utf-8', 'surrogatepass'), hmac_key, 12)}"
         if tools or system:

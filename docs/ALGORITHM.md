@@ -101,7 +101,7 @@ where reported, tokens `written` to it. From these:
   slack): reads are reported in whole blocks (an engine whose events showed its block size: that size
   plus 16 tokens of generation tail; any other provider but Anthropic: 128 tokens), never more than an
   eighth of `R`; Anthropic's counts are exact. Gemini 4 is the exception, provisionally (1.2): 2,178
-  tokens, never more than half of `R`.
+  tokens, never more than half of `R`, on a turn that added under 2,050 tokens.
 - **Half read**: where only usage decides between a hit and a miss (2.3), the test is
   `cached_curr >= min(prompt_prev, prompt_curr) / 2` (half of this prompt when the previous turn has
   no usage), without the cap on `R`. The engine join's own hit test uses half of this prompt
@@ -202,7 +202,9 @@ sampling settings are not.
 
 **Causes.** The tables of section 2 apply as they are, walking the head of the prompt in Gemini's
 assumed order, and with no rule about markers: implicit caching is automatic, so a Gemini request is
-never `breakpoint_misplaced`. Two rules are Gemini's own:
+never `breakpoint_misplaced`. The minimum and the read rounding are those of the model that answered, as the
+response's `modelVersion` names it, falling back to the requested model: a deprecated id is served by
+another model (below). Four rules are Gemini's own:
 
 - A changed `cachedContent` (another cache named, or one named where the previous turn named none, or
   none where it named one) is a `system_edit`, legitimacy not counted, and the "first changed" block is
@@ -213,6 +215,13 @@ never `breakpoint_misplaced`. Two rules are Gemini's own:
   less than half of `R` read: `unknown`. The cache served all it holds; whether Gemini's implicit
   caching also covers the contents after an explicit cache is not known (#170, step 6), so no miss
   of them, routing miss or expiry is claimed (2.3).
+- A model that does not cache implicitly (Google's caching page: "Implicit caching is enabled by default for
+  all Gemini 2.5 and newer models"; so not Gemini 2.0 or 1.5, Gemma, or an id that names no Gemini version)
+  and read nothing: its usage reports no cache (`cache_reported`), and any verdict but `none` becomes
+  `unknown`, legitimate, with no detail, as behind an engine that keeps no prefix cache (2.4). A read above
+  0 (an explicit cache) is reported on any model.
+- A request that resumes a generation that stopped (`continuationToken`) sends the same contents again, by
+  the API's own rule: an identical request within the retry window is then `unknown`, never `retry_replay`.
 
 **Usage.** `promptTokenCount` is the whole prompt and includes `cachedContentTokenCount`, the read (an
 explicit cache's or an implicit hit). The API leaves a zero out of its JSON, so a response without
@@ -231,7 +240,17 @@ Global endpoint charges the same, and its "Non-global" endpoints 1.1x where the 
 service tier (`usageMetadata.serviceTier` flex or priority), or audio in the prompt of a model whose
 audio input costs more than text. Explicit cache storage (per hour) is not modelled. A Gemini row prices
 Gemini's own usage only: a Gemini call recorded in OpenAI's shape (the LiteLLM callback's rebuilt chat
-completion) stays unpriced until that edge reads the Gemini body it sent.
+completion) stays unpriced until that edge reads the Gemini body it sent. A stable version
+(`gemini-2.5-flash-001`) is priced at its model's row and reported as approximate.
+
+**Rerouted ids.** From 2026-12-01, Gemini API requests to `gemini-2.5-pro` are served and billed as
+`gemini-3.8-flash`, and to `gemini-2.5-flash` as `gemini-3.5-flash-lite` (the pricing and deprecations
+pages; `gemini-3.7-flash` and `gemini-3.5-flash` are routed to 3.8 and 3.6 Flash, with no word on billing,
+and have no rows). The plain 2.5 rows end on 2026-11-30; Vertex AI keeps the 2.5 prices, under rows of its
+own (`publishers/google/models/<id>`, the longest key that matches a located id). A request is priced as
+the model `modelVersion` names. Google does not say what `modelVersion` names on a routed request: if the
+model that answered, the request is priced and judged as that model; if the 2.5 id, it is unpriced (not
+priced at a rate no longer billed) and judged by the 2.5 model's minimum. #170 is to measure it.
 
 **Provisional until the probe (#170) measures them.** Each is kept in one place, in
 `src/prefixwise/gemini.py`, and nowhere else:
@@ -240,7 +259,7 @@ completion) stays unpriced until that edge reads the Gemini body it sent.
 |---|---|---|
 | Prefix order | `PREFIX_ORDER` | explicit cache, then `systemInstruction`, then `tools`, then `contents`. Google does not state the order of the system instruction and the tools; Anthropic and OpenAI put tools first. It decides which change is named when both changed, and where the first changed block is said to be |
 | Minimum cacheable prefix | `min_prefix(model)` | Google's caching page: 4,096 for Gemini 4 Carbon, Argon, Neon and Hydrogen, 3.8 Flash, 3.6 Flash and 3.1 Pro Preview; 2,048 for 2.5 Pro and 2.5 Flash; a model the page does not list gets the lowest, 2,048 |
-| Read rounding | `read_slack(model, R)` | 128 tokens, at most an eighth of `R`, as for any provider whose reads are not exact; on Gemini 4, 2,178 (the 2,050-token tail Google's caching page says a short turn re-processes, plus 128), at most half of `R` |
+| Read rounding | `read_slack(model, R, added, granularity)` | 128 tokens, at most an eighth of `R`, as for any provider whose reads are not exact; on Gemini 4, for a turn that added under 2,050 tokens to the previous prompt, 2,178 (the 2,050-token tail Google's caching page says such a turn re-processes, plus 128), at most half of `R`. A Gemini 4 turn that added 2,050 or more gets the general rule, since Google says the whole previous request is then cached |
 
 ## 2. The decision procedure
 
@@ -601,7 +620,8 @@ Anthropic's request shape, and the Anthropic early-breakpoint case (each has han
   read in full is named as for any change (a `history_edit` is waste), though whether Gemini caches
   those contents behind an explicit cache is not known. Declarations regrouped into other `Tool`
   objects, in the same order, are the same blocks, so if Gemini renders the grouping, such a change
-  is not seen. Thought parts in the history are compared as sent.
+  is not seen. Thought parts in the history are compared as sent. What `modelVersion` names on a
+  rerouted id is not documented (1.2).
 - **Not measured at scale yet.** Accuracy is measured on injected causes (120 of 120 on vLLM, LMCache
   and SGLang), against Anthropic's own reasons (32 of 32) and by realised savings, not yet on large
   volumes of real agent traffic.

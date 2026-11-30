@@ -36,6 +36,8 @@ from datetime import date
 from dataclasses import dataclass, field
 from importlib import resources
 
+from .gemini import caches_implicitly
+
 RATE_FIELDS = ("input", "output", "cache_read", "cache_write", "cache_write_5m", "cache_write_1h", "cache_write_12h")
 
 
@@ -241,15 +243,22 @@ def write_reported(provider: str, usage: dict) -> bool:
                                         or isinstance(usage.get("cache_creation"), dict))
 
 
-def cache_reported(provider: str, usage: dict) -> bool:
+def cache_reported(provider: str, usage: dict, model: str | None = None) -> bool:
     """Whether the usage says anything about the cache. OpenAI always sends prompt_tokens_details
     (input_tokens_details on the Responses API), cached_tokens 0 included; vLLM does with
     --enable-prompt-tokens-details. Ollama and many llama.cpp builds send prompt_tokens only: their
     0 cached is "not reported", not "nothing reused". Anthropic's usage always carries the cache
-    counts. An empty usage is decided elsewhere (no prompt tokens at all). Gemini's usage reports a
-    read whenever there is one: its JSON omits a zero, so no `cachedContentTokenCount` is a read of 0
-    (implicit caching is on for every model since Gemini 2.5)."""
-    if provider in ("anthropic", "gemini") or not usage:
+    counts. An empty usage is decided elsewhere (no prompt tokens at all).
+
+    Gemini's usage reports a read whenever there is one, and its JSON omits a zero, so no
+    `cachedContentTokenCount` is a read of 0, but only on a model that caches implicitly (Gemini 2.5
+    and later: `gemini.caches_implicitly`, by `model`, the model that answered where the response
+    names one). On any other model (Gemini 2.0 and 1.5, Gemma) a 0 says nothing was cached, not that
+    a cache missed; a read above 0 (an explicit cache) is reported whatever the model. With no
+    `model` given, Gemini's usage is taken as reported."""
+    if provider == "gemini":
+        return model is None or caches_implicitly(model) or _gemini(usage or {}, "cachedContentTokenCount") > 0
+    if provider == "anthropic" or not usage:
         return True
     # A null details object (vLLM without --enable-prompt-tokens-details) reports nothing either.
     if "prompt_tokens" not in usage and "input_tokens" in usage:  # Responses API
@@ -324,10 +333,13 @@ class PriceTable:
                 # snapshot of the alias, and snapshots of one alias have had different prices: it is
                 # priced at the alias's rate and reported as approximate.
                 at = r"|@\d{8}|@default" if k.startswith("claude-") else ""  # Google Cloud's ids, for Claude
+                # A Gemini stable version (gemini-2.5-flash-001) is that model's, priced at its row and reported
+                # as approximate: Google's pricing page prices the model, not each version.
+                at += r"|(?P<version>-\d{3})" if "gemini-" in k else ""
                 m = re.search(rf"(^|[./:]){re.escape(k)}(-\d{{8}}{at}|(?P<dashed>-20\d\d-(0[1-9]|1[0-2])-"
                               rf"(0[1-9]|[12]\d|3[01])))?(-v\d+(:\d+)?)?$", model)
                 if m and (key is None or len(k) > len(key)):
-                    key, approx = k, bool(m.group("dashed"))
+                    key, approx = k, bool(m.group("dashed") or m.groupdict().get("version"))
         if key is None and family:
             key, approx = self._nearest_in_family(model), True
         if key is None:

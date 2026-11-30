@@ -182,6 +182,13 @@ class RequestSnapshot:
     observed_lifetime: object | None = None
     breakpoint_after_volatile: bool = False
     min_prefix_tokens: int | None = None
+    # Gemini: the model the response says answered (`modelVersion`), when it names one. A deprecated id
+    # is served by another model (gemini-2.5-pro by gemini-3.8-flash from 2026-12-01), whose minimum and
+    # read rounding are the ones that apply. None elsewhere, and where the response names none.
+    served_model: str | None = None
+    # Gemini: the request resumes a generation that stopped (`continuationToken`), with its contents
+    # sent again by design: never a retry.
+    continuation: bool = False
 
 
 @dataclass
@@ -273,7 +280,7 @@ def _min_prefix(curr: RequestSnapshot) -> int | None:
         # Together) caches by its own rules, so no minimum is claimed there.
         return OPENAI_MIN_PREFIX if openai_model(curr.model) else None
     if curr.provider == "gemini":
-        return gemini.min_prefix(curr.model)  # (provisional, #170)
+        return gemini.min_prefix(curr.served_model or curr.model)  # (provisional, #170)
     return None
 
 
@@ -408,11 +415,14 @@ READ_GRANULARITY = 128
 GENERATION_TAIL = 16
 
 
-def _read_slack(curr: RequestSnapshot, target: int) -> int:
+def _read_slack(curr: RequestSnapshot, target: int, prev: RequestSnapshot | None = None) -> int:
     if curr.provider == "anthropic":  # exact counts
         return 0
     if curr.provider == "gemini" and not curr.engine:
-        return gemini.read_slack(curr.model, target)  # (provisional, #170)
+        added = curr.prompt_tokens - prev.prompt_tokens if prev is not None and prev.prompt_tokens else None
+        own = gemini.read_slack(curr.served_model or curr.model, target, added, READ_GRANULARITY)  # (provisional, #170)
+        if own is not None:
+            return own
     slack = curr.block_size + GENERATION_TAIL if curr.block_size else READ_GRANULARITY
     return min(slack, target // 8)
 
@@ -425,7 +435,7 @@ def _served_all(prev: RequestSnapshot, curr: RequestSnapshot) -> bool:
     target = _reusable(prev, curr)
     if target <= 0 or curr.cached_tokens <= 0:
         return False
-    slack = _read_slack(curr, target)
+    slack = _read_slack(curr, target, prev)
     return curr.cached_tokens >= target or curr.cached_tokens + slack > target
 
 
@@ -847,6 +857,13 @@ def classify(prev: RequestSnapshot | None, curr: RequestSnapshot,
     if prev.blocks and curr.blocks and \
        [b.raw for b in prev.blocks] == [b.raw for b in curr.blocks] and \
        curr.gap_seconds is not None and curr.gap_seconds < 60:
+        if curr.continuation:
+            # Gemini's continuationToken: the same contents sent again, by the API's own rule, to resume a
+            # generation that stopped. Not a retry; whether a resume reads the cache is not known (#170).
+            return Classification(MissCause.UNKNOWN, None,
+                                  "the request resumes a generation that stopped (continuationToken), which "
+                                  "sends the same contents again by design: not a retry, and whether a resume "
+                                  "reads the cache is not known", secondary, native_reason)
         return Classification(MissCause.RETRY_REPLAY, False,
                               "identical request within the retry window", secondary, native_reason)
 

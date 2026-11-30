@@ -383,6 +383,8 @@ def findings(ledger, since: float | None = None, until: float | None = None,
             "ttl": ttl_advice(ledger, prices=table, **window),
             "unread_writes": unread_writes(ledger, **window),
             "unpriced_models": sorted(unpriced), "approximate_prices": sorted(approximate),
+            # of those, the models today's table has a row for: their rows did not price these requests
+            "unpriced_listed": sorted(m for m in unpriced if table.row_of(m)[1] is not None),
             "no_usage_requests": no_usage, "priced_at_an_earlier_rate": sorted(earlier_rate),
             "bill": bill(ledger, **window),
             "cache_not_reported": not_reported,
@@ -641,9 +643,16 @@ def render(f: dict, command: str = "serve", headline: bool = True) -> str:
 f"{n:,} request{'' if n == 1 else 's'} on {m} (recorded before the table of {since})"
                 for m, n, since in f["priced_at_an_earlier_rate"])
                 + ". Stored costs are kept as computed then.")
-        if f.get("unpriced_models"):
-            lines.append("Not priced: " + ", ".join(f["unpriced_models"])
+        listed = set(f.get("unpriced_listed") or ())  # (a newer findings dict; an older one lists none)
+        missing = [m for m in f.get("unpriced_models") or [] if m not in listed]
+        if missing:
+            lines.append("Not priced: " + ", ".join(missing)
                          + " (not in the price table: `prefixwise prices` shows the table, --prices FILE adds rates).")
+        if listed:
+            lines.append("Not priced: " + ", ".join(m for m in f["unpriced_models"] if m in listed)
+                         + " (in the price table, but its rates did not apply to these requests: a rate that has "
+                         "ended, a service tier or a modality the row does not price, cache writes with no write "
+                         "rate, or a Gemini call recorded in another provider's usage shape).")
         if f.get("no_usage_requests"):
             n = f["no_usage_requests"]
             lines.append(f"No cost for {n:,} request{'' if n == 1 else 's'} whose response{'' if n == 1 else 's'} "
