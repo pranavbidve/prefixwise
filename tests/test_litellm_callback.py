@@ -1214,11 +1214,13 @@ class _Google:
     `default`); `answer`: the modelVersion they name (None: the path's model); `stream_usage`: False for a
     stream that carries none; `hops`: how many answers end with finishReason CONTINUATION first (long decode);
     `grounding`: the groundingMetadata of the answer's candidate (its last chunk's, streamed); `tier`: the
-    x-gemini-service-tier header it answers with."""
+    x-gemini-service-tier header it answers with; `chunker`: the chunks of a stream, from (model, usage); `rid`:
+    False for answers without a responseId."""
 
     def __init__(self):
         self.requests, self.script, self.answer, self.cache_tokens = [], [], None, 0
         self.default, self.stream_usage, self.hops, self.grounding, self.tier = gmeta(8_000), True, 0, None, None
+        self.chunker, self.rid = None, True
         outer = self
 
         class H(BaseHTTPRequestHandler):
@@ -1262,19 +1264,25 @@ class _Google:
                 assert found is not None, path
                 model = found["model"] if outer.answer is None else outer.answer
                 meta = outer.script.pop(0) if outer.script else outer.default
-                if outer.hops:  # an answer cut off where it can be continued
-                    outer.hops -= 1
-                    out = g_reply(model, meta, text="Part one. ", finish="CONTINUATION")
-                    out["candidates"][0]["continuationToken"] = "continue-1"
-                    return self.send(out)
+                hop = outer.hops > 0  # an answer cut off where it can be continued
+                outer.hops -= hop
                 if not found["stream"]:
-                    out = g_reply(model, meta)
+                    out = g_reply(model, meta, text="Part one. " if hop else "Yes, take an umbrella.",
+                                  finish="CONTINUATION" if hop else "STOP")
+                    if hop:
+                        out["candidates"][0]["continuationToken"] = "continue-1"
                     if outer.grounding:
                         out["candidates"][0]["groundingMetadata"] = outer.grounding
+                    if not outer.rid:
+                        out.pop("responseId")
                     return self.send(out)
-                events = g_chunks(model, meta)
-                if outer.grounding:
+                events = (outer.chunker or g_chunks)(model, meta)
+                if hop:
+                    events[-1]["candidates"][0].update(finishReason="CONTINUATION", continuationToken="continue-1")
+                if outer.grounding and outer.chunker is None:
                     events[-1]["candidates"][0]["groundingMetadata"] = outer.grounding
+                for e in events if not outer.rid else ():
+                    e.pop("responseId", None)
                 if not outer.stream_usage:
                     for e in events:
                         e.pop("usageMetadata")
@@ -1322,7 +1330,7 @@ def recorded(cb, monkeypatch):
         return record(provider, body, response, **kw)
 
     monkeypatch.setattr(cb.recorder, "record", keep)
-    cb._warned_gemini = False
+    cb._warned_gemini = set()
     return seen
 
 
@@ -1429,18 +1437,90 @@ def test_a_gemini_stream_is_recorded_with_googles_usage(google, cb, recorded, as
     assert _released(cb)
 
 
-@pytest.mark.parametrize("stream", [False, True])
-def test_a_search_grounded_answer_keeps_its_tools_prompt_apart(google, cb, recorded, stream):
-    """Grounded with Google Search, LiteLLM leaves toolUsePromptTokenCount out of prompt_tokens (Google bills the
-    search apart); otherwise it adds it. Either way the prompt recorded is promptTokenCount."""
-    google.grounding = {"webSearchQueries": ["weather in paris"],
-                        "groundingChunks": [{"web": {"uri": "https://example.com"}}]}
+SEARCH = {"webSearchQueries": ["weather in paris"], "groundingChunks": [{"web": {"uri": "https://example.com"}}]}
+MAPS = {"groundingChunks": [{"maps": {"uri": "https://maps.google.com/?cid=1", "title": "Cafe"}}]}
+SEARCH_TOOL = [{"googleSearch": {}}]
+
+
+@pytest.mark.parametrize("grounding", ["search", "maps"])
+def test_a_grounded_answer_not_streamed_keeps_its_tools_prompt_apart(google, cb, recorded, grounding):
+    """Grounded with Google Search or Maps, LiteLLM leaves toolUsePromptTokenCount out of prompt_tokens (Google bills
+    the grounding apart); otherwise it adds it. A call not streamed is recorded from Google's own response."""
+    google.grounding = SEARCH if grounding == "search" else MAPS
     meta = gmeta(9_000, cached=8_192, out=55, tool_use=300)
     google.script = [meta]
-    gcall(google, f"gemini/{GEMINI}", gconv(1), stream=stream, litellm_session_id=f"g-grounded{stream}")
+    r = gcall(google, f"gemini/{GEMINI}", gconv(1), tools=SEARCH_TOOL, litellm_session_id=f"g-grounded-{grounding}")
+    assert r.usage.prompt_tokens == 9_000  # LiteLLM's own count leaves the tools' prompt out
+    [row] = grows(cb, 1)
+    assert row[5:8] == (9_000, 8_192, 55)
+    assert recorded[0][2]["usageMetadata"] == meta
+
+
+def _layout(*chunks, meta_only_last=False, grounding=None):
+    """A stream's chunks: (usage, grounding, finishReason) per chunk; with `meta_only_last`, one more chunk with
+    the usage and a candidate that carries only its groundingMetadata (no content, no finishReason)."""
+    def make(model, meta):
+        out = []
+        for i, (with_usage, grounded, finish) in enumerate(chunks):
+            c = g_reply(model, dict(meta), text=f"Part {i}. ", finish="STOP" if finish else None)
+            if not with_usage:
+                c.pop("usageMetadata")
+            if grounded:
+                c["candidates"][0]["groundingMetadata"] = grounding or SEARCH
+            out.append(c)
+        if meta_only_last:
+            out.append({"candidates": [{"index": 0, "groundingMetadata": SEARCH}], "usageMetadata": dict(meta),
+                        "modelVersion": model, "responseId": "mR8vafqLBdW5nvgP2Ka1oAo"})
+        return out
+    return make
+
+
+LAYOUTS = {  # each a layout seen to make LiteLLM's prompt_tokens 9,000, 9,300 or 8,700 for the same usage
+    "grounded_last": _layout((True, False, False), (True, True, True)),  # LiteLLM leaves the 300 out
+    "grounded_first": _layout((True, True, False), (True, False, True)),  # adds them
+    "grounded_mid_then_usage": _layout((False, False, False), (True, True, True), (True, False, False)),  # adds
+    "metadata_only_last": _layout((True, False, True), meta_only_last=True),  # leaves out, counts no grounding
+    "maps_grounded_first": _layout((True, True, False), (True, False, True), grounding=MAPS),  # adds
+}
+
+
+@pytest.mark.parametrize("layout", list(LAYOUTS))
+def test_a_stream_that_may_be_grounded_with_a_tools_prompt_is_not_recorded(google, cb, recorded, capsys, layout):
+    """LiteLLM adds toolUsePromptTokenCount to a stream's prompt_tokens or not chunk by chunk, from each chunk's own
+    candidates, and nothing in the stream it assembles says which: its prompt is not known, so it is not recorded.
+    The same streams with no tools' prompt are exact, and recorded."""
+    google.chunker = LAYOUTS[layout]
+    google.script = [gmeta(9_000, cached=8_192, out=55, tool_use=300), gmeta(9_000, cached=8_192, out=55)]
+    gcall(google, f"gemini/{GEMINI}", gconv(1), stream=True, tools=SEARCH_TOOL, litellm_session_id=f"g-{layout}")
+    gcall(google, f"gemini/{GEMINI}", gconv(1), stream=True, tools=SEARCH_TOOL, litellm_session_id=f"g-{layout}-0")
+    assert any(t == {"googleSearch": {}} for t in google.sent()[0]["tools"])  # the tool LiteLLM sent
+    [row] = grows(cb, 1)
+    time.sleep(0.5)
+    assert len(grows(cb, 2, timeout=0.5)) == 1 and row[3] == f"g-{layout}-0"
+    assert row[5:8] == (9_000, 8_192, 55)
+    assert capsys.readouterr().err.count("may have been grounded") == 1
+
+
+def test_a_stream_with_a_tools_prompt_and_no_tool_that_can_ground_is_recorded(google, cb, recorded):
+    """Function declarations, code execution and URL context do not ground with Search or Maps: LiteLLM always adds
+    the tools' prompt, and it is taken back out exactly."""
+    tools = [{"type": "function", "function": {"name": "read", "parameters": {"type": "object", "properties": {}}}}]
+    meta = gmeta(9_000, cached=8_192, out=55, tool_use=300)
+    google.script = [meta]
+    gcall(google, f"gemini/{GEMINI}", gconv(1), stream=True, tools=tools, litellm_session_id="g-fn")
     [row] = grows(cb, 1)
     assert row[5:8] == (9_000, 8_192, 55)
     assert {k: recorded[0][2]["usageMetadata"].get(k) for k in COUNTS} == {k: meta.get(k) for k in COUNTS}
+
+
+@pytest.mark.parametrize("stream", [False, True])
+def test_a_response_without_googles_id_records_none(google, cb, recorded, stream):
+    """Without a responseId, LiteLLM makes up an id of its own (chatcmpl-...): it is not Google's."""
+    google.rid = False
+    gcall(google, f"gemini/{GEMINI}", gconv(1), stream=stream, litellm_session_id=f"g-noid{stream}")
+    grows(cb, 1)
+    response = recorded[0][2]
+    assert "responseId" not in response and response["usageMetadata"]["promptTokenCount"] == 8_000
 
 
 def test_a_gemini_call_is_priced_as_the_model_that_answered(google, cb, recorded):
@@ -1530,15 +1610,18 @@ def test_gemma_sent_natively_is_judged_by_geminis_rules(google, cb):
         assert all("does not cache implicitly" in e for (e,) in c.execute("SELECT evidence FROM entries"))
 
 
-def test_a_gemini_answer_litellm_continued_over_several_requests_is_not_recorded(google, cb, recorded, capsys):
+@pytest.mark.parametrize("stream", [False, True])
+def test_a_gemini_answer_litellm_continued_over_several_requests_is_not_recorded(google, cb, recorded, capsys, stream):
     """LiteLLM's long decode: an answer Google ends with finishReason CONTINUATION is continued with its
     continuationToken, and LiteLLM reports the requests' usage summed. That is no one request's: not recorded."""
     google.hops = 1
     google.script = [gmeta(8_000, out=100), gmeta(8_000, out=40)]
-    r = gcall(google, f"gemini/{GEMINI}", gconv(1), max_tokens=500, litellm_session_id="g-hops")
+    r = gcall(google, f"gemini/{GEMINI}", gconv(1), stream=stream, max_tokens=500, litellm_session_id=f"g-hops{stream}")
     if len(google.sent()) == 1:
         pytest.skip("this LiteLLM does not continue Gemini answers")
-    assert r.usage.prompt_tokens == 16_000  # summed
+    assert google.sent()[1]["continuationToken"] == "continue-1"
+    if not stream:
+        assert r.usage.prompt_tokens == 16_000  # summed
     time.sleep(0.5)
     assert grows(cb, 1, timeout=0.5) == [] and recorded == []
     assert "several requests" in capsys.readouterr().err
@@ -1641,7 +1724,8 @@ def _litellm_usage(meta, candidates=None, created=0):
     return usage.model_dump()
 
 
-@pytest.mark.parametrize("case", ["plain", "cached", "thoughts_and_tools", "grounded", "audio", "created"])
+@pytest.mark.parametrize("case", ["plain", "cached", "zero_read", "thoughts_and_tools", "grounded", "maps", "audio",
+                                  "image", "created"])
 def test_googles_usage_is_rebuilt_exactly_from_litellms(case):
     from prefixwise.litellm_callback import _gemini_usage
     from prefixwise.pricing import breakdown
@@ -1650,10 +1734,18 @@ def test_googles_usage_is_rebuilt_exactly_from_litellms(case):
         meta = gmeta(8_000, cached=6_000)
     elif case == "thoughts_and_tools":
         meta = gmeta(8_000, cached=4_096, out=55, thoughts=20, tool_use=300)
-    elif case == "grounded":  # Search grounding: LiteLLM leaves the tools' prompt out of prompt_tokens
+    elif case == "zero_read":  # a read of 0 Google states (it usually leaves a zero out): kept as stated
+        meta = gmeta(8_000)
+        meta["cachedContentTokenCount"] = 0
+    elif case in ("grounded", "maps"):  # Search or Maps grounding: LiteLLM leaves the tools' prompt out
         meta = gmeta(8_000, tool_use=300)
         candidates = [{"content": {"role": "model", "parts": []}, "finishReason": "STOP",
-                       "groundingMetadata": {"webSearchQueries": ["weather paris"]}}]
+                       "groundingMetadata": SEARCH if case == "grounded" else MAPS}]
+    elif case == "image":
+        meta = gmeta(8_000, cached=2_000)
+        meta["promptTokensDetails"] = [{"modality": "TEXT", "tokenCount": 6_000},
+                                       {"modality": "IMAGE", "tokenCount": 2_000}]
+        meta["cacheTokensDetails"] = [{"modality": "IMAGE", "tokenCount": 2_000}]
     elif case == "audio":
         meta = gmeta(8_000, cached=2_000)
         meta["promptTokensDetails"] = [{"modality": "TEXT", "tokenCount": 7_000},
@@ -1668,10 +1760,35 @@ def test_googles_usage_is_rebuilt_exactly_from_litellms(case):
     if case == "audio":  # what prices an audio prompt apart: the audio counts, as Google sent them
         assert rebuilt["promptTokensDetails"] == [{"modality": "AUDIO", "tokenCount": 1_000}]
         assert rebuilt["cacheTokensDetails"] == [{"modality": "AUDIO", "tokenCount": 500}]
+    if case == "image":
+        assert rebuilt["promptTokensDetails"] == rebuilt["cacheTokensDetails"] == [{"modality": "IMAGE",
+                                                                                   "tokenCount": 2_000}]
+    if case == "zero_read":
+        assert rebuilt["cachedContentTokenCount"] == 0
+    if case == "maps":
+        assert _litellm_usage(meta, candidates)["prompt_tokens_details"]["google_maps_grounding_requests"] == 1
+
+
+def test_where_googles_total_leaves_the_thoughts_out_the_rebuilt_output_is_the_candidates():
+    """Google documents totalTokenCount as prompt + candidates + tool-use prompt + thoughts. A response whose total
+    leaves the thoughts out is read by LiteLLM as candidates that include them (is_candidate_token_count_inclusive),
+    so a stream's output is then Google's candidatesTokenCount alone, where the proxy and a call not streamed
+    count candidates plus thoughts as documented. Which one Google bills there is not known: pinned, not judged."""
+    from prefixwise.litellm_callback import _gemini_usage
+    from prefixwise.pricing import breakdown
+    meta = gmeta(8_000, out=540, thoughts=500)
+    meta["totalTokenCount"] = 8_000 + 540  # the thoughts left out of the total
+    rebuilt = _gemini_usage(_litellm_usage(meta))
+    assert (rebuilt["candidatesTokenCount"], rebuilt["thoughtsTokenCount"]) == (40, 500)
+    assert breakdown("gemini", rebuilt).output == 540 and breakdown("gemini", meta).output == 1_040
 
 
 def test_usage_without_googles_details_is_not_googles():
     from prefixwise.litellm_callback import _gemini_usage
+    # details present but no prompt left once LiteLLM's additions are taken out: no usage of Google's
+    assert _gemini_usage({"prompt_tokens": 0, "completion_tokens": 3, "prompt_tokens_details": {"text_tokens": 0}}) is None
+    assert _gemini_usage({"prompt_tokens": 6_000, "completion_tokens": 3, "cache_creation_input_tokens": 6_000,
+                          "prompt_tokens_details": {"cache_creation_tokens": 6_000}}) is None
     assert _gemini_usage({"prompt_tokens": 1_217, "completion_tokens": 3, "total_tokens": 1_220,
                           "prompt_tokens_details": None}) is None  # LiteLLM 1.111's estimate
     assert _gemini_usage({"prompt_tokens": 0, "completion_tokens": 0, "prompt_tokens_details": None}) is None
@@ -1777,8 +1894,51 @@ def test_googles_own_response_is_used_only_when_it_is_this_calls():
     c.log_success_event(_gkw(call="b", original=raw), _GeminiResponse(GUSAGE, id="r-other"), None, None)
     c.log_success_event(_gkw(call="c", original="not json"),
                         _GeminiResponse(GUSAGE, hidden={"provider_response_model": GEMINI}), None, None)
-    own, other, unread = (response for _, _, response, _ in spy.calls)
+    anonymous = json.dumps({"usageMetadata": meta, "modelVersion": "gemini-4-neon-001"})
+    c.log_success_event(_gkw(call="d", original=anonymous), _GeminiResponse(GUSAGE, id="chatcmpl-x"), None, None)
+    own, other, unread, without_id = (response for _, _, response, _ in spy.calls)
+    assert without_id == {"usageMetadata": meta, "modelVersion": "gemini-4-neon-001"}  # Google's, with no id to match
     assert own == {"usageMetadata": meta, "modelVersion": "gemini-4-neon-001", "responseId": "r-google",
                    "candidates": [{"finishReason": "STOP"}]}  # never the text
     assert other["usageMetadata"]["promptTokenCount"] == 8_000 and "promptTokensDetails" not in other["usageMetadata"]
     assert "modelVersion" not in unread
+
+
+@pytest.mark.parametrize("stream", [False, True])
+@pytest.mark.parametrize("provider,model,recorded_as", [
+    ("gemini", "gemini-2.5-flash", None), ("vertex_ai", "gemini-2.5-flash", None), ("vertex_ai_beta", "gemma-3-27b-it", None),
+    ("vertex_ai", "claude-sonnet-4-5@20250929", "anthropic"),  # not Gemini: as before
+])
+def test_a_gemini_call_whose_body_litellm_passed_on_to_no_one_is_not_recorded(capsys, stream, provider, model,
+                                                                             recorded_as):
+    """With no body sent in hand, a Gemini call is not judged by another format's rules (LiteLLM's usage for it
+    carries cache_creation_input_tokens, which reads as Claude's)."""
+    spy = _Spy()
+    c = PrefixwiseCallback(recorder=spy)
+    usage = {**GUSAGE, "cache_read_input_tokens": None, "cache_creation_input_tokens": None}
+    c.log_success_event(_gkw(stream=stream, provider=provider, model=model, additional_args={}),
+                        _GeminiResponse(usage, model=model), None, None)
+    assert [p for p, *_ in spy.calls] == ([recorded_as] if recorded_as else [])
+    if not recorded_as:
+        assert "no request body for a Gemini call" in capsys.readouterr().err
+
+
+def test_a_stream_whose_usage_counts_grounding_and_a_tools_prompt_is_not_recorded_whatever_its_tools():
+    spy = _Spy()
+    c = PrefixwiseCallback(recorder=spy)
+    grounded = {**GUSAGE, "prompt_tokens_details": {**GUSAGE["prompt_tokens_details"], "tool_use_tokens": 300,
+                                                    "web_search_requests": 1}}
+    c.log_success_event(_gkw(stream=True), _GeminiResponse(grounded), None, None)  # (a body with no tools)
+    plain = {**GUSAGE, "prompt_tokens_details": {**GUSAGE["prompt_tokens_details"], "web_search_requests": 1}}
+    c.log_success_event(_gkw(call="b", stream=True), _GeminiResponse(plain), None, None)  # no tools' prompt: exact
+    assert [r["usageMetadata"]["promptTokenCount"] for _, _, r, _ in spy.calls] == [8_000]
+
+
+def test_each_reason_a_gemini_call_goes_unrecorded_is_warned_of_once(capsys):
+    c = PrefixwiseCallback(recorder=_Spy())
+    hop = {**GUSAGE, "prompt_tokens_details": {**GUSAGE["prompt_tokens_details"], "initial_prompt_tokens": 8_000}}
+    for call in ("a", "b"):
+        c.log_success_event(_gkw(call=call), _GeminiResponse(hop), None, None)
+        c.log_success_event(_gkw(call=call + "2", additional_args={}), _GeminiResponse(GUSAGE), None, None)
+    err = capsys.readouterr().err
+    assert err.count("several requests") == 1 and err.count("no request body") == 1

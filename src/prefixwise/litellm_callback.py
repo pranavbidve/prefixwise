@@ -58,7 +58,10 @@ nowhere else; an api_base whose path names none is priced at the global rate), w
 A call that was not streamed has Google's own response in LiteLLM's log (`original_response`); a stream's
 usageMetadata is rebuilt from LiteLLM's usage (`_gemini_usage`). A stream without Google's usage is not
 recorded (LiteLLM 1.108 leaves its counts at 0, 1.111 puts its own estimate there), nor is an answer
-LiteLLM continued over several requests (long decode), whose usage it sums. With cache_control, LiteLLM
+LiteLLM continued over several requests (long decode), whose usage it sums, nor a stream that reports a tools'
+prompt and may have been grounded with Search or Maps (`_may_be_grounded`: LiteLLM adds that prompt to its count
+chunk by chunk, and the assembled stream does not say whether it did), nor a Gemini call whose body LiteLLM
+passed on to no callback. With cache_control, LiteLLM
 first creates an explicit cache (cachedContents, logged before the call but never as a success, so never a
 row) and sends cachedContent: that request is recorded, and the cache's tokens LiteLLM adds to its
 prompt_tokens are not. Claude on Vertex AI, Vertex AI's partner models and Gemini through an
@@ -78,7 +81,7 @@ import urllib.parse
 from collections import OrderedDict
 
 from .converse import _anthropic_from_converse, _converse_blocks, _is_anthropic_body, _marked  # noqa: F401
-from .gemini import field as gemini_field, is_gemini_body
+from .gemini import base_model as gemini_base_model, field as gemini_field, is_gemini_body
 from .otel import provider_name
 from .sdk import Recorder
 
@@ -117,6 +120,15 @@ _RECORDED_CALLS = (None, "completion", "acompletion") + _MESSAGES_CALLS
 _GEMINI_URL = re.compile(r"/models/(?P<model>[^/:]+):(?:generateContent|streamGenerateContent)$")
 _VERTEX_URL = re.compile(r"/projects/[^/]+/locations/(?P<location>[^/]+)/publishers/google/models/[^/:]+:"
                          r"(?:generateContent|streamGenerateContent)$")
+# The LiteLLM providers that send Google's models in Gemini's own format.
+_GEMINI_PROVIDERS = ("gemini", "vertex_ai", "vertex_ai_beta")
+# Gemini's tools that cannot ground an answer with Google Search or Maps, the grounding LiteLLM leaves the tools'
+# prompt out of prompt_tokens for (webSearchQueries or a maps groundingChunk: grounding_requests.py, both
+# versions). LiteLLM's own comment there says URL context's groundingMetadata carries no webSearchQueries. Any
+# other tool (googleSearch, googleSearchRetrieval, googleMaps, enterpriseWebSearch, retrieval, fileSearch, one
+# added later) is taken to be able to.
+_UNGROUNDED_TOOLS = frozenset(("functionDeclarations", "function_declarations", "codeExecution", "code_execution",
+                               "urlContext", "url_context"))
 
 
 def _dump(obj) -> dict:
@@ -214,10 +226,15 @@ def _gemini_usage(usage: dict) -> dict | None:
       and audio_tokens and image_tokens the promptTokensDetails counts as Google sent them (LiteLLM changes the
       text and video ones), which are kept;
     - completion_tokens is candidatesTokenCount plus thoughtsTokenCount (reasoning_tokens), so the candidates
-      are what is left once the thoughts are taken out. (Where Google's totalTokenCount is the prompt, the
-      tool-use prompt and the candidates alone, LiteLLM takes the candidates to include the thoughts and does
-      not add them: the candidates rebuilt here are then Google's less the thoughts, and the output priced is
-      Google's candidatesTokenCount, where the proxy, reading the response itself, adds the thoughts to it.)
+      are what is left once the thoughts are taken out. One case reads differently: Google documents
+      totalTokenCount as the sum of the prompt, the candidates, the tool-use prompt and the thoughts, and where
+      a response's total leaves the thoughts out, LiteLLM takes the candidates to include them and does not add
+      them (is_candidate_token_count_inclusive). The output rebuilt here is then Google's candidatesTokenCount
+      alone, while the proxy and a call not streamed, which read Google's own fields, count candidates plus
+      thoughts as documented. Which of the two Google bills in that case is not known.
+
+    A tools' prompt reported with Search or Maps grounding cannot be undone from the stream: see
+    `_may_be_grounded`, which the caller checks first.
 
     None when the usage is not Google's: with none in the stream, LiteLLM's usage has no prompt-token details
     (1.108 leaves the counts at 0, 1.111 puts its own tokenizer's estimate there)."""
@@ -251,6 +268,20 @@ def _gemini_usage(usage: dict) -> dict | None:
         if kept:
             meta[name] = kept
     return meta
+
+
+def _may_be_grounded(sent: dict, details: dict) -> bool:
+    """Could LiteLLM have taken some chunk of this answer as grounded with Google Search or Maps? Then whether
+    its prompt_tokens includes toolUsePromptTokenCount is not known: LiteLLM decides it chunk by chunk, from
+    each chunk's own candidates, while the stream it assembles takes prompt_tokens from the last chunk with
+    usage and the grounding counts from any chunk (a candidate with neither content nor a finishReason sets
+    none). Nothing else in the assembled stream says which, in 1.108 or 1.111. True when the counts say it was
+    grounded, or when the request offered a tool that can ground (anything but `_UNGROUNDED_TOOLS`)."""
+    if details.get("web_search_requests") or details.get("google_maps_grounding_requests"):
+        return True
+    tools = gemini_field(sent, "tools")
+    return any(not isinstance(tool, dict) or set(tool) - _UNGROUNDED_TOOLS
+               for tool in (tools if isinstance(tools, list) else []))
 
 
 def _eval_labels(kwargs) -> dict:
@@ -586,7 +617,7 @@ class PrefixwiseCallback(_Base):
         self._warned = False
         self._warned_redacted = False
         self._warned_stream_usage = False
-        self._warned_gemini = False
+        self._warned_gemini: set = set()  # the reasons a Gemini call went unrecorded, each warned of once
         self._stream_bodies: OrderedDict = OrderedDict()  # call id -> the body logged before a stream
         # conversation -> OrderedDict(call id -> when it became due, or None), in send order
         self._turns: dict = {}
@@ -733,6 +764,12 @@ class PrefixwiseCallback(_Base):
                 # rules, from the body sent and Google's usage. Never another format's rules.
                 self._record_gemini(kwargs, response_obj, response, usage, sent, model, provider, common)
                 return
+            if (not sent and provider in _GEMINI_PROVIDERS
+                    and gemini_base_model(model).startswith(("gemini-", "gemma-"))):
+                # A Gemini call whose body LiteLLM passed on to no callback: never judged by another format's rules
+                # (LiteLLM's usage for it would read as Claude's, since it carries cache_creation_input_tokens).
+                self._gemini_not_recorded("no body", "LiteLLM passed on no request body for a Gemini call")
+                return
             returned = str(response.get("model") or model)
             if "prompt_tokens" not in usage and "input_tokens" in usage:  # Anthropic's own shape
                 usage = dict(usage, prompt_tokens=_int(usage.get("input_tokens"))
@@ -857,12 +894,13 @@ class PrefixwiseCallback(_Base):
         (`provider_response_model`; the assembled stream names the model asked for) and the response's id
         from the one it read in the stream (`received_model_id`). A stream whose usage is not Google's is not
         recorded, and neither is a call LiteLLM continued over several requests (its long-decode hops), whose
-        usage is the sum of them all."""
+        usage is the sum of them all, nor a stream that reports a tools' prompt and may have been grounded
+        (`_may_be_grounded`), whose prompt count cannot be told."""
         hidden = _as_dict(getattr(response_obj, "_hidden_params", None))
         details = _as_dict(usage.get("prompt_tokens_details"))
         if details.get("initial_prompt_tokens") is not None:
-            self._gemini_not_recorded("LiteLLM continued a Gemini answer over several requests (long decode), "
-                                      "and reports their usage summed")
+            self._gemini_not_recorded("long decode", "LiteLLM continued a Gemini answer over several requests "
+                                      "(long decode), and reports their usage summed")
             return
         streamed = bool(kwargs.get("stream"))
         raw = None if streamed else _gemini_raw(kwargs, response)
@@ -874,15 +912,22 @@ class PrefixwiseCallback(_Base):
                 payload["candidates"] = [{k: gemini_field(c, k) for k in ("index", "finishReason")
                                           if gemini_field(c, k) is not None} for c in candidates if isinstance(c, dict)]
         else:
+            if _int(details.get("tool_use_tokens")) and _may_be_grounded(sent, details):
+                self._gemini_not_recorded("grounded", "a LiteLLM Gemini stream that may have been grounded with "
+                                          "Google Search or Maps reported a tools' prompt, which LiteLLM adds to "
+                                          "its prompt count or not chunk by chunk, so the prompt is not known")
+                return
             meta = _gemini_usage(usage)
             if meta is None:
-                self._gemini_not_recorded("a LiteLLM Gemini call came back without Google's usage (LiteLLM's own "
-                                          "count stands in)")
+                self._gemini_not_recorded("no usage", "a LiteLLM Gemini call came back without Google's usage "
+                                          "(LiteLLM's own count stands in)")
                 return
             payload = {"usageMetadata": meta}
             served, rid = hidden.get("provider_response_model"), hidden.get("received_model_id")
             if not streamed and served == model:
                 served = None  # LiteLLM names the model asked for when the response names none
+            if isinstance(rid, str) and rid.startswith("chatcmpl-"):
+                rid = None  # LiteLLM's own id, made up when Google's response carries none
         if served:
             payload["modelVersion"] = str(served)
         if rid:
@@ -898,9 +943,9 @@ class PrefixwiseCallback(_Base):
         self.recorder.record("gemini", {**sent, "model": model}, payload, api="generate_content", stream=streamed,
                              vertex_location=location, **common)
 
-    def _gemini_not_recorded(self, why: str) -> None:
-        if not self._warned_gemini:
-            self._warned_gemini = True
+    def _gemini_not_recorded(self, reason: str, why: str) -> None:
+        if reason not in self._warned_gemini:
+            self._warned_gemini.add(reason)
             print(f"prefixwise: {why}; such calls are not recorded", file=sys.stderr)
 
     @staticmethod
