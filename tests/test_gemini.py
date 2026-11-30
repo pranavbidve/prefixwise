@@ -115,7 +115,7 @@ _ids = itertools.count()
 
 
 class Run:
-    """A collector fed Gemini turns, as an edge will feed it (later steps of #173)."""
+    """A collector fed Gemini turns, as an edge feeds it (the proxy and the LiteLLM callback, #173 steps 2 and 3)."""
 
     def __init__(self, prices=T):
         self.c = Collector(Ledger(), prices)

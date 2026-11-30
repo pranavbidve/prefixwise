@@ -4,13 +4,13 @@ build-backend = "hatchling.build"
 
 [project]
 name = "prefixwise"
-version = "0.12.9"
-description = "Name why your LLM prompt cache missed, price the miss, and measure tokens per successful task. A local proxy and CLI for OpenAI, Anthropic, vLLM, SGLang and LMCache."
+version = "0.13.0"
+description = "Name why your LLM prompt cache missed, price the miss, and measure tokens per successful task. A local proxy and CLI for OpenAI, Anthropic, Gemini, vLLM, SGLang and LMCache."
 dynamic = ["readme"]  # README.md with its relative links made absolute for PyPI (below)
 requires-python = ">=3.10"
 license = "MIT"
 authors = [{name = "Teja Chavali"}]
-keywords = ["llm", "prompt-caching", "kv-cache", "agents", "token-efficiency", "openai", "anthropic", "vllm", "sglang", "lmcache", "proxy"]
+keywords = ["llm", "prompt-caching", "kv-cache", "agents", "token-efficiency", "openai", "anthropic", "gemini", "vllm", "sglang", "lmcache", "proxy"]
 classifiers = [
     "Development Status :: 3 - Alpha",
     "Environment :: Console",

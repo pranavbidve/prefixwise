@@ -186,7 +186,7 @@ FAIL: 2 findings in 1 scenario, 2 eligible of 3 requests (mock usage: token coun
 The costly regressions are code changes that pass every functional test: a tool list built from a set (its order drifts), a timestamp added to the system prompt, a `cache_control` marker moved or dropped, an earlier tool result re-rendered. `prefixwise check` runs your agent's scenarios against a local mock provider (no API calls, nothing leaves the machine), compares each turn with its conversation's previous turn exactly as in production, and fails on `tool_reserialize`, `volatile_system`, `breakpoint_misplaced` and `tool_result_mutation` (`--strict` adds `history_edit`, `system_edit`, `param_rendered`; `--fail-on` names any set). The mock answers a turn that offers tools with a tool call (placeholder arguments the agent must accept; `tool_choice` honoured; never two in a row, so no loop), so an agent's loop runs a second turn, the one the gate judges; it holds each conversation's first response for a second so a per-second timestamp changes between turns, and warns about a date or time it sees in a system prompt that did not change within the run. Under pytest, each test's node id is the scenario name (a bundled plugin), so a finding reads `scenario=tests/test_agent.py::test_refactor`, and `--allow FILE` passes known findings by (scenario, cause, first changed block) while you fix them. With a baseline from production (`prefixwise export --baseline`, read from `.prefixwise-baseline.json`), each finding gets a monthly projection, labelled as the estimate it is; without one, tokens. `--bodies FILE...` judges saved request bodies instead (`prefixwise explain`'s format). As a GitHub Action:
 
 ```yaml
-- uses: tejachavali/prefixwise@v0.12
+- uses: tejachavali/prefixwise@v0.13
   with:
     command: pytest tests/agent_scenarios
 ```
@@ -634,7 +634,7 @@ The flowcharts are drawn by code: when the request flow or the classifier's orde
 
 ```bash
 pip install -e ".[dev]"
-python -m pytest tests -q                              # about 3,400 tests, 5 min
+python -m pytest tests -q                              # about 3,700 tests, 7 min
 python experiments/e1_open/e1_open.py --mock           # harness smoke test
 ```
 

@@ -6,7 +6,7 @@
 
 **Your agent resends its whole conversation every turn, and one changed byte near the top means the provider charges full price for everything after it. Prefixwise tells you which block changed, what it cost, and fixes the common causes for you.**
 
-Prompt caching: a provider keeps the start of a prompt it has just seen, and charges about a tenth of the input price to read it again, as long as that start is byte-for-byte the same. Prefixwise is for multi-turn agents on the Anthropic and OpenAI APIs, vLLM and SGLang. A single-shot call has nothing to reuse and nothing for it to find.
+Prompt caching: a provider keeps the start of a prompt it has just seen, and charges about a tenth of the input price to read it again, as long as that start is byte-for-byte the same. Prefixwise is for multi-turn agents on the Anthropic, OpenAI and Gemini APIs, vLLM and SGLang. A single-shot call has nothing to reuse and nothing for it to find.
 
 Providers and engines report *how many* tokens missed the prompt cache, not *why*. Prefixwise sits between your agent and the model and does four things:
 
@@ -151,7 +151,7 @@ The command is whatever runs your agent; it gets the mock's address in `ANTHROPI
 The costly regressions pass every functional test: a tool list built from a set, a timestamp added to the system prompt, a marker moved. `prefixwise check` runs your agent's scenarios against a local mock provider, with no API calls, and fails on four: tools in a changed order, a volatile system prompt, a misplaced marker, a mutated tool result. As a GitHub Action:
 
 ```yaml
-- uses: tejachavali/prefixwise@v0.12
+- uses: tejachavali/prefixwise@v0.13
   with:
     command: pytest tests/agent_scenarios
 ```

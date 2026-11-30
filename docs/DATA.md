@@ -45,7 +45,7 @@ Added (observed today, previously dropped):
 | field | why |
 |---|---|
 | `status`, `error` | failed requests are rows too: error rates, unbiased denominators |
-| `api`, `stream` | chat / responses / messages; streamed or not |
+| `api`, `stream` | chat / responses / messages / generate_content (Gemini); streamed or not |
 | `uncached_tokens`, `cache_write_tokens` | the token breakdown behind cost and hit rate |
 | `latency_ms`, `overhead_ms` | upstream time; Prefixwise's own processing time |
 | `gap_seconds` | idle time: from the end of the turn this request was compared with to this request being sent. A stated TTL is compared with the entry's age instead (`cache_age_seconds`) |
