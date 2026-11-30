@@ -259,6 +259,20 @@ def test_quick_plan_matches_the_readme():
     assert probe.IDLE_GAPS == {"quick": (60,), "full": (60, 180, 300, 600, 1200)}
     assert "1, 3, 5, 10 and 20 minutes" in readme
 
+    # The cost table's rows for the default models are the probe's own totals.
+    for mode in ("quick", "full"):
+        row = re.search(rf"^\| `{mode}`, the (\w+) default models \| (\d+) \| ~([\d,]+)k \| \$([\d.]+) \|", readme, re.M)
+        assert row, mode
+        per, n, _ = probe.plan(mode, list(probe.DEFAULT_MODELS))
+        assert row[1] == {2: "two", 3: "three", 4: "four"}[len(probe.DEFAULT_MODELS)]
+        assert int(row[2]) == n, mode
+        tokens = sum(e["prompt_tokens"] for m in per.values() for e in m.values())
+        assert abs(int(row[3].replace(",", "")) * 1000 - tokens) < 1000, mode
+        usd = sum(sum(e["prompt_tokens"] for e in m.values()) / 1e6 * probe.PRICES[name][0]
+                  + sum(e["billed"] for e in m.values()) * probe.MAX_OUTPUT / 1e6 * probe.PRICES[name][2]
+                  for name, m in per.items())
+        assert abs(float(row[4]) - usd) < 0.006, mode
+
 
 def test_block_guess():
     assert probe.block_guess([(4075, 6840), (4072, 7564), (8170, 10000)]).endswith("blocks of about 4096 tokens")

@@ -40,12 +40,12 @@ If only a free key is available, add `--pause 6` and expect retries. The free ti
    ```
    !python experiments/gemini/probe.py --quick
    ```
-5. Run the quick run, about 10 minutes:
+5. Run the quick run, about 13 minutes:
    ```
    !python experiments/gemini/probe.py --quick --yes
    ```
    It ends by printing the summary. If every experiment says `ok` (or `partial`), do the full run.
-6. Run the full run, about 50 minutes. It is the same, with idle gaps of 1, 3, 5, 10 and 20 minutes. Keep the
+6. Run the full run, about 52 minutes. It is the same, with idle gaps of 1, 3, 5, 10 and 20 minutes. Keep the
    tab open.
    ```
    !python experiments/gemini/probe.py --full --yes
@@ -67,10 +67,14 @@ experiment, so it keeps everything measured up to that point.
 
 | Run | Requests | Prompt tokens (est.) | Upper bound, all uncached | Likely, with reads at the cached price | Time |
 |---|---|---|---|---|---|
-| quick, two default models | 98 | ~647k | $0.36 | about $0.21 | about 10 min |
-| full, two default models | 106 | ~716k | $0.40 | about $0.21 | about 50 min |
-| quick, adding `gemini-4-hydrogen` | +49 | +324k | +$0.51 | about +$0.28 | +5 min |
+| `quick`, the three default models | 147 | ~971k | $0.86 | about $0.49 | about 13 min |
+| `full`, the three default models | 159 | ~1,074k | $0.96 | about $0.50 | about 52 min |
 | quick, adding `gemini-4-argon` | +49 | +324k | +$1.35 | about +$0.74 | +5 min |
+
+Per model, a quick run is 49 requests and ~324k prompt tokens, and a full run 53 and ~358k. Of the three
+defaults, `gemini-4-hydrogen` costs the most: $0.51 at most in a quick run, about $0.28 likely. Its `explicit`
+experiment is expected to fail, because Gemini 4 caches implicitly only. That failure is recorded, and the
+estimate still counts its tokens.
 
 The probe prints this plan, with the requests and tokens per model, before it sends anything, and it sends only
 with `--yes`.
@@ -91,15 +95,15 @@ The record's `cost` gives what the run actually used, at the prices below.
 
 The defaults and prices are from Google's pricing page, as read on 2026-11-30:
 `https://ai.google.dev/gemini-api/docs/pricing`, which redirects to `https://aistudio.google.com/docs/pricing`.
-The figures are the Standard paid tier, per 1M text tokens. The two defaults are the current Flash and Flash-Lite
-models on the page. The probe's first step checks each model with `GET /v1beta/models/<id>`, which is free. A model
+The figures are the Standard paid tier, per 1M text tokens. The three defaults are the current Flash and
+Flash-Lite models on the page and the cheapest Gemini 4 model, so that #173 covers Gemini 4 too. The probe's first step checks each model with `GET /v1beta/models/<id>`, which is free. A model
 that isn't there is skipped and recorded, and the other models still run.
 
 | Model | Role | Input / cache read / output, USD per 1M | From the pricing page |
 |---|---|---|---|
 | `gemini-3.8-flash` | default | 0.75 / 0.075 / 3.75 | "Our most intelligent Flash model". Prices through 2026-12-31, then 1.50 / 0.15 / 7.50. Cache storage $0.50 per 1M tokens per hour, then $1.00. Free tier available |
 | `gemini-3.5-flash-lite` | default | 0.30 / 0.03 / 2.50 | Cache storage $1.00 per 1M tokens per hour. On the free tier, context caching is listed as not available |
-| `gemini-4-hydrogen` | `--models` | 1.50 / 0.075 / 7.50 | The cheapest Gemini 4 model, and on the free tier. Implicit caching only ("explicit caching is not supported"), so expect `explicit` to fail |
+| `gemini-4-hydrogen` | default | 1.50 / 0.075 / 7.50 | The cheapest Gemini 4 model, and on the free tier. Implicit caching only ("explicit caching is not supported"), so expect `explicit` to fail |
 | `gemini-4-argon` | `--models` | 4.00 / 0.20 / 20.00 | From 2026-12-01; half that through 2026-11-30. Implicit caching only. Not on the free tier |
 
 Also listed, and priced in the probe: `gemini-4-carbon` (as Argon), `gemini-4-neon` (3.00 / 0.15 / 15.00, implicit
@@ -108,9 +112,9 @@ only), `gemini-3.6-flash` (as 3.8 Flash, "previous generation"), `gemini-3.1-fla
 "legacy", the model of the 2026-11-24 run). From 2026-12-01, the page says requests to `gemini-2.5-pro` and
 `gemini-2.5-flash` are routed to `gemini-3.8-flash` and `gemini-3.5-flash-lite` and billed at their rates.
 
-The Gemini 4 models cache implicitly only, and caching rules may differ between model generations. If a Gemini 4
-model is to be supported in #173, add one, for example `--models gemini-3.8-flash,gemini-3.5-flash-lite,gemini-4-hydrogen`.
-A model with no price in the probe is estimated at $4.00 / $0.40 / $20.00, more than any listed model.
+The Gemini 4 models cache implicitly only, and caching rules may differ between model generations. That is why
+one of them is a default. To add another, for example Argon:
+`--models gemini-3.8-flash,gemini-3.5-flash-lite,gemini-4-hydrogen,gemini-4-argon`. A model with no price in the probe is estimated at $4.00 / $0.40 / $20.00, more than any listed model.
 
 ## What each experiment sends
 

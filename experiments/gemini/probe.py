@@ -46,9 +46,11 @@ from datetime import datetime, timezone
 from pathlib import Path
 
 BASE = "https://generativelanguage.googleapis.com"
-# The current Flash and Flash-Lite models on Google's pricing page (https://ai.google.dev/gemini-api/docs/pricing,
-# which redirects to aistudio.google.com/docs/pricing; read 2026-11-30). Pass --models to change them.
-DEFAULT_MODELS = ("gemini-3.8-flash", "gemini-3.5-flash-lite")
+# The current Flash and Flash-Lite models, and the cheapest Gemini 4 model (implicit caching only, so its explicit
+# experiment is expected to fail and be recorded), on Google's pricing page
+# (https://ai.google.dev/gemini-api/docs/pricing, which redirects to aistudio.google.com/docs/pricing; read
+# 2026-11-30). Pass --models to change them.
+DEFAULT_MODELS = ("gemini-3.8-flash", "gemini-3.5-flash-lite", "gemini-4-hydrogen")
 PRICES = {  # USD per 1M text tokens, Standard paid tier: input, context-cache read, output (thinking included).
     "gemini-3.8-flash": (0.75, 0.075, 3.75),       # through 2026-12-31; doubles on 2027-01-01
     "gemini-3.6-flash": (0.75, 0.075, 3.75),       # through 2026-12-31; doubles on 2027-01-01
