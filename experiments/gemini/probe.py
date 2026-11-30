@@ -21,7 +21,7 @@ Experiments, per model (README.md has the requests and tokens of each):
              skipped for the model
   growth     an unchanged conversation growing ~1.1k tokens a turn for 8 turns: what each turn reads
   stream     the first 4 turns of the same conversation, streamed: is the read the same?
-  bigstep    a conversation growing ~1.5k to ~4.1k tokens a turn, either side of the 2,050 tokens Google
+  bigstep    a conversation growing ~1.9k to ~4.1k tokens a turn, either side of the 2,050 tokens Google
              documents for Gemini 4: does a large addition read the whole previous request, a small one not?
   order      a large systemInstruction and large tools; then only the tools changed, then only the
              systemInstruction, each twice: which of the two comes first in the cached prefix
@@ -88,11 +88,13 @@ WORDS = ("alpha bravo charlie delta echo foxtrot golf hotel india juliet kilo li
 # 2,050 tokens of that previous request processed again. Reads on 2026-11-24 came in steps of about 4,096. So the
 # prompts that test rounding, partial reads and order span at least 4,096 + 2,050 tokens.
 GROWTH_SYSTEM_WORDS, GROWTH_STEP_WORDS, GROWTH_TURNS, STREAM_TURNS = 2800, 900, 8, 4
-BIGSTEP_SYSTEM_WORDS, BIGSTEP_FIRST_WORDS = 4000, 100
-# Adds ~4.1k, 1.9k, 2.2k and 1.5k tokens to prompts of ~4.9k, 9.0k, 11.0k and 13.2k. The small additions (and the
-# first large one) follow a prompt ~850 tokens above a multiple of 4,096, so a 2,050-token tail drops the read a
-# whole block even if reads are also rounded to 4,096-token blocks.
-BIGSTEP_STEPS = (3400, 1580, 1830, 1250)
+BIGSTEP_SYSTEM_WORDS, BIGSTEP_FIRST_WORDS = 4130, 100
+# Adds ~4.1k, 1.9k, 2.2k and 2.2k tokens to prompts of ~5.1k, 9.2k, 11.1k and 13.3k. The ~4.1k, ~1.9k and second
+# ~2.2k additions follow a prompt ~1.0k above a multiple of 4,096, so a 2,050-token tail, or its absence, moves the
+# read by a whole block even if reads are also rounded to 4,096-token blocks; the ~1.9k one follows ~9.2k, so even
+# with the tail its read stays above the 4,096 minimum. The first ~2.2k addition brings the next prompt back to
+# such a place. Under 4,096-token blocks the threshold is then bracketed by ~1.9k and ~2.2k.
+BIGSTEP_STEPS = (3400, 1580, 1830, 1830)
 ORDER_SYSTEM_WORDS, ORDER_TOOLS, ORDER_TOOL_WORDS, ORDER_CONTENTS_WORDS = 5800, 6, 1150, 250
 ORDER_MARKERS = ("CHANGED-A", "CHANGED-B")
 MINIMUM_WORDS = (1800, 3150, 3650, 4150, 5400)   # ~2.2k, 3.8k, 4.4k, 5.0k, 6.5k tokens: either side of 4,096
@@ -844,72 +846,106 @@ FIT_BLOCKS = (1, 256, 512, 1024, 2048, 4096, 8192)
 FIT_TOLERANCE = 64       # tokens: reads on 2026-11-24 sat ~20 under a multiple of 4,096
 FIT_TAILS = range(16, 4097, 16)
 FIT_SHARE = 2 / 3        # a fit must explain at least this share of the reads; the rest are listed as outliers
+FIT_MIN_READS = 6        # fewer distinct reads than this that fit: "too few reads", the best fit only as tentative
 
 
 def _round(x, b):
     return x if b == 1 else (x // b) * b
 
 
+def _blocks_text(blocks):
+    sizes = [b for b in blocks if b > 1]
+    if not sizes:
+        return ""
+    text = f", rounded down to blocks of {' or '.join(str(b) for b in sizes)} tokens"
+    if len(sizes) > 1:
+        text += " (these reads cannot tell those sizes apart)"
+    if 1 in blocks:
+        text = ", not rounded or" + text[1:]
+    return text
+
+
 def fit_reads(steps):
     """What the reads of consecutive requests show, fitted rather than assumed. steps: dicts with 'previous
     prompt', 'added' (this prompt minus the previous one) and 'read'. Models tried, simplest first on a tie:
     read = previous prompt, rounded down to blocks of b (b = 1: not rounded); and read = previous prompt less a
-    fixed tail T, then rounded, for additions under a threshold (Google documents T = 2,050 for Gemini 4). The
-    fit that explains the most reads wins; reads it does not explain are listed as outliers, not fatal. A tail
-    is only reported when at least two different previous prompts show it, so repeats of one request cannot
-    fake one. Reads of 0 are not fitted (a 0 can be a routing miss); they are counted."""
-    data = [x for x in steps if x.get("previous prompt") and x.get("added") is not None and x["read"] > 0]
+    fixed tail T, then rounded, for additions under a threshold (Google documents T = 2,050 for Gemini 4).
+
+    Repeats of one request with the same read count once, so that they cannot outvote reads after different
+    prompts. The fit that explains the most distinct reads wins; the reads it does not explain are listed as
+    outliers, not fatal. A tail is only reported when the reads it is reported for come after at least two
+    different previous prompts. Block sizes that fit equally well are all named. Fewer than FIT_MIN_READS
+    distinct reads that fit give "too few", with the best fit only as tentative. Reads of 0 are not fitted
+    (a 0 can be a routing miss); they are counted."""
+    raw = [x for x in steps if x.get("previous prompt") and x.get("added") is not None and x["read"] > 0]
     zeros = sum(1 for x in steps if x.get("previous prompt") and x["read"] == 0)
-    base = {"reads fitted": len(data), "reads of 0 (not fitted)": zeros}
+    groups = {}
+    for x in raw:
+        groups.setdefault((x["previous prompt"], x["added"], x["read"]), []).append(x)
+    data = [dict(g[0], repeats=len(g)) for g in groups.values()]
+    base = {"reads fitted": len(raw), "distinct reads": len(data), "reads of 0 (not fitted)": zeros}
     if not data:
         return {**base, "pattern": "no reads", "text": "no reads"}
     if len({x["previous prompt"] for x in data}) < 2:
         return {**base, "pattern": "too few",
-                "text": f"{len(data)} reads, all after the same previous prompt ({data[0]['previous prompt']}): too few "
+                "text": f"{len(raw)} reads, all after the same previous prompt ({data[0]['previous prompt']}): too few "
                         "to tell the rounding or a tail"}
-    best = None  # (score, fit)
+    cands = []  # (explained, no tail, block, fit)
     for b in FIT_BLOCKS:
         full = [abs(x["read"] - _round(x["previous prompt"], b)) <= FIT_TOLERANCE for x in data]
         ok = [i for i, f in enumerate(full) if f]
-        score = (len(ok), 1, b)  # more explained; then no tail; then the larger block (it implies the smaller)
-        if best is None or score > best[0]:
-            best = (score, {"block": b, "tail": 0, "explained": ok, "tail steps": [], "whole steps": ok, "either": []})
+        cands.append((len(ok), 1, b, {"block": b, "tail": 0, "explained": ok, "tail steps": [], "whole steps": ok,
+                                      "either": []}))
+        top = None  # this block size's best tail fit, with every tail that does as well
         for t in FIT_TAILS:
             tl = [abs(x["read"] - _round(x["previous prompt"] - t, b)) <= FIT_TOLERANCE for x in data]
             both = [i for i in range(len(data)) if full[i] and tl[i]]
             tail_only = sorted((data[i]["added"], i) for i in range(len(data)) if tl[i] and not full[i])
             full_only = sorted((data[i]["added"], i) for i in range(len(data)) if full[i] and not tl[i])
-            if len({data[i]["previous prompt"] for _, i in tail_only}) < 2:
-                continue
             tail_adds = [a for a, _ in tail_only]
             full_adds = [a for a, _ in full_only]
-            top = None
+            prompts_upto, seen = [0], set()  # distinct previous prompts among the first k tail reads
+            for _, i in tail_only:
+                seen.add(data[i]["previous prompt"])
+                prompts_upto.append(len(seen))
+            best_here = None
             for theta in sorted(set(tail_adds + full_adds)) + [float("inf")]:
                 k = bisect.bisect_left(tail_adds, theta)
+                if prompts_upto[k] < 2:
+                    continue  # the tail this threshold would report rests on one prompt
                 j = bisect.bisect_left(full_adds, theta)
                 n = len(both) + k + (len(full_adds) - j)
-                if top is None or n > top[0]:
-                    top = (n, k, j)
-            n, k, j = top
-            score = (n, 0, b)
-            if score > best[0] or (score == best[0] and best[1]["tail"] and best[1]["block"] == b):
-                fit = best[1] if score == best[0] else None
+                if best_here is None or n > best_here[0]:
+                    best_here = (n, k, j)
+            if best_here is None:
+                continue
+            n, k, j = best_here
+            if top is None or n > top[0]:
                 tails = [i for _, i in tail_only[:k]]
                 wholes = [i for _, i in full_only[j:]]
-                if fit is None:
-                    best = (score, {"block": b, "tail": t, "tail values": [t], "explained": both + tails + wholes,
-                                    "tail steps": tails, "whole steps": wholes, "either": both})
-                else:
-                    fit["tail values"].append(t)
-    fit = best[1]
+                top = (n, {"block": b, "tail": t, "tail values": [t], "explained": both + tails + wholes,
+                           "tail steps": tails, "whole steps": wholes, "either": both})
+            elif n == top[0]:
+                top[1]["tail values"].append(t)
+        if top:
+            cands.append((top[0], 0, b, top[1]))
+    best_key = max((c[0], c[1]) for c in cands)  # most explained; then no tail
+    tied = [c for c in cands if (c[0], c[1]) == best_key]
+    blocks = sorted(c[2] for c in tied)
+    fit = max(tied, key=lambda c: c[2])[3]  # the largest tied block is used to tag steps; all of them are named
     explained = set(fit["explained"])
     out = dict(base, block=fit["block"], explained=len(explained))
+    if len(blocks) > 1:
+        out["blocks that fit equally"] = blocks
     out["outliers"] = [{"label": data[i].get("label"), "experiment": data[i].get("experiment"),
-                        "previous prompt": data[i]["previous prompt"], "added": data[i]["added"], "read": data[i]["read"]}
-                       for i in range(len(data)) if i not in explained]
-    note = f" ({len(explained)} of {len(data)} reads fit"
+                        "previous prompt": data[i]["previous prompt"], "added": data[i]["added"], "read": data[i]["read"],
+                        "repeats": data[i]["repeats"]} for i in range(len(data)) if i not in explained]
+    note = f" ({len(explained)} of {len(data)} distinct reads fit"
+    if len(data) < len(raw):
+        note += f"; repeats of one request count once, {len(raw)} reads in all"
     note += ("; outliers: " + "; ".join(f"{o['experiment'] or ''} {o['label']} read {o['read']} after {o['previous prompt']}"
-                                       f" (+{o['added']})" for o in out["outliers"]) if out["outliers"] else "")
+                                       f" (+{o['added']})" + (f" x{o['repeats']}" if o["repeats"] > 1 else "")
+                                       for o in out["outliers"]) if out["outliers"] else "")
     note += f"; {zeros} reads of 0 not fitted)" if zeros else ")"
     if len(explained) < FIT_SHARE * len(data):
         shortfalls = sorted(x["previous prompt"] - x["read"] for x in data)
@@ -917,37 +953,48 @@ def fit_reads(steps):
                    text=f"no simple fit: reads fall short of the previous prompt by {shortfalls[0]} to {shortfalls[-1]} "
                         f"tokens{note}")
         return out
-    rounding = "" if fit["block"] == 1 else f", rounded down to blocks of {fit['block']} tokens"
+    rounding = _blocks_text(blocks)
     if not fit["tail"]:
-        out["pattern"] = "whole" if fit["block"] == 1 else "blocks"
-        out["text"] = ("each read is the whole previous prompt" if fit["block"] == 1 else
+        out["pattern"] = "whole" if blocks == [1] else "blocks"
+        out["text"] = ("each read is the whole previous prompt" if blocks == [1] else
                        f"each read is the previous prompt{rounding}") + f", within {FIT_TOLERANCE} tokens" + note
-        return out
-    tail_steps = [data[i] for i in fit["tail steps"]]
-    whole_steps = [data[i] for i in fit["whole steps"]]
-    if fit["block"] == 1:
-        tail = round(statistics.median(x["previous prompt"] - x["read"] for x in tail_steps))
-        tail_text = f"a fixed ~{tail} tokens"
-        out["tail"] = tail
     else:
-        lo_t, hi_t = min(fit["tail values"]), max(fit["tail values"])
-        tail_text = f"a fixed tail of {lo_t} to {hi_t} tokens"
-        out["tail range"] = [lo_t, hi_t]
-    lo = max(x["added"] for x in tail_steps)
-    bigger = [x["added"] for x in whole_steps if x["added"] > lo]
-    out["pattern"] = "fixed tail" if fit["block"] == 1 else "fixed tail, then blocks"
-    out["largest addition with the tail"] = lo
-    text = (f"after additions of {min(x['added'] for x in tail_steps)} to {lo} tokens, reads are the previous prompt "
-            f"less {tail_text}{rounding}")
-    if bigger:
-        out["threshold between"] = [lo, min(bigger)]
-        text += f"; after additions of {min(bigger)} or more, the whole previous prompt{rounding}: the threshold is " \
-                f"between {lo} and {min(bigger)} tokens added"
-    else:
-        text += "; no larger addition was seen to read the whole previous prompt"
-    out["text"] = text + note
-    out["fit"] = {"block": fit["block"], "tail": out.get("tail") or round(statistics.median(fit["tail values"])),
-                   "threshold": min(bigger) if bigger else None, "largest with tail": lo}
+        tail_steps = [data[i] for i in fit["tail steps"]]
+        whole_steps = [data[i] for i in fit["whole steps"]]
+        if fit["block"] == 1:
+            tail = round(statistics.median(x["previous prompt"] - x["read"] for x in tail_steps))
+            tail_text = f"a fixed ~{tail} tokens"
+            out["tail"] = tail
+        else:
+            lo_t, hi_t = min(fit["tail values"]), max(fit["tail values"])
+            tail_text = f"a fixed tail of {lo_t} to {hi_t} tokens"
+            out["tail range"] = [lo_t, hi_t]
+        lo = max(x["added"] for x in tail_steps)
+        bigger = [x["added"] for x in whole_steps if x["added"] > lo]
+        out["pattern"] = "fixed tail" if fit["block"] == 1 else "fixed tail, then blocks"
+        out["largest addition with the tail"] = lo
+        out["reads with the tail"] = len(tail_steps)
+        out["reads that fit either way"] = len(fit["either"])
+        text = (f"after additions of {min(x['added'] for x in tail_steps)} to {lo} tokens, reads are the previous prompt "
+                f"less {tail_text}{rounding} ({len(tail_steps)} distinct reads)")
+        if bigger:
+            out["threshold between"] = [lo, min(bigger)]
+            out["reads whole above it"] = len(bigger)
+            text += (f"; after additions of {min(bigger)} or more, the whole previous prompt{rounding} ({len(bigger)} "
+                     f"distinct reads): the threshold is between {lo} and {min(bigger)} tokens added")
+        else:
+            text += "; no larger addition was seen to read the whole previous prompt"
+        if fit["either"]:
+            text += f"; {len(fit['either'])} reads fit either way"
+        out["text"] = text + note
+        out["fit"] = {"block": fit["block"], "tail": out.get("tail") or round(statistics.median(fit["tail values"])),
+                      "threshold": min(bigger) if bigger else None, "largest with tail": lo}
+    if len(explained) < FIT_MIN_READS:
+        out["tentative"] = {"pattern": out["pattern"], "text": out["text"]}
+        out["pattern"] = "too few"
+        out["text"] = (f"too few reads to state a rule: only {len(explained)} distinct reads fit; the best fit would be: "
+                       + out["text"])
+        out.pop("fit", None)
     return out
 
 

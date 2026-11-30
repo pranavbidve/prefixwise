@@ -337,7 +337,8 @@ def test_quick_run_against_the_fake(server, tmp_path, capsys, monkeypatch):
     assert gb["pattern"] == "fixed tail, then blocks" and gb["block"] == 4096 and not gb["outliers"]
     assert gb["tail range"][0] <= G4_STEP <= gb["tail range"][1]
     lo, hi = gb["threshold between"]
-    assert lo < G4_STEP <= hi
+    assert 1800 < lo < G4_STEP <= hi < 2300  # bigstep brackets it tightly even under blocks
+    assert gb["reads with the tail"] >= 2 and gb["reads whole above it"] >= 2
     assert ": tail" in rec["summary"]["fake-g4b"]["bigstep"]["reads"]
     # Identical repeats alone cannot make a fit.
     assert rec["summary"]["fake-nomulti"]["read pattern (growth, stream, bigstep, short, idle)"]["pattern"] == "too few"
@@ -485,17 +486,14 @@ def test_quick_plan_matches_the_readme():
 
 def test_read_patterns():
     steps = [{"previous prompt": p, "added": a, "read": r} for p, a, r in
-             [(6000, 1100, 3951), (7100, 1100, 5048), (8200, 2600, 8200), (10800, 1800, 8752), (12600, 0, 10549)]]
+             [(6000, 1100, 3951), (7100, 1100, 5048), (8200, 2600, 8200), (10800, 1800, 8752), (12600, 0, 10549),
+              (14400, 2300, 14400)]]
     got = probe.fit_reads(steps)
-    assert got["pattern"] == "fixed tail" and 2045 <= got["tail"] <= 2055 and got["threshold between"] == [1800, 2600]
+    assert got["pattern"] == "fixed tail" and 2045 <= got["tail"] <= 2055 and got["threshold between"] == [1800, 2300]
+    assert got["reads with the tail"] == 4 and got["reads whole above it"] == 2  # each side's support
     assert probe.fit_reads([])["pattern"] == "no reads"
-    whole = [{"previous prompt": p, "added": 900, "read": p - 5} for p in (5000, 6000, 7000)]
+    whole = [{"previous prompt": p, "added": 900, "read": p - 5} for p in WHOLE]
     assert probe.fit_reads(whole)["pattern"] == "whole"
-    # The reads of 2026-11-24 (~20 under multiples of 4,096) fit 4,096-token blocks.
-    seen = [{"previous prompt": p, "added": a, "read": r} for p, a, r in ((6115, 725, 4075), (6840, 724, 4072),
-                                                                           (9000, 1000, 8170))]
-    got = probe.fit_reads(seen)
-    assert got["pattern"] == "blocks" and got["block"] == 4096
 
 
 def test_one_partial_read_is_an_outlier_not_a_failure():
@@ -510,19 +508,64 @@ def test_one_partial_read_is_an_outlier_not_a_failure():
 
 def test_identical_repeats_under_blocks_are_not_a_tail():
     steps = [{"label": f"repeat {i}", "previous prompt": 8492, "added": 0, "read": 8192} for i in range(5)]
-    assert probe.fit_reads(steps)["pattern"] == "too few"
+    got = probe.fit_reads(steps)
+    assert got["pattern"] == "too few" and "all after the same previous prompt" in got["text"]
+
+
+WHOLE = (5000, 7600, 10200, 12800, 15400, 18000)
 
 
 def test_a_single_tail_read_is_not_a_tail():
     # One small addition read short; the larger ones read whole. One prompt cannot establish a tail.
-    steps = [{"label": f"t{i}", "previous prompt": p, "added": 2600, "read": p} for i, p in enumerate((5000, 7600, 10200))]
-    steps += [{"label": "one", "previous prompt": 12800, "added": 900, "read": 12800 - 2050}]
+    steps = [{"label": f"t{i}", "previous prompt": p, "added": 2600, "read": p} for i, p in enumerate(WHOLE)]
+    steps += [{"label": "one", "previous prompt": 20600, "added": 900, "read": 20600 - 2050}]
     got = probe.fit_reads(steps)
     assert got["pattern"] == "whole" and [o["label"] for o in got["outliers"]] == ["one"]
     # Nor can three repeats of one prompt, beside reads that are whole.
-    repeats = [{"label": f"r{i}", "previous prompt": 12800, "added": 0, "read": 12800 - 2050} for i in range(3)]
-    got = probe.fit_reads(steps[:3] + repeats)
-    assert not got["pattern"].startswith("fixed tail")
+    repeats = [{"label": f"r{i}", "previous prompt": 20600, "added": 0, "read": 20600 - 2050} for i in range(3)]
+    got = probe.fit_reads(steps[:6] + repeats)
+    assert got["pattern"] == "whole" and got["outliers"][0]["repeats"] == 3
+
+
+def test_repeats_and_one_stray_do_not_make_a_tail():
+    # The reviewer's case: growth in 4,096-token blocks with one stray read, and five short repeats of one prompt
+    # that each read a block short. A tail would rest on one prompt (repeated) and one stray.
+    growth = [{"label": f"turn {i + 2}", "experiment": "growth", "previous prompt": p, "added": 1085,
+               "read": p // 4096 * 4096} for i, p in enumerate((6026, 7111, 8196, 9281, 10366, 11451, 12536))]
+    growth[3]["read"] = 4096  # the stray: a block short after 9,281
+    short = [{"label": f"repeat {i}", "experiment": "short", "previous prompt": 8296, "added": 0, "read": 4096}
+             for i in range(2, 7)]
+    got = probe.fit_reads(growth + short)
+    assert not got["pattern"].startswith("fixed tail"), got["text"]
+    assert got["pattern"] == "blocks" and got["block"] == 4096
+    assert sorted(o["label"] for o in got["outliers"]) == ["repeat 2", "turn 5"]
+
+
+def test_block_sizes_that_fit_equally_are_both_named():
+    prompts = (4800, 6900, 9000, 11100, 13200, 15300)  # 700 to 1,000 above a multiple of 2,048
+    steps = [{"label": str(p), "previous prompt": p, "added": 2100, "read": p // 2048 * 2048} for p in prompts]
+    got = probe.fit_reads(steps)
+    assert got["pattern"] == "blocks" and got["blocks that fit equally"] == [1024, 2048]
+    assert "blocks of 1024 or 2048 tokens" in got["text"] and "cannot tell" in got["text"]
+
+
+def test_reads_that_fit_no_rule_say_so():
+    # Reads at unrelated fractions of the prompt: no block, tail or mix explains two thirds of them.
+    shares = (0.37, 0.52, 0.81, 0.29, 0.66, 0.45, 0.93, 0.18)
+    steps = [{"label": str(i), "previous prompt": 5000 + 1300 * i, "added": 1300, "read": round((5000 + 1300 * i) * f)}
+             for i, f in enumerate(shares)]
+    got = probe.fit_reads(steps)
+    assert got["pattern"] == "other" and got["text"].startswith("no simple fit")
+    assert len(got["outliers"]) > len(steps) / 3
+
+
+def test_too_few_reads_give_no_rule():
+    # The three reads of 2026-11-24 (~20 under multiples of 4,096) suggest 4,096-token blocks, but are too few.
+    seen = [{"previous prompt": p, "added": a, "read": r} for p, a, r in ((6115, 725, 4075), (6840, 724, 4072),
+                                                                           (9000, 1000, 8170))]
+    got = probe.fit_reads(seen)
+    assert got["pattern"] == "too few" and got["text"].startswith("too few reads to state a rule")
+    assert got["tentative"]["pattern"] == "blocks" and got["block"] == 4096 and "fit" not in got
 
 
 def test_blocks_and_a_tail_then_blocks_are_fitted():
@@ -591,3 +634,10 @@ def test_every_form_of_a_project_number_is_scrubbed_and_the_readme_grep_finds_th
         assert form in record, form
         assert grep.search(form), form
     assert not grep.search(json.dumps({"error": probe.scrub(raw, KEY)}))
+    # Keys that hold a bare number, as a parsed body and as text in the record.
+    keyed = {"projectNumber": PROJECT, "project_number": PROJECT, "projectId": PROJECT}
+    as_text = json.dumps({"error": json.dumps(keyed)})
+    for name in keyed:
+        assert grep.search(f'{name}\\": \\"{PROJECT}'), name
+    assert PROJECT not in json.dumps(probe.scrub(keyed, KEY)) and PROJECT not in probe.scrub(as_text, KEY)
+    assert not grep.search(probe.scrub(as_text, KEY))
