@@ -218,8 +218,9 @@ another model (below). Four rules are Gemini's own:
 - A model that does not cache implicitly (Google's caching page: "Implicit caching is enabled by default for
   all Gemini 2.5 and newer models"; so not Gemini 2.0 or 1.5, or Gemma) and read nothing: its usage reports
   no cache (`cache_reported`), and any verdict but `none` becomes `unknown`, legitimate, with no detail, as
-  behind an engine that keeps no prefix cache (2.4). A `-latest` alias (`gemini-flash-latest`) points at a
-  2.5-or-later model and is taken to cache. Any other id that names no Gemini version (`gemini-exp-1206`, a
+  behind an engine that keeps no prefix cache (2.4). The `-latest` aliases `gemini-flash-latest`,
+  `gemini-flash-lite-latest` and `gemini-pro-latest` are taken to cache, as 2.5-or-later models (section 7); any
+  other `-latest` id is not placed. Any other id that names no Gemini version (`gemini-exp-1206`, a
   tuned model) is not placed: with no `modelVersion` to place it, any verdict but `none` becomes `unknown`
   with its legitimacy left open, since whether it caches is not known. The model judged is the one the
   response names, else the one requested. A read above 0 (an explicit cache) is reported on any model.
@@ -624,7 +625,16 @@ Anthropic's request shape, and the Anthropic early-breakpoint case (each has han
   those contents behind an explicit cache is not known. Declarations regrouped into other `Tool`
   objects, in the same order, are the same blocks, so if Gemini renders the grouping, such a change
   is not seen. Thought parts in the history are compared as sent. What `modelVersion` names on a
-  rerouted id is not documented (1.2).
+  rerouted id is not documented (1.2). Of the `-latest` aliases only `gemini-flash-latest`,
+  `gemini-flash-lite-latest` and `gemini-pro-latest` are taken to cache, as 2.5-or-later models: Google's
+  models page documents the alias pattern but not which version an alias points to.
+- **"Recorded before the price table had a row" is told by time.** The report says it when every
+  unpriced request of a model was recorded before its row's `priced_since` (or has no recorded time, a
+  row from before 0.3.1), within the report's window; a row with no `priced_since` gets the neutral
+  wording. An imported request is stamped with the time in its log, not the time of the import, so an old
+  request imported today, left unpriced by today's table for another reason (a rate it does not price),
+  and dated before its model's `priced_since`, reads "recorded before" though it was not. No built-in row
+  allows this today: every row with a `priced_since` has every rate its provider's usage reports.
 - **Not measured at scale yet.** Accuracy is measured on injected causes (120 of 120 on vLLM, LMCache
   and SGLang), against Anthropic's own reasons (32 of 32) and by realised savings, not yet on large
   volumes of real agent traffic.

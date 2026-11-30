@@ -79,16 +79,22 @@ _MIN_PREFIX = ((_GEMINI_4, 4096),
 MIN_PREFIX_FLOOR = 2048  # the lowest minimum the page lists
 
 
-# A `-latest` alias (gemini-flash-latest, gemini-pro-latest, gemini-flash-lite-latest) names no version but
-# points at the newest model of its line, Gemini 2.5 or later on every line today.
-_LATEST = re.compile(r"^gemini-[a-z][a-z-]*-latest$")
+# The `-latest` aliases taken to cache implicitly. Google's models page (aistudio.google.com/docs/models,
+# read 2026-11-30) documents the pattern ("Points to the latest release for a specific model variation",
+# hot-swapped with each release) with one example, `gemini-flash-latest`, and does not say which version any
+# alias points to. These three are the ones in use; each is taken as a 2.5-or-later model because the alias
+# pattern belongs to the naming convention of September 2025 on, whose every model is 2.5 or later (an
+# inference, not stated on the page; a response's modelVersion overrides it). Any other `-latest` id is not
+# placed: whether it caches is not known.
+_LATEST = frozenset(("gemini-flash-latest", "gemini-flash-lite-latest", "gemini-pro-latest"))
 
 
 def caches_implicitly(model: str | None) -> bool | None:
     """Whether a model caches implicitly, so that a read of 0 is a reported 0: "Implicit caching is
     enabled by default for all Gemini 2.5 and newer models" (Google's caching page, read 2026-11-30).
 
-    True for Gemini 2.5 and later, and for a `-latest` alias (it points at a 2.5-or-later model).
+    True for Gemini 2.5 and later, and for the three `-latest` aliases in `_LATEST` (taken to point at a
+    2.5-or-later model; any other `-latest` id is None).
     False for an earlier Gemini version (2.0, 1.5) and for Gemma: they do not, so nothing they read
     is claimed as a miss. None for any other id that names no Gemini version (`gemini-exp-1206`, a
     tuned model): whether it caches is not known, and nothing it reads is claimed as a miss either.
@@ -96,7 +102,7 @@ def caches_implicitly(model: str | None) -> bool | None:
     m = base_model(model)
     if m.startswith("gemma-"):
         return False
-    if _LATEST.match(m):
+    if m in _LATEST:
         return True
     v = _VERSION.match(m)
     if not v:

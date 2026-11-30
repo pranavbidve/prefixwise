@@ -835,3 +835,71 @@ def test_the_no_cache_override_is_gemini_s_only():
         out.append(c.ingest(rec)[0])
     assert out[1]["cause"] == "tool_reserialize", out[1]["evidence"]
     assert "cache implicitly" not in out[1]["evidence"]
+
+
+# -- round 4 of the review (#221) -------------------------------------------------------------------
+
+NOV_01, NOV_20, NOV_28 = 1_793_491_200.0, 1_795_132_800.0, 1_795_824_000.0  # 2026-11-01, -20, -28 UTC
+
+
+def _unpriced(models, at):
+    """A ledger of unpriced OpenAI rows, recorded under a table without these models' rows, stamped `at`."""
+    older = PriceTable(models={k: v for k, v in T.models.items() if k not in models}, as_of="2026-11-01",
+                       sources=["an older table"])
+    c = Collector(Ledger(), older)
+    chat = {"prompt_tokens": 8_000, "completion_tokens": 10, "prompt_tokens_details": {"cached_tokens": 0}}
+    for i, (model, when) in enumerate(zip(models, at)):
+        c.ingest(TurnRecord(provider="openai", api="chat", model=model, session_id=f"s{i}", agent_id="a",
+                            request_id=f"r{i}", usage=chat))
+        c.ledger.conn.execute("UPDATE entries SET recorded_at = ? WHERE request_id = ?", (when, f"r{i}"))
+    c.ledger.conn.commit()
+    return c.ledger
+
+
+def test_a_row_with_no_priced_since_gets_the_neutral_line():
+    # gpt-5.6-sol's row has no priced_since (it ends on 2026-11-30, a promotion): the ledger cannot tell
+    # whether its unpriced rows predate it, so the line is neutral, however old the rows are.
+    from prefixwise.findings import findings, render
+    assert "priced_since" not in T.models["gpt-5.6-sol"] and T.models["gpt-5.6-sol"]["valid_until"] == "2026-11-30"
+    f = findings(_unpriced(["gpt-5.6-sol"], [NOV_01]), prices=T)
+    assert f["unpriced_listed"] == ["gpt-5.6-sol"] and f["unpriced_before_row"] == []
+    text = render(f)
+    assert "Not priced: gpt-5.6-sol (the price table now has a row for it; these requests were not priced" in text
+    assert "recorded before the price table" not in text
+    # the line reads with one pair of parentheses
+    line = next(x for x in text.splitlines() if x.startswith("Not priced: gpt-5.6-sol"))
+    assert line.count("(") == 1 and line.endswith("usage shape).")
+
+
+def test_a_row_with_no_recorded_time_is_from_before_the_table_had_the_row():
+    # recorded_at is NULL only on rows from before 0.3.1 (2026-11-07), older than any built-in priced_since
+    from prefixwise.findings import findings, render
+    ledger = _unpriced(["gpt-6-sol"], [NOV_28])
+    ledger.conn.execute("UPDATE entries SET recorded_at = NULL")
+    ledger.conn.commit()
+    f = findings(ledger, prices=T)
+    assert f["unpriced_before_row"] == ["gpt-6-sol"]
+    assert "Not priced: gpt-6-sol (recorded before the price table had a row for it;" in render(f)
+
+
+def test_recorded_before_the_row_is_judged_in_the_report_s_window():
+    # gpt-6-sol (priced_since 2026-11-29): one unpriced row from 2026-11-20, one from now. Over the whole
+    # ledger the two disagree (neutral); in a window that holds only the old one, it was recorded before.
+    import time
+
+    from prefixwise.findings import findings, render
+    ledger = _unpriced(["gpt-6-sol", "gpt-6-sol"], [NOV_20, time.time()])
+    assert findings(ledger, prices=T)["unpriced_before_row"] == []
+    f = findings(ledger, since=NOV_01, until=NOV_28, prices=T)
+    assert f["unpriced_models"] == ["gpt-6-sol"] and f["unpriced_before_row"] == ["gpt-6-sol"]
+    assert "recorded before the price table had a row for it" in render(f)
+    f = findings(ledger, since=NOV_28, prices=T)
+    assert f["unpriced_before_row"] == []
+
+
+def test_only_the_listed_latest_aliases_are_placed():
+    for alias in ("gemini-flash-latest", "gemini-flash-lite-latest", "gemini-pro-latest", "models/gemini-pro-latest"):
+        assert gemini.caches_implicitly(alias) is True, alias
+    for other in ("gemini-exp-latest", "gemini-ultra-latest", "gemini-live-latest"):
+        assert gemini.caches_implicitly(other) is None, other  # not known whether it caches
+    assert gemini.caches_implicitly("gemini-1.5-flash-latest") is False  # a version, and before 2.5

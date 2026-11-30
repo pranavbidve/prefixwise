@@ -676,10 +676,10 @@ f"{n:,} request{'' if n == 1 else 's'} on {m} (recorded before the table of {sin
         for names, why in (
                 (sorted(before), "recorded before the price table had {rows}; stored costs are kept as computed then"),
                 (sorted(listed - before), "the price table now has {rows}; these requests were not priced when "
-                                          "recorded: by an older table without {the}, or because {the} did not price "
-                                          "them (a rate that had ended, a service tier, modality or cache write "
+                                          "recorded, by an older table without {the} or because {the} did not price "
+                                          "them: a rate that had ended, a service tier, modality or cache write "
                                           "{the} does not price, or a Gemini call recorded in another provider's "
-                                          "usage shape)")):
+                                          "usage shape")):
             if names:
                 one = len(names) == 1
                 lines.append("Not priced: " + ", ".join(names) + " (" + why.format(
