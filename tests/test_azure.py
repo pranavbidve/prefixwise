@@ -1831,3 +1831,256 @@ def test_a_declared_row_with_no_rate_today_leaves_the_request_unpriced_and_the_w
                 azure=azure_route("/anthropic/v1/messages"))
     edge.close(timeout=1)
     assert _setting_lines(capsys) == [lapsed]
+
+
+# #209: a deployment named exactly like one model of the table, but declared as another. A response that
+# echoes the name is still priced as declared (step 1); the likely mistake is warned of once per deployment.
+NAMED_LIKE = "is named like the model"
+GPT62 = "gpt-6.2-sol"
+
+
+def _misnamed(deployment, named, declared, how="is priced as declared"):
+    return (f"prefixwise: {SETTING}: deployment '{deployment}' is named like the model '{named}' but declared as "
+            f"'{declared}'; a response that echoes the name, or names no model, {how}. If the deployment runs "
+            f"'{named}', correct the declaration.")
+
+
+def _gpt(c, i, deployment, answered, declared):
+    rec = TurnRecord(provider="openai", api="chat", model=deployment, session_id=f"s{i}", agent_id="a",
+                     request_id=f"r{i}", usage=CHAT_USAGE, response_model=answered, azure_zone="us",
+                     azure_model=declared)
+    return c.ingest(TurnRecord.from_dict(rec.to_dict()))[1]
+
+
+def test_a_deployment_named_like_another_model_is_priced_as_declared_and_warned_of(capsys):
+    """The issue's two cases: priced as the declared model, as before, with one warning naming the
+    deployment, the row its name matches and the declared model."""
+    c = Collector(Ledger(":memory:"), T)
+    entry = _gpt(c, 0, GPT, GPT, GPT62)
+    assert entry.priced_model == f"azure/us/{GPT62}"
+    assert entry.cost == pytest.approx(T.request_cost(f"azure/us/{GPT62}", "openai", CHAT_USAGE))
+    entry = _foundry(c, 1, CLAUDE, CLAUDE, "claude-opus-5")
+    assert entry.priced_model == "azure/us/claude-opus-5"
+    opus5 = T.request_cost("azure/us/claude-opus-5", "anthropic", FOUNDRY_USAGE)
+    assert entry.cost == pytest.approx(opus5)
+    assert opus5 == pytest.approx(1.25 * T.request_cost(f"azure/us/{CLAUDE}", "anthropic", FOUNDRY_USAGE))
+    assert _setting_lines(capsys) == [_misnamed(GPT, GPT, GPT62), _misnamed(CLAUDE, CLAUDE, "claude-opus-5")]
+    # the price itself is the declared one wherever it is worked out
+    assert priced_as(GPT, GPT, azure_zone_of="us", azure_model=GPT62, prices=T, provider="openai",
+                     deployment=GPT) == f"azure/us/{GPT62}"
+
+
+def test_the_name_is_compared_trimmed_and_in_any_case_as_the_echo_is(capsys):
+    c = Collector(Ledger(":memory:"), T)
+    entry = _gpt(c, 0, " GPT-6-Sol ", "gpt-6-sol", GPT62)
+    assert entry.priced_model == f"azure/us/{GPT62}"
+    entry = _foundry(c, 1, "Claude-Opus-5-5", " CLAUDE-OPUS-5-5", "claude-opus-5")  # the response's own spelling
+    assert entry.priced_model == "azure/us/claude-opus-5"
+    assert _setting_lines(capsys) == [_misnamed(" GPT-6-Sol ", GPT, GPT62),
+                                      _misnamed("Claude-Opus-5-5", CLAUDE, "claude-opus-5")]
+
+
+@pytest.mark.parametrize("provider,deployment,answered,declared", [
+    ("openai", GPT, GPT, GPT),  # named like the declared model
+    ("openai", "gpt-6-sol-2026-11-01", "gpt-6-sol-2026-11-01", GPT),  # a dated spelling of the declared row
+    ("anthropic", CLAUDE, CLAUDE, "claude-opus-5-5-20261001"),  # declared by a dated spelling
+    ("anthropic", "us.anthropic.claude-opus-5-5-v1:0", "us.anthropic.claude-opus-5-5-v1:0", CLAUDE),  # cloud id
+    ("openai", "my-gpt", "my-gpt", GPT62),  # a name that is no row
+    ("anthropic", "claude-haiku-5", "claude-haiku-5", HAIKU),  # only a family's: no row of its own
+    ("openai", GPT, GPT62, GPT62),  # no echo: the response names the declared model
+])
+def test_no_warning_when_the_name_is_the_declared_row_or_no_row(provider, deployment, answered, declared, capsys):
+    c = Collector(Ledger(":memory:"), T)
+    entry = (_gpt if provider == "openai" else _foundry)(c, 0, deployment, answered, declared)
+    assert T.row_of(entry.priced_model)[0] == T.row_of(declared)[0]
+    assert NAMED_LIKE not in capsys.readouterr().err
+
+
+def test_no_warning_when_the_declared_model_is_not_used(capsys):
+    """A declared model of the other provider's is dropped, and one the collector's table does not name is
+    ignored: the echo is then priced by its own row, which is what the name says."""
+    proxy = PrefixwiseProxy(upstream_url="https://my-resource.openai.azure.com", mock=False, ledger_path=":memory:",
+                            azure_deployments=f"{GPT}={CLAUDE}@us", collector_url="")
+    proxy._forward = lambda *a, **k: (200, chat_reply(GPT))
+    _, entry = proxy.handle("openai", {"model": GPT, "messages": MESSAGES}, {},
+                            azure=azure_route("/openai/v1/chat/completions"))
+    assert entry.priced_model == f"azure/us/{GPT}"
+    c = Collector(Ledger(":memory:"), T)
+    assert _gpt(c, 0, GPT, GPT, "gpt-4.1").priced_model == f"azure/us/{GPT}"
+    assert NAMED_LIKE not in capsys.readouterr().err
+
+
+def test_a_deployment_named_like_another_model_is_warned_of_once_per_deployment_wherever_it_is_priced(capsys):
+    """The collector warns as it prices; the edge only when its collector is remote, so one process says
+    it once per deployment."""
+    from prefixwise.transport import RemoteCollector, Sender
+    declared = {CLAUDE: "claude-opus-5", "claude-sonnet-5-5": "claude-sonnet-5"}
+    setting = ",".join(f"{d}={m}@us" for d, m in declared.items())
+    order = (CLAUDE, CLAUDE, "claude-sonnet-5-5", CLAUDE, "claude-sonnet-5-5")
+
+    def send_all(proxy):
+        for deployment in order:
+            proxy._forward = lambda *a, _m=deployment, **k: (200, claude_reply(_m))  # each echoes its name
+            proxy.handle("anthropic", {"model": deployment, "max_tokens": 8, "messages": MESSAGES}, {},
+                         azure=azure_route("/anthropic/v1/messages"))
+
+    expected = [_misnamed(d, d, m) for d, m in declared.items()]
+    local = PrefixwiseProxy(upstream_url="https://r.services.ai.azure.com", mock=False, ledger_path=":memory:",
+                            azure_deployments=setting, collector_url="")
+    send_all(local)  # the edge with its own collector: the collector warns, the edge does not
+    assert _setting_lines(capsys) == expected
+    remote = PrefixwiseProxy(upstream_url="https://r.services.ai.azure.com", mock=False, ledger_path=":memory:",
+                             azure_deployments=setting, collector_url="")
+    remote.collector = RemoteCollector(Sender("http://127.0.0.1:1", queue_size=5, max_attempts=1, timeout=0.2), T)
+    send_all(remote)  # the edge with a remote collector: the edge warns (the collector, elsewhere, too)
+    remote.close(timeout=1)
+    assert _setting_lines(capsys) == expected
+    c = Collector(Ledger(":memory:"), T)  # the collector, given the records as a remote one receives them
+    for i, deployment in enumerate(order):
+        _foundry(c, i, deployment, deployment, declared[deployment])
+    assert _setting_lines(capsys) == expected
+
+
+def test_a_default_declaration_is_checked_per_request_as_each_deployment_arrives(capsys):
+    """`*=` declares every deployment not named: only a request names one, so the check is made as the
+    request is priced, once per deployment, by a local collector or by an edge whose collector is remote."""
+    for remote in (False, True):
+        edge = (_remote_edge("*=claude-opus-5@us") if remote else
+                PrefixwiseProxy(upstream_url="https://r.services.ai.azure.com", mock=False, ledger_path=":memory:",
+                                azure_deployments="*=claude-opus-5@us", collector_url=""))
+        for deployment in (CLAUDE, "my-opus", CLAUDE, "claude-sonnet-5-5"):
+            edge._forward = lambda *a, _m=deployment, **k: (200, claude_reply(_m))
+            _, entry = edge.handle("anthropic", {"model": deployment, "max_tokens": 8, "messages": MESSAGES}, {},
+                                   azure=azure_route("/anthropic/v1/messages"))
+            assert remote or entry.priced_model == "azure/us/claude-opus-5"
+        edge.close(timeout=1)
+        assert _setting_lines(capsys) == [_misnamed(CLAUDE, CLAUDE, "claude-opus-5"),
+                                          _misnamed("claude-sonnet-5-5", "claude-sonnet-5-5", "claude-opus-5")]
+
+
+def test_the_named_like_warning_is_its_own_kind_of_warning(capsys):
+    """One deployment, three Azure warnings: named like another model (an echo), passed over (another row
+    answers) and substituted (a family-only answer). Each is its own kind, warned of once."""
+    answers = (CLAUDE, "claude-sonnet-5", "claude-opus-5-0", CLAUDE, "claude-sonnet-5", "claude-opus-5-0")
+
+    def counts(err):
+        return err.count(NAMED_LIKE), err.count("is declared 'claude-opus-5'"), err.count(SUBSTITUTED)
+
+    c = Collector(Ledger(":memory:"), T)
+    for i, answered in enumerate(answers):
+        _foundry(c, i, CLAUDE, answered, "claude-opus-5")
+    assert counts(capsys.readouterr().err) == (1, 1, 1)
+    assert ("named like", CLAUDE) in c._azure_warned._seen and len(c._azure_warned) == 3
+    edge = _remote_edge(f"{CLAUDE}=claude-opus-5@us")
+    for answered in answers:
+        edge._forward = lambda *a, _m=answered, **k: (200, claude_reply(_m))
+        edge.handle("anthropic", {"model": CLAUDE, "max_tokens": 8, "messages": MESSAGES}, {},
+                    azure=azure_route("/anthropic/v1/messages"))
+    edge.close(timeout=1)
+    assert counts(capsys.readouterr().err) == (1, 1, 1)
+    assert ("named like", CLAUDE) in edge._azure_warned._seen and len(edge._azure_warned) == 3
+
+
+def test_a_named_like_deployment_whose_declared_row_has_no_rate_today_says_it_is_not_priced(tmp_path, capsys):
+    path = tmp_path / "p.json"
+    path.write_text(json.dumps({"models": {"claude-opus-5": {**T.models["claude-opus-5"],
+                                                             "valid_until": "2020-01-01"}}}))
+    table = PriceTable.load(str(path))
+    lapsed = _misnamed(CLAUDE, CLAUDE, "claude-opus-5", "is taken as declared, which has no rate today: not priced")
+    entry = _foundry(Collector(Ledger(":memory:"), table), 0, CLAUDE, CLAUDE, "claude-opus-5")
+    assert entry.priced_model == "azure/us/claude-opus-5" and entry.cost is None
+    assert _setting_lines(capsys) == [lapsed]
+    edge = _remote_edge(f"{CLAUDE}=claude-opus-5@us", prices=str(path))
+    edge._forward = lambda *a, **k: (200, claude_reply(CLAUDE))
+    edge.handle("anthropic", {"model": CLAUDE, "max_tokens": 8, "messages": MESSAGES}, {},
+                azure=azure_route("/anthropic/v1/messages"))
+    edge.close(timeout=1)
+    assert _setting_lines(capsys) == [lapsed]
+
+
+def test_a_named_row_with_no_rate_today_is_said_to_leave_the_corrected_requests_unpriced(tmp_path, capsys):
+    """The model the name matches has no rate today (a promotion that ended): correcting the declaration
+    would leave its echoed requests unpriced, and the advice says so. Each side reads its own table."""
+    path = tmp_path / "p.json"
+    path.write_text(json.dumps({"models": {CLAUDE: {**T.models[CLAUDE], "valid_until": "2020-01-01"}}}))
+    table = PriceTable.load(str(path))
+    assert table.rates_for(CLAUDE) is None and table.rates_for("claude-opus-5") is not None
+    plain = _misnamed(CLAUDE, CLAUDE, "claude-opus-5")
+    lapsed = plain[:-1] + f" ('{CLAUDE}' has no rate today, so its requests would then be unpriced)."
+    entry = _foundry(Collector(Ledger(":memory:"), table), 0, CLAUDE, CLAUDE, "claude-opus-5")
+    assert entry.priced_model == "azure/us/claude-opus-5" and entry.cost is not None  # the declared price
+    assert _setting_lines(capsys) == [lapsed]
+    for prices, expected in ((str(path), lapsed), (None, plain)):  # an edge with the lapsed table, then the built-in
+        edge = _remote_edge(f"{CLAUDE}=claude-opus-5@us", prices=prices)
+        edge._forward = lambda *a, **k: (200, claude_reply(CLAUDE))
+        edge.handle("anthropic", {"model": CLAUDE, "max_tokens": 8, "messages": MESSAGES}, {},
+                    azure=azure_route("/anthropic/v1/messages"))
+        edge.close(timeout=1)
+        assert _setting_lines(capsys) == [expected]
+
+
+def test_a_name_of_the_other_provider_s_model_is_not_warned_of(capsys):
+    """A declared model must be the provider's own (`azure_pricing`): an Azure OpenAI deployment named like a
+    Claude row, or a Foundry one named like a GPT row, could not be declared as that model, so the advice to
+    correct the declaration does not apply. The price stays the declared one."""
+    openai_path = "/openai/deployments/claude-haiku-4-5/chat/completions"
+    proxy = PrefixwiseProxy(upstream_url="https://my-resource.openai.azure.com", mock=False, ledger_path=":memory:",
+                            azure_deployments=f"claude-haiku-4-5={GPT}@us", collector_url="")
+    proxy._forward = lambda *a, **k: (200, chat_reply("claude-haiku-4-5"))
+    _, entry = proxy.handle("openai", {"messages": MESSAGES}, {}, azure=azure_route(openai_path))
+    assert entry.priced_model == f"azure/us/{GPT}"
+    foundry = PrefixwiseProxy(upstream_url="https://r.services.ai.azure.com", mock=False, ledger_path=":memory:",
+                              azure_deployments=f"{GPT}={CLAUDE}@us", collector_url="")
+    foundry._forward = lambda *a, **k: (200, claude_reply(GPT))
+    _, entry = foundry.handle("anthropic", {"model": GPT, "max_tokens": 8, "messages": MESSAGES}, {},
+                              azure=azure_route("/anthropic/v1/messages"))
+    assert entry.priced_model == f"azure/us/{CLAUDE}"
+    for edge, args in ((_remote_edge(f"claude-haiku-4-5={GPT}@us"), ("openai", {"messages": MESSAGES}, {})),
+                       (_remote_edge(f"{GPT}={CLAUDE}@us"),
+                        ("anthropic", {"model": GPT, "max_tokens": 8, "messages": MESSAGES}, {}))):
+        edge._forward = proxy._forward if args[0] == "openai" else foundry._forward
+        edge.handle(*args, azure=azure_route(openai_path if args[0] == "openai" else "/anthropic/v1/messages"))
+        edge.close(timeout=1)
+    c = Collector(Ledger(":memory:"), T)
+    assert _gpt(c, 0, "claude-haiku-4-5", "claude-haiku-4-5", GPT).priced_model == f"azure/us/{GPT}"
+    assert _foundry(c, 1, GPT, GPT, CLAUDE).priced_model == f"azure/us/{CLAUDE}"
+    assert _setting_lines(capsys) == []
+    # the same deployment path, named like a row of its own provider's: warned of, on the edge and the collector
+    same = f"/openai/deployments/{GPT}/chat/completions"
+    for edge in (PrefixwiseProxy(upstream_url="https://my-resource.openai.azure.com", mock=False,
+                                 ledger_path=":memory:", azure_deployments=f"{GPT}={GPT62}@us", collector_url=""),
+                 _remote_edge(f"{GPT}={GPT62}@us")):
+        edge._forward = lambda *a, **k: (200, chat_reply(GPT))
+        _, entry = edge.handle("openai", {"messages": MESSAGES}, {}, azure=azure_route(same))
+        edge.close(timeout=1)
+        assert _setting_lines(capsys) == [_misnamed(GPT, GPT, GPT62)]
+
+
+def test_a_row_of_no_provider_s_is_warned_of_as_the_provider_s(tmp_path, capsys):
+    """A row of a price file of your own that names no provider may be declared on either, so a deployment
+    named like it is warned of as one named like a row of its provider's."""
+    path = tmp_path / "p.json"
+    row = {k: v for k, v in T.models[GPT].items() if k != "provider"}
+    path.write_text(json.dumps({"models": {"my-model": row}}))
+    table = PriceTable.load(str(path))
+    assert table.row_of("my-model")[1].get("provider") is None
+    _gpt(Collector(Ledger(":memory:"), table), 0, "my-model", "my-model", GPT)
+    assert _setting_lines(capsys) == [_misnamed("my-model", "my-model", GPT)]
+    # and with no provider to check against, as for the declared model, any row's name is told
+    from prefixwise.pricing import azure_priced_as
+    assert azure_priced_as(GPT, GPT, "us", GPT62, T, None, GPT) == (f"azure/us/{GPT62}", False, False, GPT)
+    assert azure_priced_as(CLAUDE, CLAUDE, "us", GPT, T, "openai", CLAUDE)[3] is None
+
+
+def test_a_response_that_names_no_model_is_warned_of_as_an_echo(capsys):
+    """With no response model the request's stands in, and on Azure that is the deployment's name: priced as
+    declared, and warned of as an echo is."""
+    c = Collector(Ledger(":memory:"), T)
+    for i, answered in enumerate((None, "")):
+        entry = _gpt(c, i, f"{GPT}", answered, GPT62)
+        assert entry.priced_model == f"azure/us/{GPT62}"
+    edge = _remote_edge(f"{GPT}={GPT62}@us")
+    edge._forward = lambda *a, **k: (200, {**chat_reply(GPT), "model": None})
+    edge.handle("openai", {"model": GPT, "messages": MESSAGES}, {}, azure=azure_route("/openai/v1/chat/completions"))
+    edge.close(timeout=1)
+    assert _setting_lines(capsys) == [_misnamed(GPT, GPT, GPT62)] * 2

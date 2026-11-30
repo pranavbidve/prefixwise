@@ -70,8 +70,8 @@ from .fingerprint import Fingerprinter, cache_markers, without_cache_markers
 from .fixes import apply_fixes, auto_breakpoints, cache_key_for, parse_fixes
 from . import api
 from .pricing import PriceTable, breakdown, cache_reported, completion_tokens_of, normalize_usage  # noqa: F401 (re-exported)
-from .pricing import (AZURE_SETTING, WarnOnce, azure_declared, azure_passed_over_warning, azure_priced_as,
-                      azure_substitution_warning,
+from .pricing import (AZURE_SETTING, WarnOnce, azure_declared, azure_misnamed_warning,
+                      azure_passed_over_warning, azure_priced_as, azure_substitution_warning,
                       parse_azure_deployments, vertex_location)
 from .engines import azure_host, host_in
 from .ledger import Ledger, LedgerEntry
@@ -1499,7 +1499,7 @@ class PrefixwiseProxy:
                                                       prompt_tokens)
         rec = self._record(ctx, status, fps, usage=usage, payload=payload, engine_verdict=verdict)
         if rec.azure_model and getattr(self.collector, "remote", False):
-            self._warn_passed_over(rec)  # (a local collector warns as it prices)
+            self._warn_azure_pricing(rec)  # (a local collector warns as it prices)
         result, entry = self.collector.ingest(rec)
         with self._lock:
             self._release_prefix(ctx, done_session=ctx["session_id"])
@@ -1680,21 +1680,30 @@ class PrefixwiseProxy:
         found = azure_route(path)
         return found if found is not None and self._azure_upstream(found["provider"]) else None
 
-    def _warn_passed_over(self, rec) -> None:
-        """An edge sending its records to a remote collector says, once per deployment, when the model
-        declared behind a deployment is passed over for a different model the response names, or priced in
-        place of a response of its family that the table has no row for (the collector, which prices it,
-        says so too). Each says what this version's pricing does with the edge's own table: the edge
-        cannot tell which version the collector is, and an older one prices as its own version does."""
+    def _warn_azure_pricing(self, rec) -> None:
+        """An edge sending its records to a remote collector prints the three warnings of how an Azure
+        record was priced, each once per deployment and under its own key kind, as the collector, which
+        prices it, prints them too: the model declared behind a deployment is passed over for a different
+        model the response names ("passed over"); it is priced in place of a response of its family that
+        the table has no row for ("same family"); or it is priced for a response that echoes a deployment
+        named like another row of the provider's (or names no model: "named like", #209). Each says what
+        this version's pricing does with the edge's own table: the edge cannot tell which version the
+        collector is, and an older one prices as its own version does."""
         deployment = rec.azure_deployment or rec.model
-        priced, passed, substituted = azure_priced_as(rec.model, rec.response_model, rec.azure_zone,
-                                                      rec.azure_model, self.collector.prices, rec.provider, deployment)
+        priced, passed, substituted, misnamed = azure_priced_as(
+            rec.model, rec.response_model, rec.azure_zone, rec.azure_model, self.collector.prices, rec.provider,
+            deployment)
         if passed and self._azure_warned.first(("passed over", deployment)):
             print(azure_passed_over_warning(deployment, rec.azure_model, rec.response_model or rec.model),
                   file=sys.stderr)
         if substituted and self._azure_warned.first(("same family", deployment)):
             print(azure_substitution_warning(deployment, rec.response_model or rec.model, rec.azure_model,
                                              priced=self.collector.prices.rates_for(priced) is not None),
+                  file=sys.stderr)
+        if misnamed and self._azure_warned.first(("named like", deployment)):
+            print(azure_misnamed_warning(deployment, misnamed, rec.azure_model,
+                                         priced=self.collector.prices.rates_for(priced) is not None,
+                                         named_priced=self.collector.prices.rates_for(misnamed) is not None),
                   file=sys.stderr)
 
     def azure_pricing(self, deployment, provider: str, sent_model=None) -> dict:
