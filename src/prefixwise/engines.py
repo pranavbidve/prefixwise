@@ -568,6 +568,17 @@ def azure_host(url: str | None) -> bool:
     return host_in(url, AZURE_HOSTS)
 
 
+def gemini_host(url: str | None) -> bool:
+    """The URL's host serves Gemini's generateContent (see url_host): the Gemini API
+    (generativelanguage.googleapis.com) or Vertex AI (aiplatform.googleapis.com, the global endpoint;
+    <location>-aiplatform.googleapis.com, a regional one; aiplatform.<us|eu>.rep.googleapis.com, the
+    multi-regional ones the google-genai SDK calls for locations `us` and `eu`)."""
+    host = url_host(url)
+    return (host in ("generativelanguage.googleapis.com", "aiplatform.googleapis.com")
+            or host.endswith("-aiplatform.googleapis.com")
+            or (host.startswith("aiplatform.") and host.endswith(".rep.googleapis.com")))
+
+
 def probe_upstream(upstream_url: str, timeout: float = 1.5, api_key: str | None = None) -> dict:
     """What is behind --upstream, from the endpoints the engines serve: {"engine": "vllm" | "sglang" |
     None, "version": str | None, "publishes_events": bool | None, "cache_report": bool | None,

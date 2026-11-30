@@ -183,8 +183,10 @@ fallback model's turn in a thread, and neither does the edge.
 ### 1.2 Gemini (`generateContent`)
 
 Gemini's own API is read (`src/prefixwise/gemini.py`) and priced under provider `gemini`, by the same
-rules as every other provider. No edge records it yet: the proxy routes, the LiteLLM callback,
-`prefixwise.wrap` and the mock come in later steps of #173. The request and response shapes are
+rules as every other provider. The proxy records it, in front of Google's Gemini hosts (the Gemini
+API's and Vertex AI's `generateContent` and `streamGenerateContent`, with the model, and on Vertex AI the
+location, from the URL: docs/GUIDE.md); the LiteLLM callback, `prefixwise.wrap` and the mock come in
+later steps of #173. The request and response shapes are
 Google's REST reference (`GenerateContentRequest`, `GenerateContentResponse`), and both spellings of a
 field are read (`systemInstruction` and `system_instruction`).
 

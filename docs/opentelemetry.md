@@ -50,16 +50,17 @@ notice; it never stops the proxy or your app.
 
 | Attribute | Value |
 |---|---|
-| span name, kind | `chat {model}`, CLIENT (`prefixwise.cache`, INTERNAL in `cause` mode) |
-| `gen_ai.operation.name` | `chat` |
-| `gen_ai.provider.name` | the well-known value for the actual provider when Prefixwise knows it: `anthropic`, `openai`, `aws.bedrock`, `gcp.vertex_ai`, `azure.ai.openai`, `groq`, `deepseek`, `mistral`, `x_ai`, ... (from LiteLLM's provider, or the proxy's upstream host); otherwise `openai` for OpenAI-compatible servers (vLLM, SGLang) and `anthropic` for Anthropic's format |
+| span name, kind | `chat {model}`, CLIENT (`prefixwise.cache`, INTERNAL in `cause` mode); `generate_content {model}` for Gemini's own API through the proxy |
+| `gen_ai.operation.name` | `chat`; `generate_content` for Gemini's own API (`generateContent`, `streamGenerateContent`) |
+| `gen_ai.provider.name` | the well-known value for the actual provider when Prefixwise knows it: `anthropic`, `openai`, `aws.bedrock`, `gcp.vertex_ai`, `azure.ai.openai`, `groq`, `deepseek`, `mistral`, `x_ai`, ... (from LiteLLM's provider, or the proxy's upstream host; Gemini through the proxy: `gcp.gemini` on the Gemini API's paths, `gcp.vertex_ai` on Vertex AI's); otherwise `openai` for OpenAI-compatible servers (vLLM, SGLang) and `anthropic` for Anthropic's format |
 | `openai.api.type`, `openai.request/response.service_tier` | OpenAI only: `chat_completions` or `responses`; the tier when sent or returned |
 | `server.address`, `server.port` | the proxy's upstream (not set in process, where Prefixwise does not see the URL) |
-| `gen_ai.request.model`, `.max_tokens`, `.seed`, `.choice.count` (when not 1), `.previous_response.id`, `.stream` (only when streaming) | from the request |
-| `gen_ai.response.model`, `.id`, `.finish_reasons` | from the response |
+| `gen_ai.request.model`, `.max_tokens`, `.seed`, `.choice.count` (when not 1), `.previous_response.id`, `.stream` (only when streaming) | from the request (Gemini: the model from the URL, and `generationConfig`'s `maxOutputTokens`, `seed` and `candidateCount`) |
+| `gen_ai.response.model`, `.id`, `.finish_reasons` | from the response (Gemini: `modelVersion`, `responseId` and each candidate's `finishReason`, on a stream from its chunks) |
 | `gen_ai.usage.input_tokens` | all prompt tokens, cache reads and writes included (for Anthropic, `input_tokens + cache_read + cache_creation`, as the spec computes it). Set only when the provider reported usage |
 | `gen_ai.usage.cache_read.input_tokens`, `gen_ai.usage.cache_write.input_tokens` | when non-zero |
 | `gen_ai.usage.output_tokens` | |
+| Gemini's usage | from `usageMetadata` (a stream's last chunk that carries one): input is `promptTokenCount`, which includes the cache read, `cachedContentTokenCount`, plus `toolUsePromptTokenCount`, which Google reports apart (as the GenAI registry's reference google-genai instrumentation counts it; the ledger's prompt tokens leave it out); output is `candidatesTokenCount` plus `thoughtsTokenCount`, and `gen_ai.usage.reasoning.output_tokens` is `thoughtsTokenCount` when reported; no cache write, which Gemini does not report |
 | `gen_ai.conversation.id` | the session id, only when the client gave one: never one Prefixwise made up, and never a user id used as a session (Anthropic `metadata.user_id`, LiteLLM's `user`) |
 | `gen_ai.conversation.compacted` | `true` when the client signalled a compaction |
 | `prefixwise.cache.cause` | the miss cause (`none` for a hit; see the README's cause table) |

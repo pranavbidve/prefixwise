@@ -6,7 +6,8 @@ records becomes a span.
 
     PREFIXWISE_OTEL=1 (or genai)  a GenAI client span, per OpenTelemetry's GenAI semantic
                                   conventions (Anthropic and OpenAI pages, Nov 2026): name
-                                  `chat {model}`, kind CLIENT, gen_ai.* usage including
+                                  `chat {model}` (Gemini: `generate_content {model}`), kind CLIENT,
+                                  gen_ai.* usage including
                                   gen_ai.usage.cache_read/cache_write.input_tokens, plus
                                   prefixwise.* attributes.
     PREFIXWISE_OTEL=cause         a separate INTERNAL span `prefixwise.cache` with only the
@@ -28,6 +29,7 @@ import time
 from urllib.parse import urlsplit
 
 from . import __version__
+from .gemini import field as gemini_field, read_response as gemini_response
 
 MODES = {"1": "genai", "true": "genai", "yes": "genai", "on": "genai", "genai": "genai", "cause": "cause"}
 
@@ -152,10 +154,32 @@ class Spans:
         verdict = entry.cause is not None
 
         attrs: dict = {}
+        # Gemini's own API (generateContent): the operation the GenAI registry names for it, and its request settings
+        # (generationConfig) and response fields (usageMetadata, modelVersion, responseId, each candidate's
+        # finishReason) put where the attributes below read every other provider's.
+        gemini = entry.provider == "gemini"
+        extra_input, reasoning = 0, None
+        if gemini:
+            seen = gemini_response(payload)
+            # The span's input is the whole input across modalities (the GenAI registry's input_tokens), as the
+            # registry's reference google-genai instrumentation computes it: promptTokenCount plus
+            # toolUsePromptTokenCount, which Google reports apart (the ledger keeps the prompt alone). Reasoning
+            # output is thoughtsTokenCount, already in output_tokens.
+            extra_input = _int(gemini_field(seen["usage"], "toolUsePromptTokenCount")) or 0
+            reasoning = _int(gemini_field(seen["usage"], "thoughtsTokenCount"))
+            config = gemini_field(body, "generationConfig")
+            config = config if isinstance(config, dict) else {}
+            candidates = gemini_field(payload, "candidates")
+            payload = {"usage": seen["usage"], "model": seen["response_model"], "id": seen["response_id"],
+                       "choices": [{"finish_reason": gemini_field(c, "finishReason")}
+                                   for c in (candidates if isinstance(candidates, list) else []) if isinstance(c, dict)]}
+            body = {"max_tokens": gemini_field(config, "maxOutputTokens"), "seed": gemini_field(config, "seed"),
+                    "n": gemini_field(config, "candidateCount")}
         if self.mode == "genai":
-            name, kind = f"chat {entry.model}", SpanKind.CLIENT
+            operation = "generate_content" if gemini else "chat"
+            name, kind = f"{operation} {entry.model}", SpanKind.CLIENT
             gp = ctx.get("genai_provider") or provider_name(upstream=upstream) or entry.provider
-            attrs["gen_ai.operation.name"] = "chat"
+            attrs["gen_ai.operation.name"] = operation
             attrs["gen_ai.provider.name"] = gp
             attrs["gen_ai.request.model"] = entry.model
             if upstream:
@@ -198,8 +222,10 @@ class Spans:
             if verdict and payload.get("usage"):  # counts the provider reported; none reported, none set
                 # input_tokens includes cache reads and writes (the spec's rule for Anthropic, whose
                 # own input_tokens excludes them); the cache counts only when non-zero.
-                attrs["gen_ai.usage.input_tokens"] = int(entry.prompt_tokens)
+                attrs["gen_ai.usage.input_tokens"] = int(entry.prompt_tokens) + extra_input
                 attrs["gen_ai.usage.output_tokens"] = int(entry.completion_tokens or 0)
+                if reasoning is not None:
+                    attrs["gen_ai.usage.reasoning.output_tokens"] = reasoning
                 if entry.cached_tokens:
                     attrs["gen_ai.usage.cache_read.input_tokens"] = int(entry.cached_tokens)
                 if entry.cache_write_tokens:
