@@ -5,7 +5,8 @@ the 1.2 tokens a word the probe assumes). The cached prefix is systemInstruction
 - `fake-flash` reads the longest prefix shared with an earlier request, rounded down to 256-token blocks.
 - `fake-g4` follows Google's documented Gemini 4 rule: when the whole previous request is a prefix, a request
   that adds 2,050 tokens or more reads all of it, and a smaller one reads all but its last 2,050 tokens. It
-  refuses explicit caching, with an error body that names a GCP project number.
+  refuses explicit caching with a 403 SERVICE_DISABLED body, which names a GCP project number five times.
+- `fake-g4b` applies the same rule, then rounds the read down to 4,096-token blocks.
 - `fake-nomulti` refuses any request with a model turn in it.
 Nothing under 512 tokens is read. cachedContentTokenCount is left out when nothing is read, as Gemini does.
 `/v1` refuses systemInstruction with an error that echoes the key it was sent. The first big call is answered
@@ -29,8 +30,23 @@ import probe  # noqa: E402
 KEY = "AIzaFAKE-test-key-0123456789abcdef"
 PROJECT = "987654321098"
 BLOCK, MINIMUM, G4_STEP = 256, 512, 2050
-MODELS = ("fake-flash", "fake-g4", "fake-nomulti")
+MODELS = ("fake-flash", "fake-g4", "fake-g4b", "fake-nomulti")
 SERVED = {"gemini-3.7-flash": "gemini-3.8-flash"}
+
+
+def service_disabled(project):
+    """A 403 SERVICE_DISABLED body, reconstructed from the shape Google's APIs return."""
+    url = f"https://console.developers.google.com/apis/api/generativelanguage.googleapis.com/overview?project={project}"
+    msg = (f"Generative Language API has not been used in project {project} before or it is disabled. Enable it by "
+           f"visiting {url} then retry. If you enabled this API recently, wait a few minutes for the action to "
+           "propagate to our systems and retry.")
+    return {"error": {"code": 403, "message": msg, "status": "PERMISSION_DENIED", "details": [
+        {"@type": "type.googleapis.com/google.rpc.ErrorInfo", "reason": "SERVICE_DISABLED", "domain": "googleapis.com",
+         "metadata": {"consumer": f"projects/{project}", "service": "generativelanguage.googleapis.com",
+                      "activationUrl": url, "containerInfo": project, "serviceTitle": "Generative Language API"}},
+        {"@type": "type.googleapis.com/google.rpc.LocalizedMessage", "locale": "en-US", "message": msg},
+        {"@type": "type.googleapis.com/google.rpc.Help",
+         "links": [{"description": "Google developers console API activation", "url": url}]}]}}
 
 
 def words_of(obj):
@@ -81,6 +97,8 @@ class Fake:
                 read = best if len(toks) - best >= G4_STEP else best - G4_STEP
             else:
                 read = best
+            if model.endswith("g4b"):
+                read = max(read, 0) // 4096 * 4096
         else:
             read = best // BLOCK * BLOCK
         return read if read >= MINIMUM else 0
@@ -147,8 +165,7 @@ class Handler(BaseHTTPRequestHandler):
         if path == "/v1beta/cachedContents":
             model = body["model"].removeprefix("models/")
             if "g4" in model:
-                return self.reply(400, {"error": {"code": 400, "message": "explicit caching is not supported",
-                                                  "details": [{"metadata": {"consumer": f"projects/{PROJECT}"}}]}})
+                return self.reply(403, service_disabled(PROJECT))
             name = f"cachedContents/c{len(FAKE.caches)}"
             FAKE.caches[name] = (model, FAKE.tokens(body))
             return self.reply(200, {"name": name, "model": body["model"],
@@ -267,9 +284,9 @@ def test_quick_run_against_the_fake(server, tmp_path, capsys, monkeypatch):
     assert rec["preflight"]["fake-nomulti"]["multiturn"] is False
     status = {(e["model"], e["experiment"]): e["status"] for e in rec["experiments"]}
     per_model = [n for n in probe.EXPERIMENTS if n not in probe.PER_RUN]
-    for m in ("fake-flash", "fake-g4"):
+    for m in ("fake-flash", "fake-g4", "fake-g4b"):
         for name in per_model:
-            if (m, name) != ("fake-g4", "explicit"):
+            if (m, name) not in (("fake-g4", "explicit"), ("fake-g4b", "explicit")):
                 assert status[(m, name)] in ("ok", "partial"), (m, name, status[(m, name)])
     # One failed experiment is recorded, and the ones after it still ran.
     assert status[("fake-g4", "explicit")] == "failed"
@@ -296,8 +313,9 @@ def test_quick_run_against_the_fake(server, tmp_path, capsys, monkeypatch):
     s = rec["summary"]["fake-flash"]
     assert s["order"]["order"] == "systemInstruction before tools"
     assert s["order"]["contents"].startswith("not placed")
-    assert "blocks of about 256" in s["growth"]["reads"]["text"]
-    assert s["read pattern (growth, stream, bigstep, short, idle)"]["pattern"] == "blocks"
+    flash = s["read pattern (growth, stream, bigstep, short, idle)"]
+    assert flash["pattern"] == "blocks" and flash["block"] == 256 and not flash["outliers"]
+    assert s["growth"]["reads"].startswith("against the pooled fit (blocks, blocks 256)")
     assert s["stream"]["same as not streamed"] == "yes, turn for turn"
     assert s["explicit"]["promptTokenCount includes the cache"] == "yes"
     assert s["openai"]["reports prompt_tokens_details.cached_tokens"] is True
@@ -309,9 +327,20 @@ def test_quick_run_against_the_fake(server, tmp_path, capsys, monkeypatch):
 
     # Gemini 4's rule is recognised from what was measured: the tail, and a bracket around the threshold.
     g = rec["summary"]["fake-g4"]["read pattern (growth, stream, bigstep, short, idle)"]
-    assert g["pattern"] == "fixed tail" and g["tail"] == G4_STEP
+    assert g["pattern"] == "fixed tail" and g["tail"] == G4_STEP and not g["outliers"]
     lo, hi = g["threshold between"]
     assert lo < G4_STEP <= hi
+    big = rec["summary"]["fake-g4"]["bigstep"]["reads"]
+    assert ": tail" in big and ": whole" in big and "outlier" not in big
+    # The same rule with 4,096-token blocks after it: bigstep's placement keeps the tail visible.
+    gb = rec["summary"]["fake-g4b"]["read pattern (growth, stream, bigstep, short, idle)"]
+    assert gb["pattern"] == "fixed tail, then blocks" and gb["block"] == 4096 and not gb["outliers"]
+    assert gb["tail range"][0] <= G4_STEP <= gb["tail range"][1]
+    lo, hi = gb["threshold between"]
+    assert lo < G4_STEP <= hi
+    assert ": tail" in rec["summary"]["fake-g4b"]["bigstep"]["reads"]
+    # Identical repeats alone cannot make a fit.
+    assert rec["summary"]["fake-nomulti"]["read pattern (growth, stream, bigstep, short, idle)"]["pattern"] == "too few"
     assert rec["summary"]["fake-g4"]["order"]["order"] == "systemInstruction before tools"
     assert rec["summary"]["fake-g4"]["minimum"]["smallest prefix read"] >= MINIMUM
 
@@ -333,6 +362,23 @@ def test_the_cap_stops_each_model(server, tmp_path, capsys, monkeypatch):
     spent = sum(probe.prompt_tokens(c["usage"]) or 0 for c in calls if c.get("usage"))
     assert skipped and spent <= cap
     assert "skipped: budget cap" in capsys.readouterr().out
+
+
+def test_the_cap_is_per_model_not_shared(server, tmp_path, monkeypatch):
+    monkeypatch.setenv("GEMINI_API_KEY", KEY)
+    cap = 20000
+    assert run(server, tmp_path, "--only", "growth", "--max-prompt-tokens", str(cap),
+               models=("fake-flash", "fake-g4")) == 0
+    rec = json.loads(next(tmp_path.glob("*.json")).read_text())
+    spent, sent = {}, {}
+    for e in rec["experiments"]:
+        for c in e["calls"]:
+            if c.get("usage"):
+                spent[c["model"]] = spent.get(c["model"], 0) + (probe.prompt_tokens(c["usage"]) or 0)
+            if e["experiment"] == "growth" and c.get("status") == 200:
+                sent[c["model"]] = sent.get(c["model"], 0) + 1
+    assert set(sent) == {"fake-flash", "fake-g4"}  # a shared cap would leave the second model nothing
+    assert all(v <= cap for v in spent.values()) and sum(spent.values()) > cap
 
 
 def test_a_cache_the_experiment_could_not_delete_is_deleted_at_the_end(server, tmp_path, capsys, monkeypatch):
@@ -398,6 +444,8 @@ def test_a_redirect_is_not_followed_so_the_key_goes_nowhere_else():
 def test_scrub_and_key_checks():
     assert probe.scrub({"a": [f"x {KEY} y"]}, KEY) == {"a": ["x [REDACTED] y"]}
     assert PROJECT not in probe.scrub(f'"consumer": "projects/{PROJECT}" and project={PROJECT}', KEY)
+    kept = "promptTokenCount 123456 models/gemini-3.8-flash cachedContents/abc123456"
+    assert probe.scrub(kept, KEY) == kept  # token counts and resource names are left alone
     assert probe.key_problem(KEY) is None
     assert probe.key_problem("AIza\nrest-of-a-long-enough-key") and probe.key_problem("x" * 10)
 
@@ -436,10 +484,110 @@ def test_quick_plan_matches_the_readme():
 
 
 def test_read_patterns():
-    assert probe.block_guess([(4075, 6840), (4072, 7564), (8170, 10000)]).endswith("blocks of about 4096 tokens")
-    assert probe.block_guess([(5000, 5010), (6100, 6105)]).startswith("each read is the whole previous prompt")
-    assert probe.block_guess([]) == "no reads"
     steps = [{"previous prompt": p, "added": a, "read": r} for p, a, r in
              [(6000, 1100, 3951), (7100, 1100, 5048), (8200, 2600, 8200), (10800, 1800, 8752), (12600, 0, 10549)]]
-    got = probe.read_pattern(steps)
+    got = probe.fit_reads(steps)
     assert got["pattern"] == "fixed tail" and 2045 <= got["tail"] <= 2055 and got["threshold between"] == [1800, 2600]
+    assert probe.fit_reads([])["pattern"] == "no reads"
+    whole = [{"previous prompt": p, "added": 900, "read": p - 5} for p in (5000, 6000, 7000)]
+    assert probe.fit_reads(whole)["pattern"] == "whole"
+    # The reads of 2026-11-24 (~20 under multiples of 4,096) fit 4,096-token blocks.
+    seen = [{"previous prompt": p, "added": a, "read": r} for p, a, r in ((6115, 725, 4075), (6840, 724, 4072),
+                                                                           (9000, 1000, 8170))]
+    got = probe.fit_reads(seen)
+    assert got["pattern"] == "blocks" and got["block"] == 4096
+
+
+def test_one_partial_read_is_an_outlier_not_a_failure():
+    steps = [{"label": f"t{i}", "experiment": "growth", "previous prompt": p, "added": 1100, "read": p - 2050}
+             for i, p in enumerate((6000, 7100, 8200, 9300, 10400))]
+    steps += [{"label": "big", "experiment": "bigstep", "previous prompt": 9000, "added": 4100, "read": 9000}]
+    steps += [{"label": "stray", "experiment": "short", "previous prompt": 12000, "added": 0, "read": 4096}]
+    got = probe.fit_reads(steps)
+    assert got["pattern"] == "fixed tail" and got["tail"] == 2050
+    assert [o["label"] for o in got["outliers"]] == ["stray"] and got["threshold between"] == [1100, 4100]
+
+
+def test_identical_repeats_under_blocks_are_not_a_tail():
+    steps = [{"label": f"repeat {i}", "previous prompt": 8492, "added": 0, "read": 8192} for i in range(5)]
+    assert probe.fit_reads(steps)["pattern"] == "too few"
+
+
+def test_a_single_tail_read_is_not_a_tail():
+    # One small addition read short; the larger ones read whole. One prompt cannot establish a tail.
+    steps = [{"label": f"t{i}", "previous prompt": p, "added": 2600, "read": p} for i, p in enumerate((5000, 7600, 10200))]
+    steps += [{"label": "one", "previous prompt": 12800, "added": 900, "read": 12800 - 2050}]
+    got = probe.fit_reads(steps)
+    assert got["pattern"] == "whole" and [o["label"] for o in got["outliers"]] == ["one"]
+    # Nor can three repeats of one prompt, beside reads that are whole.
+    repeats = [{"label": f"r{i}", "previous prompt": 12800, "added": 0, "read": 12800 - 2050} for i in range(3)]
+    got = probe.fit_reads(steps[:3] + repeats)
+    assert not got["pattern"].startswith("fixed tail")
+
+
+def test_blocks_and_a_tail_then_blocks_are_fitted():
+    prompts = (4941, 6026, 7111, 8196, 9281, 10366, 11451, 12536)
+    plain = [{"label": str(p), "previous prompt": p, "added": 1085, "read": p // 4096 * 4096} for p in prompts]
+    got = probe.fit_reads(plain)
+    assert got["pattern"] == "blocks" and got["block"] == 4096
+    tailed = [{"label": str(p), "previous prompt": p, "added": 1085, "read": (p - 2050) // 4096 * 4096}
+              for p in prompts]
+    tailed += [{"label": "big", "previous prompt": 9043, "added": 4102, "read": 8192}]
+    got = probe.fit_reads([x for x in tailed if x["read"] > 0])
+    assert got["pattern"] == "fixed tail, then blocks" and got["block"] == 4096
+    assert got["tail range"][0] <= 2050 <= got["tail range"][1] and got["threshold between"] == [1085, 4102]
+
+
+def test_a_key_or_number_cut_by_truncation_leaves_no_fragment(tmp_path, capsys):
+    class Stub:
+        key = KEY
+
+        def request(self, call):  # the print keeps 160 characters, the record 1,000: both cut through something
+            body = "x" * 148 + f"project {PROJECT}"  # the number starts at 156
+            return 400, body + "y" * (995 - len(body)) + KEY + "z" * 50, 0.1, []
+
+    record = {"experiments": []}
+    runner = probe.Runner(record, Stub(), 0, 0, None, out=tmp_path / "r.json", key=KEY)
+    ctx = probe.Ctx("m", 7, None, None)
+    exp = runner.start(ctx, "growth")
+    runner.send(probe.Call("t", "POST", "/v1beta/models/m:generateContent", {"contents": []}), ctx, exp)
+    runner.save()
+    assert KEY[:5] not in (tmp_path / "r.json").read_text()
+    assert PROJECT[:4] not in capsys.readouterr().out
+
+
+def test_each_scrubbing_layer_holds_on_its_own(tmp_path, capsys, monkeypatch, server):
+    # The record as saved, whatever reached it.
+    runner = probe.Runner({"experiments": [], "note": f"{KEY} projects/{PROJECT}"}, None, 0, 0, None,
+                          out=tmp_path / "r.json", key=KEY)
+    runner.save()
+    saved = (tmp_path / "r.json").read_text()
+    assert KEY not in saved and PROJECT not in saved
+    # Every print.
+    runner.say(f"leak {KEY} project {PROJECT}")
+    out = capsys.readouterr().out
+    assert KEY not in out and PROJECT not in out
+    # The .md summary, whatever the analysis wrote into it.
+    monkeypatch.setenv("GEMINI_API_KEY", KEY)
+    monkeypatch.setattr(probe, "summary_md", lambda record: f"# leak {KEY} project {PROJECT}\n")
+    runs = tmp_path / "runs"
+    assert run(server, runs, "--only", "rerouted", models=("fake-flash",)) == 0
+    md = next(runs.glob("*.md")).read_text()
+    assert KEY not in md and PROJECT not in md
+
+
+def test_every_form_of_a_project_number_is_scrubbed_and_the_readme_grep_finds_them():
+    body = service_disabled(PROJECT)
+    raw = json.dumps(body)
+    assert raw.count(PROJECT) >= 5
+    assert PROJECT not in probe.scrub(raw, KEY)
+    assert PROJECT not in json.dumps(probe.scrub(body, KEY))
+    record = json.dumps({"error": raw})  # the run JSON holds an error body as a string, its quotes escaped
+    assert PROJECT not in probe.scrub(record, KEY)
+    readme = (ROOT / "experiments" / "gemini" / "README.md").read_text()
+    grep = re.compile(re.search(r"grep -nEi '([^']+)' experiments/gemini/runs", readme)[1], re.IGNORECASE)
+    forms = [f"project {PROJECT}", f"project={PROJECT}", f'containerInfo\\": \\"{PROJECT}', f"projects/{PROJECT}"]
+    for form in forms:
+        assert form in record, form
+        assert grep.search(form), form
+    assert not grep.search(json.dumps({"error": probe.scrub(raw, KEY)}))

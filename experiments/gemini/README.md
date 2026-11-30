@@ -31,9 +31,15 @@ Google's caching page (`https://ai.google.dev/gemini-api/docs/caching`, read 202
 - **No explicit caching on Gemini 4:** "Explicit caching is not supported for Gemini 4 models."
 
 The probe takes none of this on trust:
-- `bigstep` adds ~1.8k to ~2.5k tokens a turn, either side of 2,050. The summary reports the tail it measured
-  (how far short of the previous prompt the reads stop), and the additions on either side of where the tail
-  goes away.
+- `bigstep` adds ~4.1k, ~1.9k, ~2.2k and ~1.5k tokens, on both sides of 2,050.
+  - Its small additions, and its first large one, follow prompts ~850 tokens above a multiple of 4,096. So a
+    2,050-token tail would lower the read by a whole block even if reads were also rounded to 4,096-token blocks,
+    as they seemed to be on 2026-11-24.
+  - The summary fits the reads of every session to a model: the whole previous prompt, rounded or not, or the
+    prompt less a fixed tail, then rounded or not. It reports the tail it measured and the additions on either
+    side of where the tail goes away. Reads the fit does not explain are listed as outliers.
+  - A tail is reported only when at least two different previous prompts show it, so repeats of one request
+    can't fake one.
 - `minimum` brackets 4,096.
 
 Two notes from Google's other guides:
@@ -95,10 +101,11 @@ Never paste it into a cell, never print it, and never commit it or a notebook th
    The full run repeats every experiment of the quick run, which gives a second sample of each. If money is
    tight, `!python experiments/gemini/probe.py --full --only idle --yes` sends only the long idle gaps and the preflight (30 requests,
    ~154k prompt tokens, about $0.14 at most).
-7. Before sending a run back, check that the JSON holds no project number. This cell should print nothing (the
-   probe already scrubs `projects/<number>`):
+7. Before sending a run back, check that the JSON holds no GCP project number. This cell should print nothing.
+   The probe already scrubs the forms Google's error bodies use: "project 123…" in a message,
+   `?project=123…` in a URL, `projects/123…` (as in `consumer`), and `containerInfo`.
    ```
-   !grep -nE "projects/[0-9]{5,}|project=[0-9]{5,}" experiments/gemini/runs/*Z-*.json
+   !grep -nEi 'projects/[0-9]{5,}|project[ =:#]+[0-9]{5,}|containerinfo[^0-9]{0,6}[0-9]{5,}' experiments/gemini/runs/*Z-*.json
    ```
 8. Download both runs' files:
    ```python
@@ -120,13 +127,13 @@ in as `interrupted`, and exits with 130.
 
 | Run | Requests | Prompt tokens (est.) | Upper bound, all uncached | Likely, with reads at the cached price | Time |
 |---|---|---|---|---|---|
-| `quick`, the three default models | 182 | ~1,359k | $1.20 | about $0.72 | about 16 min |
-| `full`, the three default models | 194 | ~1,462k | $1.30 | about $0.73 | about 55 min |
-| quick, adding `gemini-4-argon` | +60 | +453k | +$1.88 | about +$1.10 | +5 min |
+| `quick`, the three default models | 182 | ~1,386k | $1.23 | about $0.72 | about 16 min |
+| `full`, the three default models | 194 | ~1,489k | $1.32 | about $0.74 | about 55 min |
+| quick, adding `gemini-4-argon` | +60 | +462k | +$1.92 | about +$1.11 | +5 min |
 
 The totals include `rerouted`: 2 requests and ~28 prompt tokens per run. Per model, a quick run is 60 requests and
-~453k prompt tokens, and a full run is 64 and ~487k. Of the three defaults, `gemini-4-hydrogen` costs the most: $0.71
-at most in a quick run, about $0.41 likely. Its `explicit` experiment is expected to fail, because Gemini 4 caches
+~462k prompt tokens, and a full run is 64 and ~496k. Of the three defaults, `gemini-4-hydrogen` costs the most: $0.72
+at most in a quick run, about $0.42 likely. Its `explicit` experiment is expected to fail, because Gemini 4 caches
 implicitly only. That failure is recorded, and the estimate still counts its tokens.
 
 The probe prints this plan, with the requests, tokens and stopping point per model, before it sends anything, and
@@ -192,7 +199,7 @@ With `--seed` (default 7), the same words come back on a rerun.
 
 ### The quick run, per model
 
-The quick run sends 60 requests and about 453k prompt tokens per model, plus `rerouted` once per run.
+The quick run sends 60 requests and about 462k prompt tokens per model, plus `rerouted` once per run.
 
 <!-- quick-plan -->
 | Experiment | Requests | Prompt tokens (est.) | What it sends |
@@ -200,7 +207,7 @@ The quick run sends 60 requests and about 453k prompt tokens per model, plus `re
 | `preflight` | 4 | ~120 | `GET models/<id>` (free). A 10-token `generateContent` with `thinkingLevel: LOW`, then `low`, then none if refused. A tiny two-turn call with a fixed model turn: if it is refused, `growth`, `stream`, `bigstep` and `idle` are skipped for the model. A 10-token OpenAI-compatible call with `reasoning_effort`, sent again without it if refused |
 | `growth` | 8 | ~66,544 | One conversation, never edited: a ~3.4k-token `systemInstruction`, then a ~1.1k-token user turn added each turn, with a fixed one-line model reply in between. ~4.4k to ~12k tokens, so it crosses 8,192. On Gemini 4 each turn adds under 2,050 tokens |
 | `stream` | 4 | ~24,456 | The first 4 turns of the same words (new nonce), on `streamGenerateContent?alt=sse`; the usage is the last chunk's |
-| `bigstep` | 5 | ~43,885 | One conversation: a ~4.2k-token `systemInstruction` and a short first turn, then turns that add ~2.5k, ~1.8k, ~2.2k and ~2.0k tokens, either side of Gemini 4's 2,050 |
+| `bigstep` | 5 | ~52,825 | One conversation: a ~4.8k-token `systemInstruction` and a short first turn (~4.9k), then turns that add ~4.1k, ~1.9k, ~2.2k and ~1.5k tokens, on both sides of Gemini 4's 2,050, to ~14.7k. The ~1.9k and ~1.5k additions, and the ~4.1k one, follow prompts of ~9.0k, ~13.2k and ~4.9k: each ~850 tokens above a multiple of 4,096, so the tail shows even under 4,096-token blocks |
 | `order` | 6 | ~94,292 | `systemInstruction` ~7k tokens, 6 `tools` ~8.4k, `contents` ~0.3k (both large parts are over 4,096 + 2,050). Sent unchanged twice. Then with only the first tool's description changed at its start, twice with different markers (`CHANGED-A`, `CHANGED-B`). Then with only the `systemInstruction` changed at its start, twice the same way |
 | `minimum` | 15 | ~89,905 | Prefixes of ~2.2k, 3.8k, 4.4k, 5.0k and 6.5k tokens (around 4,096). Each is sent once, then twice extended by a different ~2.4k-token turn, so that Gemini 4's rule can't cut the read. Stops after the first size that reads (15 is the most). Without multi-turn, each prefix is repeated instead |
 | `short` | 6 | ~49,818 | One ~8.3k-token request sent 6 times, with 1, 2, 3, 4 and 5 s between them |
@@ -212,7 +219,7 @@ The quick run sends 60 requests and about 453k prompt tokens per model, plus `re
 <!-- /quick-plan -->
 
 **The full run** is the same, except that `idle` sends a turn after each of 1, 3, 5, 10 and 20 minutes idle (6
-requests and ~51k tokens per model). That makes 64 requests and ~487k tokens per model, and about 39 minutes
+requests and ~51k tokens per model). That makes 64 requests and ~496k tokens per model, and about 39 minutes
 of waiting.
 
 **One sample per gap.** `short` and `idle` send one request per gap, per model.
@@ -241,7 +248,7 @@ To run part of it: `--only order,explicit`. Other flags:
 |---|---|---|
 | `order` | `order` | **Block order.** If only the tools change and a read remains, while only the `systemInstruction` changing leaves none, the `systemInstruction` comes first, and vice versa. Each change is sampled twice, and the larger read counts. Where `contents` sits is not tested: they are under one block. Prefixwise orders its blocks this way to say where a change broke the prefix |
 | `minimum`, and the smallest read anywhere | `minimum` | **Minimum.** The smallest prefix that was read, and the largest that never was. Below the minimum, a miss is "too short to cache", not a cause to name. Taken per model |
-| `growth`, `stream`, `bigstep`, `short`, `idle` | `read pattern`, `reads`, `same as not streamed` | **Rounding and Gemini 4's tail.** For each read, the probe records how far short of the previous prompt it stops, and how much the request added. The summary says whether a read is the whole previous prompt; the prompt rounded down to a block (of what size); or the prompt less a fixed tail (what size, and between which additions it goes away). Prefixwise must not call an unread tail a miss when that tail is the rule. `stream` says whether a streamed call can be judged the same way |
+| `growth`, `stream`, `bigstep`, `short`, `idle` | `read pattern`, `reads`, `same as not streamed` | **Rounding and Gemini 4's tail.** For each read, the probe records how far short of the previous prompt it stops, and how much the request added. All of a model's reads are fitted together. A read is either the whole previous prompt, or the prompt less a fixed tail (what size, and between which additions it goes away). Either way it may also be rounded down to blocks (of what size). Reads that don't fit are listed as outliers, and each experiment's line shows which of its turns fit which way. Prefixwise must not call an unread tail a miss when that tail is the rule. `stream` says whether a streamed call can be judged the same way |
 | `idle` | `idle` | **Lifetime.** The longest gap that still read, and the shortest that read 0. This is an observed lifetime, not a promise; it sets when Prefixwise says `ttl_expired` (#172). One sample per gap |
 | `short` | `short` | How often an unchanged prefix reads nothing or part of itself seconds apart: the rate of the short reads that #171 classifies (`routing_miss`) |
 | `explicit` | `explicit` | Whether `promptTokenCount` includes `cachedContentTokenCount` (the SDK says it does). That decides whether the uncached part is `prompt − cached` |
