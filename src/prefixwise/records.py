@@ -73,7 +73,7 @@ class RecordError(ValueError):
 @dataclass
 class TurnRecord:
     # -- identity --------------------------------------------------------------------------
-    provider: str  # anthropic | openai (any OpenAI-compatible server)
+    provider: str  # anthropic | openai (any OpenAI-compatible server) | gemini (generateContent)
     api: str  # chat | responses
     model: str  # as requested
     session_id: str
@@ -142,7 +142,7 @@ class TurnRecord:
         d = asdict(self)  # deep copies: nested lists are not shared with the record
         # Added in 0.11.4 and almost always False: left out then, so a 0.11.3 collector still reads the record.
         # no_prefix_cache (0.11.7) likewise.
-        for name in ("session_unprotected", "no_prefix_cache"):
+        for name in ("session_unprotected", "no_prefix_cache", "continuation"):  # (continuation: Gemini, 0.12.10)
             if not d["facts"].get(name):
                 d["facts"].pop(name, None)
         # session_shared likewise: left out when False, so an older collector still reads those records

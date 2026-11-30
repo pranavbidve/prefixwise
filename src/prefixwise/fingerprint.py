@@ -53,6 +53,7 @@ BLOCK_ROLES = (
     "user",
     "summary",
     "soft_tokens",
+    "cached_content",  # Gemini: the name of the explicit cache a request reads (prefixwise.gemini)
 )
 
 # Masked hashes are memoised by canonical hash: an agent resends the same

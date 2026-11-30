@@ -36,6 +36,8 @@ from datetime import date
 from dataclasses import dataclass, field
 from importlib import resources
 
+from .gemini import caches_implicitly
+
 RATE_FIELDS = ("input", "output", "cache_read", "cache_write", "cache_write_5m", "cache_write_1h", "cache_write_12h")
 
 
@@ -50,6 +52,10 @@ class Breakdown:
     cache_write: int = 0  # single write count (providers that do not split by TTL; OpenAI's 30-minute writes)
     output: int = 0
     cache_write_12h: int = 0  # OpenAI's writes with 12-hour retention, when its usage splits them out
+    # Gemini's tool-use prompt (toolUsePromptTokenCount): the prompts of the model calls a server-side
+    # tool makes, billed at the input rate. Not part of the request's prompt (`prompt`), which is what a
+    # cache compares and what the long-context tier is chosen by.
+    tool_use_input: int = 0
 
     @property
     def writes(self) -> int:
@@ -83,9 +89,46 @@ def _chat_cached(usage: dict, details: dict) -> int:
     return cached
 
 
+def _gemini(usage: dict, name: str) -> int:
+    """A count of Gemini's `usageMetadata`, in either spelling (`promptTokenCount`, or
+    `prompt_token_count` as the SDKs' objects dump it). A count the API leaves out is 0: its JSON
+    omits a zero (proto3), so a request that read nothing from the cache carries no
+    `cachedContentTokenCount` at all."""
+    value = usage.get(name)
+    if value is None:
+        value = usage.get(re.sub(r"([A-Z])", r"_\1", name).lower())
+    try:
+        return max(0, int(value or 0))
+    except (TypeError, ValueError):
+        return 0
+
+
+def _gemini_usage(usage: dict) -> tuple[int, int, int, int]:
+    """(prompt, read from the cache, output, tool-use prompt) from Gemini's `usageMetadata`
+    (aistudio.google.com/api-reference/generate-content, read 2026-11-30):
+
+    - `promptTokenCount` is the whole prompt: "when cached_content is set, this is still the total
+      effective prompt size", so it includes `cachedContentTokenCount`, the part read from the cache
+      (an explicit cache's, or an implicit hit). The read is never more than the prompt.
+    - Output is `candidatesTokenCount` plus `thoughtsTokenCount`: the pricing page bills output
+      "including thinking tokens", and `totalTokenCount` is prompt + tool-use prompt + thoughts +
+      candidates, so thoughts are not inside the candidates' count.
+    - `toolUsePromptTokenCount` is apart from the prompt (the total adds it); the pricing page bills it
+      at the input rate ("reported as tool-use tokens and charged at the input token rate").
+    No cache write is reported: implicit caching charges none, and an explicit cache is written when
+    it is created (cachedContents.create), not by the request that reads it."""
+    prompt = _gemini(usage, "promptTokenCount")
+    cached = min(_gemini(usage, "cachedContentTokenCount"), prompt)
+    out = _gemini(usage, "candidatesTokenCount") + _gemini(usage, "thoughtsTokenCount")
+    return prompt, cached, out, _gemini(usage, "toolUsePromptTokenCount")
+
+
 def breakdown(provider: str, usage: dict) -> Breakdown:
     """Split provider usage into billable parts. Each provider's own fields."""
     usage = usage or {}
+    if provider == "gemini":
+        prompt, cached, out, tool_use = _gemini_usage(usage)
+        return Breakdown(uncached_input=prompt - cached, cache_read=cached, output=out, tool_use_input=tool_use)
     if provider == "anthropic":
         read = int(usage.get("cache_read_input_tokens", 0) or 0)
         total_write = int(usage.get("cache_creation_input_tokens", 0) or 0)
@@ -108,6 +151,39 @@ def breakdown(provider: str, usage: dict) -> Breakdown:
     w12h = _ttl_12h(details, write)
     return Breakdown(uncached_input=max(0, prompt - cached - write), cache_read=cached,
                      cache_write=write - w12h, cache_write_12h=w12h, output=out)
+
+
+def _prices_provider(rates: dict, provider: str | None) -> bool:
+    """Whether a row prices usage of this provider's shape. A Gemini row prices Gemini's own usage
+    (`usageMetadata`, provider "gemini") only: a Gemini call that another edge records in OpenAI's shape
+    (the LiteLLM callback's rebuilt chat completion, until step 3 of #173 reads the body it sent) is
+    left unpriced, as it was before the table had Gemini rows. Every other row prices any provider's."""
+    return rates.get("provider") != "gemini" or provider == "gemini"
+
+
+_GEMINI_STANDARD_TIERS = ("", "standard", "unspecified", "service_tier_unspecified")
+_GEMINI_DETAILS = ("promptTokensDetails", "cacheTokensDetails", "toolUsePromptTokensDetails")
+
+
+def gemini_unpriced(usage: dict, rates: dict) -> bool:
+    """A Gemini request the table's rates do not price, so its cost is unknown rather than wrong:
+    - served on another tier than standard (`usageMetadata.serviceTier` flex or priority, which the
+      pricing page prices at other rates; the rows hold the standard ones);
+    - with audio in its prompt, on a row whose audio input costs more than text (`audio_input_unpriced`:
+      the row holds the text, image and video rate, and the usage's per-modality counts are not
+      priced one by one)."""
+    usage = usage or {}
+    tier = usage.get("serviceTier", usage.get("service_tier"))
+    if tier is not None and str(tier).strip().lower() not in _GEMINI_STANDARD_TIERS:
+        return True
+    if rates.get("audio_input_unpriced"):
+        for name in _GEMINI_DETAILS:
+            details = usage.get(name, usage.get(re.sub(r"([A-Z])", r"_\1", name).lower()))
+            for d in details if isinstance(details, list) else []:
+                if (isinstance(d, dict) and str(d.get("modality") or "").upper() == "AUDIO"
+                        and _gemini(d, "tokenCount") > 0):
+                    return True
+    return False
 
 
 def _ttl_12h(details: dict, write: int) -> int:
@@ -144,6 +220,8 @@ def normalize_usage(provider: str, usage: dict) -> tuple[int, int]:
     the full prompt is input + cache_read + cache_creation.
     OpenAI/vLLM report prompt_tokens with prompt_tokens_details.cached_tokens.
     """
+    if provider == "gemini":  # promptTokenCount includes the cached part (_gemini_usage)
+        return _gemini_usage(usage or {})[:2]
     if provider == "anthropic":
         read = int(usage.get("cache_read_input_tokens", 0) or 0)
         write = int(usage.get("cache_creation_input_tokens", 0) or 0)
@@ -165,12 +243,21 @@ def write_reported(provider: str, usage: dict) -> bool:
                                         or isinstance(usage.get("cache_creation"), dict))
 
 
-def cache_reported(provider: str, usage: dict) -> bool:
+def cache_reported(provider: str, usage: dict, model: str | None = None) -> bool:
     """Whether the usage says anything about the cache. OpenAI always sends prompt_tokens_details
     (input_tokens_details on the Responses API), cached_tokens 0 included; vLLM does with
     --enable-prompt-tokens-details. Ollama and many llama.cpp builds send prompt_tokens only: their
     0 cached is "not reported", not "nothing reused". Anthropic's usage always carries the cache
-    counts. An empty usage is decided elsewhere (no prompt tokens at all)."""
+    counts. An empty usage is decided elsewhere (no prompt tokens at all).
+
+    Gemini's usage reports a read whenever there is one, and its JSON omits a zero, so no
+    `cachedContentTokenCount` is a read of 0, but only on a model that caches implicitly (Gemini 2.5
+    and later: `gemini.caches_implicitly`, by `model`, the model that answered where the response
+    names one). On any other model (Gemini 2.0 and 1.5, Gemma) a 0 says nothing was cached, not that
+    a cache missed; a read above 0 (an explicit cache) is reported whatever the model. With no
+    `model` given, Gemini's usage is taken as reported."""
+    if provider == "gemini":
+        return model is None or caches_implicitly(model) or _gemini(usage or {}, "cachedContentTokenCount") > 0
     if provider == "anthropic" or not usage:
         return True
     # A null details object (vLLM without --enable-prompt-tokens-details) reports nothing either.
@@ -181,6 +268,8 @@ def cache_reported(provider: str, usage: dict) -> bool:
 
 
 def completion_tokens_of(provider: str, usage: dict) -> int:
+    if provider == "gemini":  # candidates plus thoughts, both billed as output (_gemini_usage)
+        return _gemini_usage(usage or {})[2]
     if provider == "anthropic" or ("completion_tokens" not in usage and "output_tokens" in usage):
         return int(usage.get("output_tokens", 0) or 0)
     return int(usage.get("completion_tokens", 0) or 0)
@@ -244,10 +333,13 @@ class PriceTable:
                 # snapshot of the alias, and snapshots of one alias have had different prices: it is
                 # priced at the alias's rate and reported as approximate.
                 at = r"|@\d{8}|@default" if k.startswith("claude-") else ""  # Google Cloud's ids, for Claude
+                # A Gemini stable version (gemini-2.5-flash-001) is that model's, priced at its row and reported
+                # as approximate: Google's pricing page prices the model, not each version.
+                at += r"|(?P<version>-\d{3})" if "gemini-" in k else ""
                 m = re.search(rf"(^|[./:]){re.escape(k)}(-\d{{8}}{at}|(?P<dashed>-20\d\d-(0[1-9]|1[0-2])-"
                               rf"(0[1-9]|[12]\d|3[01])))?(-v\d+(:\d+)?)?$", model)
                 if m and (key is None or len(k) > len(key)):
-                    key, approx = k, bool(m.group("dashed"))
+                    key, approx = k, bool(m.group("dashed") or m.groupdict().get("version"))
         if key is None and family:
             key, approx = self._nearest_in_family(model), True
         if key is None:
@@ -351,13 +443,16 @@ class PriceTable:
         has no prompt tokens: every request has some, so the response reported no usage. Unrounded: the
         cost is rounded once, from their sum."""
         rates = self.rates_for(model)
-        if rates is None:
+        if rates is None or not _prices_provider(rates, provider):
             return None
         b = breakdown(provider, usage)
         if not b.prompt:
             return None  # no prompt tokens: the response reported no usage. Its cost is not known, and is not $0
+        if provider == "gemini" and gemini_unpriced(usage, rates):
+            return None
         r = self._tier(rates, b.prompt)
-        parts = [("input", b.uncached_input, r.get("input")), ("cache_read", b.cache_read, r.get("cache_read")),
+        parts = [("input", b.uncached_input, r.get("input")), ("input", b.tool_use_input, r.get("input")),
+                 ("cache_read", b.cache_read, r.get("cache_read")),
                  ("output", b.output, r.get("output")),
                  ("cache_write", b.cache_write_5m, r.get("cache_write_5m", r.get("cache_write"))),
                  ("cache_write", b.cache_write_1h, r.get("cache_write_1h")),
@@ -442,7 +537,7 @@ class PriceTable:
         paid to resend them (on Anthropic the 5-minute cache-write rate, as they are written again;
         elsewhere the input rate) minus the cache-read rate. None when a rate is unknown."""
         rates = self.rates_for(model)
-        if rates is None:
+        if rates is None or (provider is not None and not _prices_provider(rates, provider)):
             return None
         r = self._tier(rates, prompt_tokens)
         inp, read = r.get("input"), r.get("cache_read")
@@ -527,8 +622,10 @@ def bedrock_regional(model: str) -> bool:
 
 
 # A Google Cloud (Vertex AI) id with the location it was called in, as Google's resource names write
-# it: locations/<location>/publishers/anthropic/models/<model id>, behind a project or not.
-_VERTEX_CLAUDE = re.compile(r"(?:^|/)locations/(?P<location>[a-z][a-z0-9-]*)/publishers/anthropic/models/[^/]+$")
+# it: locations/<location>/publishers/anthropic/models/<model id>, behind a project or not; Gemini's
+# are publishers/google/models/<model id>.
+_VERTEX_CLAUDE = re.compile(r"(?:^|/)locations/(?P<location>[a-z][a-z0-9-]*)/publishers/(?:anthropic|google)/"
+                            r"models/[^/]+$")
 _VERTEX_MULTI_REGIONS = ("us", "eu")
 
 
@@ -546,7 +643,9 @@ def vertex_endpoint(model: str) -> str | None:
     "multi_region" (us, eu), "regional" (a region such as us-east5), or None for an id that names
     none (a Google Cloud model id alone, or any other provider's). Google prices Claude 4.5 and
     later 10% higher on multi-region and regional endpoints than on the global one (Google Cloud's
-    partner-model price page, read 2026-11-29); `vertex_premium` on a row holds that."""
+    partner-model price page, read 2026-11-29), and most Gemini models the same way off the global
+    endpoint ("Non-global", Google's Model Garden price page, read 2026-11-30); `vertex_premium` on a
+    row holds that."""
     m = _VERTEX_CLAUDE.search(model or "")
     if not m:
         return None
@@ -755,7 +854,8 @@ def priced_as(asked: str | None, answered: str | None, location: str | None = No
     Bedrock request is priced as the answering model on the requested endpoint. On Google Cloud no
     id names the endpoint: `location` is the one the request was sent to (from its URL, or the
     client's region), and a Claude model is priced as Google's resource name for it there
-    (locations/<location>/publishers/anthropic/models/<model id>). On Azure nothing names it
+    (locations/<location>/publishers/anthropic/models/<model id>), a Gemini model likewise
+    (.../publishers/google/models/<model id>). On Azure nothing names it
     either: `azure_zone_of` is the zone the request's deployment was declared in, and the request is
     priced as azure/<zone>/<model id>, `azure_model` (the model declared behind `deployment`)
     standing in as `azure_priced_as` says."""
@@ -766,6 +866,8 @@ def priced_as(asked: str | None, answered: str | None, location: str | None = No
         model = answered or asked
         if model and str(model).startswith("claude-"):
             return f"locations/{location}/publishers/anthropic/models/{model}"
+        if model and str(model).startswith("gemini-"):  # Google's own models
+            return f"locations/{location}/publishers/google/models/{model}"
         return model
     if not answered:
         return asked

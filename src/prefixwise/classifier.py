@@ -7,10 +7,13 @@ Legitimacy is a separate column from cause: a legitimate change still
 costs tokens, but it is not waste. A policy can later mark a catalog
 change avoidable (masking instead of removing) without renaming the cause.
 
-Provider order (verified, not assumed):
+Provider order (verified, not assumed, except where said):
 - Anthropic: tools, system, messages.
 - OpenAI: tools are injected before developer instructions, so
   tools, developer/system, messages. (OpenAI Prompt Caching 201.)
+- Gemini: an explicit cache, systemInstruction, tools, contents. NOT
+  verified: an assumption until the probe (#170) measures it, kept in
+  one place (prefixwise.gemini.PREFIX_ORDER).
 
 Rules run in v2 order; the first that fires wins, the rest are recorded
 as secondary. Provider native reasons (Anthropic 6, OpenAI 9) map onto
@@ -25,6 +28,7 @@ import re
 from dataclasses import dataclass, field
 from enum import Enum
 
+from . import gemini
 from .fingerprint import BlockFingerprint
 
 
@@ -76,7 +80,8 @@ MARKERS_MIN_PROMPT = 8192
 # 5 min; OpenAI in-memory 5-10 min). A cold cache within this gap of the
 # last turn is not explained by expiry.
 MIN_PROVIDER_TTL_SECONDS = 300
-GEMINI_MIN_PREFIX = 4096  # Gemini 3.x; 2,048 on 2.5. ai.google.dev, Nov 2026.
+# Gemini's minimum cacheable prefix is per model and provisional until the probe (#170) measures
+# it: prefixwise.gemini.min_prefix is the one place it is kept.
 
 
 # Optional route prefixes (openai/, openrouter/openai/) and a fine-tune prefix (ft:); gpt-oss is an
@@ -177,6 +182,13 @@ class RequestSnapshot:
     observed_lifetime: object | None = None
     breakpoint_after_volatile: bool = False
     min_prefix_tokens: int | None = None
+    # Gemini: the model the response says answered (`modelVersion`), when it names one. A deprecated id
+    # is served by another model (gemini-2.5-pro by gemini-3.8-flash from 2026-12-01), whose minimum and
+    # read rounding are the ones that apply. None elsewhere, and where the response names none.
+    served_model: str | None = None
+    # Gemini: the request resumes a generation that stopped (`continuationToken`), with its contents
+    # sent again by design: never a retry.
+    continuation: bool = False
 
 
 @dataclass
@@ -267,7 +279,9 @@ def _min_prefix(curr: RequestSnapshot) -> int | None:
         # OpenAI's own minimum: another API behind the same request shape (DeepSeek, Tencent, OpenRouter,
         # Together) caches by its own rules, so no minimum is claimed there.
         return OPENAI_MIN_PREFIX if openai_model(curr.model) else None
-    return {"gemini": GEMINI_MIN_PREFIX}.get(curr.provider)
+    if curr.provider == "gemini":
+        return gemini.min_prefix(curr.served_model or curr.model)  # (provisional, #170)
+    return None
 
 
 def _age(curr: RequestSnapshot) -> float | None:
@@ -401,9 +415,14 @@ READ_GRANULARITY = 128
 GENERATION_TAIL = 16
 
 
-def _read_slack(curr: RequestSnapshot, target: int) -> int:
+def _read_slack(curr: RequestSnapshot, target: int, prev: RequestSnapshot | None = None) -> int:
     if curr.provider == "anthropic":  # exact counts
         return 0
+    if curr.provider == "gemini" and not curr.engine:
+        added = curr.prompt_tokens - prev.prompt_tokens if prev is not None and prev.prompt_tokens else None
+        own = gemini.read_slack(curr.served_model or curr.model, target, added, READ_GRANULARITY)  # (provisional, #170)
+        if own is not None:
+            return own
     slack = curr.block_size + GENERATION_TAIL if curr.block_size else READ_GRANULARITY
     return min(slack, target // 8)
 
@@ -416,7 +435,7 @@ def _served_all(prev: RequestSnapshot, curr: RequestSnapshot) -> bool:
     target = _reusable(prev, curr)
     if target <= 0 or curr.cached_tokens <= 0:
         return False
-    slack = _read_slack(curr, target)
+    slack = _read_slack(curr, target, prev)
     return curr.cached_tokens >= target or curr.cached_tokens + slack > target
 
 
@@ -501,12 +520,27 @@ def _first_change(prev: RequestSnapshot, curr: RequestSnapshot, secondary: list,
     curr_by_role = _blocks_by_role(curr.blocks)
     # First divergence in prefix order. Anthropic and OpenAI put tools before the system
     # prompt (module docstring); a self-hosted engine's chat template decides, so there the
-    # system prompt, which templates render first, is checked first.
-    order = ("system", "system_dynamic", "tools") if curr.engine else ("tools", "system", "system_dynamic")
+    # system prompt, which templates render first, is checked first. Gemini's order is an
+    # assumption until measured (prefixwise.gemini.PREFIX_ORDER).
+    order = (("system", "system_dynamic", "tools") if curr.engine else gemini.HEAD_ROLES
+             if curr.provider == "gemini" else ("tools", "system", "system_dynamic"))
     for role in order:
         p, c = prev_by_role.get(role, []), curr_by_role.get(role, [])
         if _role_unchanged(role, p, c):
             continue
+        if role == "cached_content":
+            # Gemini's explicit cache: the request names another cache, or starts or stops naming
+            # one. Its content (a system instruction, tools, contents of its own) is the front of the
+            # prompt, so whatever was cached behind the other name is not this prompt's. A deliberate
+            # choice, like an edit of the system prompt. (Compared by name only: a cache name holds
+            # an id, which the masked hash would hide.)
+            how = ("names no explicit cache, where the previous turn named one" if not c else
+                   "names an explicit cache, where the previous turn named none" if not p else
+                   "names another explicit cache than the previous turn")
+            return Classification(MissCause.SYSTEM_EDIT, None,
+                                  f"the explicit cache changed: the request {how} (cachedContent); a cache's content "
+                                  "is the front of the prompt, so what was cached for the other is not this prompt's",
+                                  secondary, native_reason)
         if role in ("system", "system_dynamic"):
             if [b.masked for b in p] == [b.masked for b in c]:
                 return Classification(MissCause.VOLATILE_SYSTEM, False,
@@ -748,6 +782,19 @@ def classify(prev: RequestSnapshot | None, curr: RequestSnapshot,
                               "append-only turn; cache_read at least half of the prior prefix",
                               secondary, native_reason)
 
+    # Gemini, the same explicit cache as the previous turn, read again at least as fully: that cache
+    # served all it holds. The contents after it are in no explicit cache, and whether Gemini's
+    # implicit caching also covers them behind an explicit cache is not known yet (#170, step 6), so
+    # what was not read of them is not claimed as a miss, nor as a routing miss or an expiry.
+    if (curr.provider == "gemini" and not new_conversation and curr.cached_tokens > 0
+            and any(b.role == "cached_content" for b in curr.blocks) and curr.cached_tokens >= prev.cached_tokens):
+        return Classification(MissCause.UNKNOWN, None,
+                              f"the explicit cache this request names (cachedContent, as on the previous turn) was "
+                              f"read again ({curr.cached_tokens:,} tokens; the previous turn read "
+                              f"{prev.cached_tokens:,}), but not the {reusable - curr.cached_tokens:,} tokens of the "
+                              "unchanged prefix after it: whether Gemini also caches the contents after an explicit "
+                              "cache is not known yet, so no miss of them is claimed", secondary, native_reason)
+
     # Anthropic writes only at a breakpoint: a previous turn without one left nothing to read,
     # so a zero read on the first turn that carries one is the first write, not a miss.
     # A part read now (another conversation's write of the same system prompt) does not change that.
@@ -810,6 +857,13 @@ def classify(prev: RequestSnapshot | None, curr: RequestSnapshot,
     if prev.blocks and curr.blocks and \
        [b.raw for b in prev.blocks] == [b.raw for b in curr.blocks] and \
        curr.gap_seconds is not None and curr.gap_seconds < 60:
+        if curr.continuation:
+            # Gemini's continuationToken: the same contents sent again, by the API's own rule, to resume a
+            # generation that stopped. Not a retry; whether a resume reads the cache is not known (#170).
+            return Classification(MissCause.UNKNOWN, None,
+                                  "the request resumes a generation that stopped (continuationToken), which "
+                                  "sends the same contents again by design: not a retry, and whether a resume "
+                                  "reads the cache is not known", secondary, native_reason)
         return Classification(MissCause.RETRY_REPLAY, False,
                               "identical request within the retry window", secondary, native_reason)
 

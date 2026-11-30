@@ -25,6 +25,7 @@ from .details import Facts, detail_for, last_block_marked, last_marker_shared, m
 from .diagnostics import AgreementScorer
 from .ledger import Ledger, LedgerEntry, avoidable_for_turn, held_for_turn, missed_for_turn, unread_write
 from .lifetime import LEDGER_SQL, LifetimeTracker
+from .gemini import caches_implicitly as gemini_caches_implicitly
 from .pricing import (PriceTable, WarnOnce, azure_misnamed_warning, azure_passed_over_warning,
                       azure_priced_as, azure_substitution_warning, azure_zone, breakdown,
                       cache_reported, completion_tokens_of, normalize_usage, priced_as,
@@ -411,7 +412,11 @@ class Collector:
         curr.engine = rec.engine is not None
         curr.engine_caches = rec.engine_caches
         curr.block_size = rec.engine_block
-        curr.cache_reported = cache_reported(provider, usage)
+        # (Gemini: by the model that answered, `modelVersion`, where the response names one)
+        curr.cache_reported = cache_reported(provider, usage, model=rec.response_model or rec.model)
+        if provider == "gemini":
+            curr.served_model = rec.response_model
+            curr.continuation = rec.facts.continuation
         parts = breakdown(provider, usage)
         curr.cache_written = parts.writes
         curr.write_reported = write_reported(provider, usage)
@@ -525,14 +530,28 @@ class Collector:
                                     result.secondary + [result.cause], native_reason)
         elif why:
             result.evidence = f"{result.evidence}; {why}"
-        if facts.no_prefix_cache and result.cause is not MissCause.NONE:
+        # Gemini: a model that does not cache implicitly (before Gemini 2.5, Gemma) and read nothing from
+        # an explicit cache keeps no prefix for this request to read, like an engine with no prefix cache.
+        no_cache_model = provider == "gemini" and not curr.cache_reported
+        if (facts.no_prefix_cache or no_cache_model) and result.cause is not MissCause.NONE:
             # Nothing could have been read back: not an eviction, not routing, not the client's edit,
             # and no detail's advice (move a timestamp, stagger requests) would change that.
             detail = None
-            result = Classification(MissCause.UNKNOWN, True,
-                                    "the engine keeps no prefix cache (SGLang --disable-radix-cache), so every "
-                                    f"turn recomputes its prompt; no cause applies (classifier: {result.cause.value})",
-                                    [], native_reason)
+            served = rec.response_model or rec.model
+            if no_cache_model and gemini_caches_implicitly(served) is None:
+                # An id that names no Gemini version (and no -latest alias), with no modelVersion to place it:
+                # whether it caches is not known, so a read of 0 is neither a hit nor a miss.
+                result = Classification(MissCause.UNKNOWN, None,
+                                        f"{served} names no Gemini version, so whether it caches implicitly is not "
+                                        "known (Gemini 2.5 and later do), and it read nothing from an explicit cache; "
+                                        f"no cause is claimed (classifier: {result.cause.value})", [], native_reason)
+            else:
+                why = (f"{served} does not cache implicitly (Gemini 2.5 and later do) and read nothing from an "
+                       "explicit cache" if no_cache_model else
+                       "the engine keeps no prefix cache (SGLang --disable-radix-cache)")
+                result = Classification(MissCause.UNKNOWN, True,
+                                        f"{why}, so every turn recomputes its prompt; no cause applies (classifier: "
+                                        f"{result.cause.value})", [], native_reason)
 
         # (No "first changed" block on a row judged by its own read: nothing was compared.)
         div = (first_divergence(prev.blocks, curr.blocks, engine=curr.engine)
