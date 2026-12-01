@@ -25,7 +25,7 @@ CAUSE_PLAIN = {
     "volatile_system": "the system prompt changed only in a date, time or id",
     "system_edit": "the system prompt was edited",
     "tool_reserialize": "the same tools were sent in a different order or format",
-    "tool_catalog_change": "tools were added or removed",
+    "tool_catalog_change": "tools were added, removed or changed",
     "compaction_rewrite": "the conversation was compacted (summarised)",
     "history_edit": "earlier messages were rewritten",
     "tool_result_mutation": "an earlier tool result was re-rendered differently",

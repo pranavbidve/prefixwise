@@ -309,17 +309,25 @@ rendered hash, 1.1):
 | a tool result | `tool_result_mutation` (`compaction_rewrite` with a compaction event) | yes (no) | a tool's output was re-rendered or removed after it was sent |
 | Gemini's explicit cache (`cachedContent`) | `system_edit` | not counted | the request reads another cache, or starts or stops reading one (1.2) |
 
-**Whitespace only.** When every block that changed in the part that names the cause (the tools, the
-system prompt, or the conversation up to the end of the previous turn's), paired by position, has a
-different canonical hash and an equal unspaced hash, the verdict gets the detail `whitespace_only` and
-its evidence says "only whitespace changed (a formatter or serializer re-formatting it?)". The
-cause, and whether it is waste, are the table's: the model saw other bytes, so the cache missed from
-there. A block that changed any other way beside it (a word, a value, key order, a block added or
-removed, tools reordered) means no detail; `tool_reserialize` never gets it (its canonical hashes are
-equal). The detail stays only on the verdict that names the change: a change the cache read past
-(`none`), one in a request too short to cache, or one after the entry expired, carries none. A detail
-of 2.4 that applies takes the detail column instead (`markers_ignored`: nothing was cached at all), and
-the note stays in the evidence.
+**Whitespace only.** When everything that changed in the request changed only in whitespace inside
+its strings, the verdict gets the detail `whitespace_only` and its evidence says "only whitespace
+changed (a formatter or serializer re-formatting it?)". Everything means the whole request, not only
+the part that names the cause: every part of the prompt (the tools, the system prompt, a dynamic
+system block, the conversation up to the end of the previous turn's) is unchanged or has the same
+blocks, paired by position, each either unchanged or with a different canonical hash and an equal
+unspaced hash; and no prompt-affecting parameter changed. One real change anywhere (a word, a value, a
+key order in another block, a block added or removed, tools reordered, a parameter) means no detail,
+since "only whitespace changed" would not be true of the request. Key order or a schema set's order
+inside the very block whose whitespace changed is ignored with it, as the canonical form ignores them.
+The cause, and whether it is waste, are the table's: the model saw other bytes, so the cache missed
+from there. `tool_reserialize` never gets it (its canonical hashes are equal). The detail stays only on
+the verdict that names the change: a change the cache read past (`none`), one in a request too short to
+cache, or one after the entry expired, carries none. A detail of 2.4 that applies takes the detail
+column instead (`markers_ignored`: nothing was cached at all), and the note stays in the evidence.
+Removing all whitespace makes joining or splitting words (`do not`, `donot`) count as whitespace too.
+It may miss a change that is only whitespace in two cases: whitespace in an object key that changes the
+keys' sorted order, and whitespace beside a combining mark that Unicode normalization then composes
+differently.
 
 One exception: **a new conversation is not an edit of the previous one.** It is decided only when the
 walk reaches the conversation, so a change in the tools or the system prompt is named first, against
@@ -571,8 +579,10 @@ results):
 10. **Served-all is monotonic.** If a read counts as full, every larger read does.
 11. **The hashes ignore exactly what they should.** Key order at any depth leaves canonical and masked
     equal; any content change changes canonical and raw; volatile values leave masked equal; a word
-    change does not. (Whitespace inside a string changes canonical, raw and masked and leaves unspaced
-    equal: `tests/test_whitespace_only.py`.)
+    change does not. Whitespace inside a string changes canonical and raw (and masked, unless it sits
+    inside a masked value) and leaves unspaced equal. A whitespace-only edit of one block alone gets
+    `whitespace_only`; beside any other change elsewhere in the request it never does
+    (`test_whitespace_only_is_named_alone_and_never_beside_another_change`).
 
 Elsewhere in the suite: only a `Restored` verdict becomes `host_restored`
 (`tests/test_host_restored.py`); Prefixwise forwards the fields routers and gateways route by

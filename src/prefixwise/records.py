@@ -207,6 +207,8 @@ class TurnRecord:
                 if len(tagged) > 1 or b.unspaced:
                     raise RecordError("a block carries more than one unspaced hash")
                 b.unspaced = tagged[0][len(UNSPACED_TAG):]
+                if len(b.unspaced) != 64:  # (an empty tag too: an edge sends the tag only with a hash)
+                    raise RecordError("a block's unspaced hash is not a 64-character digest")
                 b.volatile = [k for k in b.volatile if not k.startswith(UNSPACED_TAG)]
             if not (b.unspaced == "" or (isinstance(b.unspaced, str) and len(b.unspaced) == 64)):
                 raise RecordError("a block's unspaced hash is not a 64-character digest")

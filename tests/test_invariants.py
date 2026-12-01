@@ -198,6 +198,50 @@ MUTATIONS = [m_reorder_tools, m_reorder_keys, m_required_order, m_add_tool, m_re
              m_system_stamp, m_system_word, m_edit_history, m_edit_tool_result]
 
 
+# -- whitespace-only changes: the same text with other whitespace inside a string (#236). Each returns
+# the next body, or None if not applicable. -----------------------------------------------------
+
+_RESPACE = (lambda t: t + "\n", lambda t: t.replace(" ", "\t", 1), lambda t: t.replace(" ", "\r\n", 1),
+            lambda t: t.replace(" ", "  ", 1), lambda t: t.replace(" ", "\u3000", 1))
+
+
+def w_tool(rng, b, p):
+    t = b["tools"][rng.randrange(len(b["tools"]))]
+    t = t if p == "anthropic" else t["function"]
+    t["description"] = rng.choice(_RESPACE)(t["description"])
+    return b
+
+
+def w_system(rng, b, p):
+    _set_system(b, p, rng.choice(_RESPACE)(_system_text(b, p)))
+    return b
+
+
+def w_history(rng, b, p):
+    msgs = _conv_msgs(b, p)
+    users = [m for m in msgs[:-1] if m["role"] == "user" and isinstance(m["content"], str)]
+    if not users:
+        return None
+    m = rng.choice(users)
+    m["content"] = rng.choice(_RESPACE)(m["content"])
+    return b
+
+
+def w_tool_result(rng, b, p):
+    msgs = _conv_msgs(b, p)
+    results = [m for m in msgs if (m["role"] == "tool" if p == "openai" else
+                                   isinstance(m["content"], list) and m["content"][0].get("type") == "tool_result")]
+    if not results:
+        return None
+    holder = rng.choice(results)
+    holder = holder if p == "openai" else holder["content"][0]
+    holder["content"] = rng.choice(_RESPACE)(holder["content"])
+    return b
+
+
+WHITESPACE_MUTATIONS = [w_tool, w_system, w_history, w_tool_result]
+
+
 def _snap(body, provider, prompt, cached, gap=5.0, ttl=300.0, engine=False, **kw):
     return RequestSnapshot(model=body["model"], provider=provider,
                            blocks=FP.fingerprint_blocks(extract_blocks(body, provider)),
@@ -413,6 +457,16 @@ def test_hashes_ignore_exactly_what_they_should(seed):
     s3 = FP.fingerprint_block("system", 0, "You are thorough. " + stamp(1, 1, 1))
     assert s1.masked == s2.masked
     assert s3.masked != s1.masked
+    # Whitespace inside a string: raw and canonical differ (the model sees other bytes), unspaced is
+    # equal. Key order leaves unspaced equal too; a content change does not.
+    value["note"] = "the " + " ".join(rng.choices(WORDS, k=3)) + " to use"
+    respaced = copy.deepcopy(value)
+    respaced["note"] = rng.choice(_RESPACE)(value["note"])
+    a, r = FP.fingerprint_block("tools", 0, value), FP.fingerprint_block("tools", 0, respaced)
+    assert a.raw != r.raw and a.canonical != r.canonical and a.unspaced == r.unspaced
+    assert FP.fingerprint_block("tools", 0, _reorder_keys(respaced, rng)).unspaced == a.unspaced
+    changed["note"] = value["note"]
+    assert FP.fingerprint_block("tools", 0, changed).unspaced != a.unspaced
 
 
 @pytest.mark.parametrize("seed", range(100 * SEEDS))
@@ -472,3 +526,42 @@ def test_two_changes_after_a_turn_that_left_nothing_are_never_waste(seed):
         assert (avoid > 0) == (v.legit is False and cached < 20_000), (seed, cached, v)
         if cached == 0:
             assert v.legit is not False, (seed, v)
+
+
+
+@pytest.mark.parametrize("seed", range(300 * SEEDS))
+def test_whitespace_only_is_named_alone_and_never_beside_another_change(seed):
+    """A whitespace-only edit of one block (a tool's description, the system prompt, an earlier user
+    message, a tool result) alone gets the `whitespace_only` detail. With any other single change from
+    MUTATIONS anywhere else in the request, made before or after it, it never does: "only whitespace
+    changed" would not be true of the request (invariant 11)."""
+    rng = random.Random(90_000 + seed)
+    provider = rng.choice(["anthropic", "openai"])
+    engine = provider == "openai" and rng.random() < 0.3
+    body = _body(rng, provider, rng.randint(2, 5), rng.randint(2, 5),
+                 "2026-11-12T09:00:00Z" if rng.random() < 0.6 else None)
+    ws, real = rng.choice(WHITESPACE_MUTATIONS), rng.choice(MUTATIONS)
+    prev = _snap(body, provider, 20_000, 0, engine=engine)
+    alone = ws(rng, _append_turn(body), provider)
+    if alone is None:
+        pytest.skip("whitespace change not applicable")
+    v = classify(prev, _snap(alone, provider, 20_400, 0, engine=engine))
+    assert v.cause in CHANGE_CAUSES and v.detail == "whitespace_only", (seed, ws.__name__, v)
+    if rng.random() < 0.5:  # the whitespace change first, then the real one
+        applied = real(rng, copy.deepcopy(alone), provider)
+        both = applied[0] if applied else None
+    else:  # the real change first, then the whitespace one
+        applied = real(rng, _append_turn(body), provider)
+        both = ws(rng, applied[0], provider) if applied else None
+    if both is None:
+        pytest.skip("change not applicable to this conversation")
+    v = classify(prev, _snap(both, provider, 20_400, 0, engine=engine))
+    # The one exception: a change of key order or of a schema set's order (canonically the same) in the
+    # very block whose whitespace changed. The unspaced hash is over the canonical form, which already
+    # ignores those, so that block still differs only in whitespace: the detail stands.
+    grown = FP.fingerprint_blocks(extract_blocks(_append_turn(body), provider))
+    now = FP.fingerprint_blocks(extract_blocks(both, provider))
+    changed = [i for i, (a, b) in enumerate(zip(grown, now)) if a.raw != b.raw]
+    one_block = len(grown) == len(now) and len(changed) == 1
+    expected = "whitespace_only" if real in (m_reorder_keys, m_required_order) and one_block else None
+    assert v.detail == expected, (seed, ws.__name__, real.__name__, v)

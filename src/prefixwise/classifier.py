@@ -223,29 +223,52 @@ WHITESPACE_NOTE = "only whitespace changed (a formatter or serializer re-formatt
 
 def _whitespace_only(prev_blocks: list[BlockFingerprint], curr_blocks: list[BlockFingerprint],
                      append: bool = False) -> bool:
-    """Every block that changed, paired by position, changed only in whitespace inside its strings:
-    its canonical hash differs and its unspaced hash is equal. A block changed any other way (key
-    order alone, other content, another role), one with no unspaced hash (an edge from before it,
-    0.13.0 and earlier), or a different number of blocks (`append`: the previous turn's may be
-    followed by new ones) means no. At least one block must have changed."""
+    """The blocks of one part of the prompt that changed, paired by position, changed only in
+    whitespace inside their strings: each has a different canonical hash and an equal unspaced hash.
+    A block changed any other way (key order alone, other content, another role), one with no
+    unspaced hash (an edge from before it, 0.13.0 and earlier), or a different number of blocks
+    (`append`: the previous turn's may be followed by new ones) means no. Called on a part that
+    changed (`_whitespace_only_prompt`)."""
     if len(prev_blocks) != len(curr_blocks) and not (append and len(prev_blocks) <= len(curr_blocks)):
         return False
-    changed = False
     for a, b in zip(prev_blocks, curr_blocks):
         if a.role != b.role:
+            return False  # (a role is part of what the block is: "tool" and "tool " are other roles)
+        if not _same(a, b) and not (a.unspaced and a.unspaced == b.unspaced and a.canonical != b.canonical):
             return False
-        if _same(a, b):
+    return True
+
+
+def _whitespace_only_prompt(prev: "RequestSnapshot", curr: "RequestSnapshot", conversation: bool = True) -> bool:
+    """Everything that changed in the request changed only in whitespace inside its strings: every part
+    of the prompt (each head role, the conversation walked as it was sent, wire records' user blocks) is
+    unchanged or `_whitespace_only`, at least one is not unchanged, and the prompt-affecting parameters
+    are the same. A real change anywhere else, even in a part after the one that names the cause, means
+    no: then "only whitespace changed" would not be true of the request. `conversation=False`: the
+    conversation is not compared (an earlier point of the compared turn's conversation, 2.4)."""
+    if prev.params != curr.params:
+        return False
+    prev_by_role, curr_by_role = _blocks_by_role(prev.blocks), _blocks_by_role(curr.blocks)
+    parts = [(role, prev_by_role.get(role, []), curr_by_role.get(role, []))
+             for role in sorted((set(prev_by_role) | set(curr_by_role)) - set(_WALKED))]
+    if conversation:
+        parts.append(("messages", [b for b in prev.blocks if b.role in _WALKED],
+                      [b for b in curr.blocks if b.role in _WALKED]))
+    changed = False
+    for role, p, c in parts:
+        if _role_unchanged(role, p, c):
             continue
-        if not (a.unspaced and a.unspaced == b.unspaced and a.canonical != b.canonical):
+        if not _whitespace_only(p, c, append=role in _APPEND_ROLES):
             return False
         changed = True
     return changed
 
 
-def _noting_whitespace(result: Classification, prev_blocks: list, curr_blocks: list,
-                       append: bool = False) -> Classification:
-    """The verdict, with the whitespace_only detail and its note when the change was only whitespace."""
-    if _whitespace_only(prev_blocks, curr_blocks, append):
+def _noting_whitespace(result: Classification, prev: "RequestSnapshot", curr: "RequestSnapshot",
+                       conversation: bool = True) -> Classification:
+    """The verdict, with the whitespace_only detail and its note when the request changed only in
+    whitespace (`_whitespace_only_prompt`)."""
+    if _whitespace_only_prompt(prev, curr, conversation):
         result.detail = WHITESPACE_ONLY
         result.evidence = f"{result.evidence}; {WHITESPACE_NOTE}"
     return result
@@ -586,16 +609,17 @@ def _first_change(prev: RequestSnapshot, curr: RequestSnapshot, secondary: list,
                 return _noting_whitespace(Classification(
                     MissCause.VOLATILE_SYSTEM, False,
                     "system raw hash changed, masked hash equal: only volatile values differ" + _volatile_kinds(p, c),
-                    secondary, native_reason), p, c)
-            return _noting_whitespace(Classification(MissCause.SYSTEM_EDIT, None,
-                                                     "system masked hash changed", secondary, native_reason), p, c)
+                    secondary, native_reason), prev, curr, conversation)
+            return _noting_whitespace(Classification(MissCause.SYSTEM_EDIT, None, "system masked hash changed",
+                                                     secondary, native_reason), prev, curr, conversation)
         if _tool_multiset(prev.blocks) == _tool_multiset(curr.blocks):
             # (Key order and serialization: the canonical hashes are equal, so no whitespace changed.)
             return Classification(MissCause.TOOL_RESERIALIZE, False,
                                   "tool multiset of canonical hashes equal; sequence or raw bytes differ",
                                   secondary, native_reason)
         return _noting_whitespace(Classification(MissCause.TOOL_CATALOG_CHANGE, True,
-                                                 "tool multiset differs", secondary, native_reason), p, c)
+                                                 "tool multiset differs", secondary, native_reason), prev, curr,
+                                  conversation)
 
     # The conversation grows by appending: the previous turn's blocks must be an unchanged prefix of
     # this turn's. The first block that is not, in the order they were sent (messages and tool
@@ -642,16 +666,16 @@ def _first_change(prev: RequestSnapshot, curr: RequestSnapshot, secondary: list,
             ev = "previous message blocks rewritten (not a prefix of this turn) with a compaction event" \
                 if curr.compaction_event else \
                 "previous message blocks rewritten (not a prefix of this turn) without a compaction event"
-            return _noting_whitespace(Classification(cause, legit, ev, secondary, native_reason), pc, cc, append=True)
+            return _noting_whitespace(Classification(cause, legit, ev, secondary, native_reason), prev, curr)
     if role == "tool_results":
         if curr.compaction_event:
             # Context editing that clears old tool results is a compaction.
-            return _noting_whitespace(Classification(MissCause.COMPACTION_REWRITE, True,
-                                                     "earlier tool results cleared or rewritten with a compaction event",
-                                                     secondary, native_reason), pc, cc, append=True)
+            return _noting_whitespace(Classification(
+                MissCause.COMPACTION_REWRITE, True, "earlier tool results cleared or rewritten with a compaction event",
+                secondary, native_reason), prev, curr)
         return _noting_whitespace(Classification(MissCause.TOOL_RESULT_MUTATION, False,
                                                  "an earlier tool result changed or was removed without a compaction "
-                                                 "event", secondary, native_reason), pc, cc, append=True)
+                                                 "event", secondary, native_reason), prev, curr)
     return None
 
 

@@ -345,8 +345,12 @@ def _classify(prev: _Request | None, prev_lane: _Lane | None, same: _Lane | None
         # went past the front was not broken there, whatever changed.
         return kept_half
     if was.system_hash and r.system_hash and was.system_hash != r.system_hash:
-        if _whitespace_only(was.system_shapes, r.system_shapes):
-            return "system_edit", None, f"the system prompt Claude Code logged changed; {WHITESPACE_NOTE}", WHITESPACE_ONLY
+        # (Only whitespace, and nothing else the log shows changed at the front of the prompt: not the
+        # Claude Code version, nor the effort where effort is part of the prompt.)
+        if (_whitespace_only(was.system_shapes, r.system_shapes) and not upgraded
+                and not (was.effort != r.effort and was.effort and r.effort and not _EFFORT_SAFE.search(r.model))):
+            return ("system_edit", None, f"the system prompt Claude Code logged changed; {WHITESPACE_NOTE}",
+                    WHITESPACE_ONLY)
         return "system_edit", None, "the system prompt Claude Code logged changed", None
     if was.effort != r.effort and was.effort and r.effort and not _EFFORT_SAFE.search(r.model):
         return "param_rendered", None, f"effort changed ({was.effort} -> {r.effort})", None

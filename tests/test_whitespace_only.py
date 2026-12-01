@@ -263,6 +263,111 @@ def test_a_change_that_cost_nothing_carries_no_detail():
     assert c.cause is MissCause.NONE and c.detail is None and WHITESPACE_NOTE not in c.evidence
 
 
+def test_a_change_that_expired_or_was_too_short_to_cache_carries_no_detail():
+    """The detail stays only on the verdict that names the change: not on ttl_expired (the entry had
+    expired, so the change cost nothing more) nor below_min_prefix (nothing could be cached)."""
+    prev = snapshot(chat(tool_result='{"a": 1}'))
+    curr = snapshot(chat(tool_result='{"a": 1}\n'), ttl_seconds=300.0, cache_age_seconds=400.0)
+    c = classify(prev, curr)
+    assert c.cause is MissCause.TTL_EXPIRED and c.detail is None and WHITESPACE_NOTE not in c.evidence
+    curr = snapshot(chat(tool_result='{"a": 1}\n'), prompt_tokens=500)  # gpt-5.6: under OpenAI's 1,024
+    c = classify(prev, curr)
+    assert c.cause is MissCause.BELOW_MIN_PREFIX and c.detail is None and WHITESPACE_NOTE not in c.evidence
+    # (the same requests, in time and long enough: the detail)
+    assert classify(prev, snapshot(chat(tool_result='{"a": 1}\n'))).detail == WHITESPACE_ONLY
+
+
+@pytest.mark.parametrize("where", ["tool result", "user message"])
+def test_a_compaction_that_changed_only_whitespace_gets_the_detail(where):
+    build = WHERE[where][0]
+    c = classify(snapshot(build("{}")), snapshot(build("{}\n"), compaction_event=True))
+    assert c.cause is MissCause.COMPACTION_REWRITE and c.legit is True and c.detail == WHITESPACE_ONLY
+    # (each branch: a tool result's compaction, and a message's)
+    assert c.evidence.startswith("earlier tool results cleared" if where == "tool result"
+                                 else "previous message blocks rewritten")
+    real = classify(snapshot(build("{}")), snapshot(build("{} more"), compaction_event=True))
+    assert real.cause is MissCause.COMPACTION_REWRITE and real.detail is None
+
+
+# Each location's change as a keyword of chat(): whitespace (a trailing newline) or a real change.
+CHANGE = {
+    "tool result": lambda real: {"tool_result": '{"a": "two"}' if real else "{}\n"},
+    "user message": lambda real: {"user": "please DELETE the file" if real else "please read the file\n"},
+    "earlier assistant message": lambda real: {"assistant": "deleting it now" if real else "reading it now\r\n"},
+    "system prompt": lambda real: {"system": "Something else entirely." if real else SYSTEM + "\n"},
+    "tool description": lambda real: {"description": "Delete a file." if real else "Read a file from disk.\n"},
+}
+PAIRS = [(ws, real) for ws in CHANGE for real in CHANGE if ws != real]
+
+
+@pytest.mark.parametrize("ws,real", PAIRS, ids=[f"{w} ws + {r} real" for w, r in PAIRS])
+def test_whitespace_in_one_part_beside_a_real_change_in_another_gets_no_detail(ws, real):
+    """Whichever comes first in the prompt (every ordered pair: each pair both ways round), a real change
+    anywhere in the request means "only whitespace changed" is not true of it: no detail."""
+    after = chat(**CHANGE[ws](False), **CHANGE[real](True))
+    c = classify(snapshot(chat()), snapshot(after))
+    assert c.detail is None and WHITESPACE_NOTE not in c.evidence, c
+    assert classify(snapshot(chat()), snapshot(chat(**CHANGE[ws](False)))).detail == WHITESPACE_ONLY  # (alone: yes)
+
+
+def test_system_whitespace_beside_a_system_dynamic_edit_gets_no_detail():
+    fp = Fingerprinter()
+
+    def snap(system, dynamic):
+        blocks = fp.fingerprint_blocks([("system", system), ("system_dynamic", dynamic),
+                                        ("messages", {"role": "user", "content": "hi"})])
+        return RequestSnapshot(model="gpt-5.6", provider="openai", blocks=blocks, prompt_tokens=6000,
+                               cached_tokens=0, gap_seconds=10.0)
+    before = snap("Be careful.", "Working on task A.")
+    for after in (snap("Be careful.\n", "Working on task B."), snap("Be sloppy.", "Working on task A.\n")):
+        c = classify(before, after)
+        assert c.cause is MissCause.SYSTEM_EDIT and c.detail is None
+    assert classify(before, snap("Be careful.\n", "Working on task A.\r\n")).detail == WHITESPACE_ONLY
+
+
+def test_whitespace_beside_a_changed_prompt_parameter_gets_no_detail():
+    """A parameter rendered into the prompt (tool_choice, thinking, ...) changed too: not only whitespace."""
+    c = classify(snapshot(chat(), params={"tool_choice": "a"}),
+                 snapshot(chat(tool_result="{}\n"), params={"tool_choice": "b"}))
+    assert c.cause is MissCause.TOOL_RESULT_MUTATION and c.detail is None
+    c = classify(snapshot(chat(), params={"tool_choice": "a"}),
+                 snapshot(chat(tool_result="{}\n"), params={"tool_choice": "a"}))
+    assert c.detail == WHITESPACE_ONLY
+
+
+def test_a_role_changed_by_whitespace_is_not_only_whitespace():
+    """"tool " is not "tool": the message is no longer a tool result, though its text differs only in a space."""
+    after = chat(tool_result="{}")
+    after["messages"][3]["role"] = "tool "
+    c = classify(snapshot(chat(tool_result="{}")), snapshot(after))
+    assert c.cause is MissCause.TOOL_RESULT_MUTATION and c.detail is None
+
+
+def test_an_earlier_point_of_the_conversation_is_judged_on_tools_and_system_alone():
+    """A rewind (an earlier point of the compared turn's conversation, 2.4): its conversation is shorter
+    by design and is not compared, so a tools change that is only whitespace still gets the detail."""
+    after = chat(description="Read a file from disk.\n")
+    after["messages"] = after["messages"][:2]
+    c = classify(snapshot(chat()), snapshot(after), earlier_point="an earlier point of this conversation")
+    assert c.cause is MissCause.TOOL_CATALOG_CHANGE and c.detail == WHITESPACE_ONLY
+    after = chat(description="Delete a file.")
+    after["messages"] = after["messages"][:2]
+    assert classify(snapshot(chat()), snapshot(after), earlier_point="x").detail is None
+    # the same in the system prompt: an edit, and a date whose own spacing changed (volatile_system)
+    for before_text, after_text, cause in (("", "\n", MissCause.SYSTEM_EDIT),
+                                           ("Today is Nov 7, 2026.", "Today is Nov  7, 2026.", MissCause.VOLATILE_SYSTEM)):
+        after = chat(system=SYSTEM + after_text)
+        after["messages"] = after["messages"][:2]
+        c = classify(snapshot(chat(system=SYSTEM + before_text)), snapshot(after), earlier_point="x")
+        assert c.cause is cause and c.detail == WHITESPACE_ONLY
+
+
+def test_an_unchanged_request_is_not_called_whitespace_only():
+    from prefixwise.classifier import _whitespace_only_prompt
+    assert not _whitespace_only_prompt(snapshot(chat()), snapshot(chat()))
+    assert _whitespace_only_prompt(snapshot(chat()), snapshot(chat(user="please read the file\n")))
+
+
 def test_the_first_changed_block_says_only_whitespace_changed():
     from prefixwise.classifier import first_divergence
     d = first_divergence(snapshot(chat(tool_result='{"a": 1}')).blocks, snapshot(chat(tool_result='{"a":1}')).blocks)
@@ -282,6 +387,19 @@ def anthropic_turns(result_before, result_after):
     second = body([{"role": "user", "content": "read a"}, tool_use, result(result_after),
                    {"role": "assistant", "content": "done"}, {"role": "user", "content": "next"}])
     return first, second
+
+
+def test_a_detail_from_the_facts_takes_the_column_and_the_note_stays():
+    """markers_ignored (a marker on the last block, a prompt far above any minimum, nothing written or
+    read) says more than whitespace_only: nothing was cached at all. It takes the detail column; the
+    classifier's note stays in the evidence."""
+    first, second = anthropic_turns('{"a": 1}', '{\n  "a": 1\n}')
+    second = body(second["messages"], last_marker=True)
+    p = proxy([a_usage(write5=6000), a_usage(fresh=9000)])
+    turn(p, first)
+    e = turn(p, second)
+    assert e.cause == "tool_result_mutation" and e.detail == "markers_ignored"
+    assert WHITESPACE_NOTE in e.evidence
 
 
 @pytest.mark.parametrize("key", [None, b"per-install-key"])
@@ -414,7 +532,7 @@ def test_the_collector_refuses_a_malformed_unspaced_hash():
     _, [rec] = _records([first])
     good = json.loads(json.dumps(rec.to_dict()))
     assert TurnRecord.from_dict(copy.deepcopy(good)).blocks[0].unspaced
-    for bad in ([UNSPACED_TAG + "short"], [UNSPACED_TAG + "a" * 64, UNSPACED_TAG + "b" * 64]):
+    for bad in ([UNSPACED_TAG + "short"], [UNSPACED_TAG], [UNSPACED_TAG + "a" * 64, UNSPACED_TAG + "b" * 64]):
         d = copy.deepcopy(good)
         d["blocks"][0]["volatile"] = bad
         with pytest.raises(RecordError):
@@ -431,14 +549,14 @@ def test_the_collector_refuses_a_malformed_unspaced_hash():
 def test_claude_code_import_names_a_whitespace_only_system_prompt_change(tmp_path):
     from test_import_claude_code import one_log, ts, usage
 
-    def build(before, after):
+    def build(before, after, then=None, now=None):
         def changes(log):
             log.lines.append({"type": "attachment", "timestamp": ts(1), "attachment": {
                 "type": "prompt_snapshot", "systemPrompt": [before]}})
-            log.user(2); log.reply(5, usage(w1h=20000), model="claude-opus-5")
+            log.user(2); log.reply(5, usage(w1h=20000), model="claude-opus-5", **(then or {}))
             log.lines.append({"type": "attachment", "timestamp": ts(9), "attachment": {
                 "type": "prompt_snapshot", "systemPrompt": [after]}})
-            log.user(10); log.reply(15, usage(w1h=20100), model="claude-opus-5")
+            log.user(10); log.reply(15, usage(w1h=20100), model="claude-opus-5", **(now or {}))
         return changes
     ws = one_log(tmp_path / "ws", build("Be careful.\nBe brief.", "Be careful.\r\n    Be brief.\n"))
     real = one_log(tmp_path / "real", build("Be careful.", "Be reckless."))
@@ -448,6 +566,11 @@ def test_claude_code_import_names_a_whitespace_only_system_prompt_change(tmp_pat
     from prefixwise.importers import import_claude_code
     import_claude_code(tmp_path / "ws", led)
     assert [r["detail"] for r in led.recent(2)] == [WHITESPACE_ONLY, None]
+    # Whitespace beside another change the log shows at the front of the prompt: no detail.
+    for name, then, now in (("upgraded", {"version": "2.1.318"}, {"version": "2.1.319"}),
+                            ("effort", {"perTurnEffort": "medium"}, {"perTurnEffort": "high"})):
+        rows = one_log(tmp_path / name, build("Be careful.", "Be careful.\n", then, now))
+        assert rows[1][1] == "system_edit" and WHITESPACE_NOTE not in rows[1][5], name
 
 
 def test_codex_import_names_a_whitespace_only_tool_catalog_change(tmp_path):
@@ -480,6 +603,22 @@ def test_the_report_names_it_with_its_fix():
     text = findings.render(findings.findings(p.ledger))
     assert "1 of these: only whitespace changed (a formatter or serializer re-formatting it?)." in text
     assert "For those: Keep the formatting stable" in text
+
+
+def test_the_report_line_for_a_tool_catalog_change_reads_right():
+    """Under tool_catalog_change the cause's words used to be "tools were added or removed", which the
+    detail contradicted: a tool's description changed, in whitespace only. No tool was added or removed
+    (the detail is never given then)."""
+    from prefixwise import findings
+    p = proxy([a_usage(write5=6000), a_usage(write5=6100)])
+    first, second = anthropic_turns("x", "x")
+    second["tools"] = copy.deepcopy(second["tools"])
+    second["tools"][0]["description"] += "\n"
+    turn(p, first)
+    assert turn(p, second).detail == WHITESPACE_ONLY
+    text = findings.render(findings.findings(p.ledger))
+    assert "1 x tools were added, removed or changed: only whitespace changed" in text
+    assert "added or removed:" not in text
 
 
 def test_explain_and_check_carry_the_detail(tmp_path):
