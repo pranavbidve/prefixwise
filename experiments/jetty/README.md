@@ -235,8 +235,11 @@ Jetty's advice). Either way:
   ```
 - **Or on GitHub Actions**: the manual workflow `.github/workflows/jetty-image.yml` ("Jetty benchmark
   image", Run workflow, with a tag) builds the same folder and pushes
-  `ghcr.io/<repository owner>/prefixwise-jetty:<tag>` with the workflow's own token. GitHub offers
-  "Run workflow" once the file is on the default branch.
+  `ghcr.io/<repository owner>/prefixwise-jetty:<tag>` with the workflow's own token, and writes the
+  pushed digest to the run's summary. It runs only from the default branch (where GitHub offers "Run
+  workflow" anyway), so the image Jetty pulls is built from reviewed code. The base image and the
+  Claude Code CLI inside are not pinned, so the tag does not pin the contents: `--image` also takes
+  the digest, `ghcr.io/<owner>/prefixwise-jetty@sha256:...`, which does.
 
 **Then make the package public.** A package's first push to GHCR is private, and Jetty pulls without
 logging in ("Pullable without credentials", sandboxes): on GitHub, open the package (your profile or

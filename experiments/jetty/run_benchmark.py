@@ -233,7 +233,7 @@ class ApiError(Exception):
 # A token may be injected by a network proxy, the environment holding only a placeholder, so the
 # real key is unknown here: anything shaped like a bearer credential or a Jetty key is redacted by
 # pattern, in everything printed or saved. (Jetty keys look like `mlc_...`: integrations/bring-your-own-agent.)
-_BEARER = re.compile(r"(?i)\b(bearer)(\s+)(?!<)[^\s\"',;}\]]+")
+_BEARER = re.compile(r"(?i)\b(bearer)(\s+)(?!<)[^\s\"'\\,;}\]]+")
 _JETTY_KEY = re.compile(r"mlc_[A-Za-z0-9_-]+")
 _PLACEHOLDER = re.compile(r"(?i)placeholder|dummy|injected|changeme|redacted|example|^x+$")
 MIN_SCRUB_LEN = 16  # a shorter value would mangle ordinary text ("x" in "experiments")
@@ -251,9 +251,34 @@ def scrub(text) -> str:
     return _JETTY_KEY.sub("mlc_<redacted>", text)
 
 
+def scrub_obj(node):
+    """scrub() on every string of a decoded JSON value (dict keys and values, list items), so what is
+    saved stays valid JSON: redacting the serialised text could eat an escaping backslash."""
+    if isinstance(node, str):
+        return scrub(node)
+    if isinstance(node, dict):
+        return {scrub(k) if isinstance(k, str) else k: scrub_obj(v) for k, v in node.items()}
+    if isinstance(node, list):
+        return [scrub_obj(v) for v in node]
+    return node
+
+
 def write_json(path: Path, data) -> None:
-    """Every JSON file the runner saves goes through scrub()."""
-    path.write_text(scrub(json.dumps(data, indent=2)))
+    """Every JSON file the runner saves has its strings scrubbed, then is serialised."""
+    path.write_text(json.dumps(scrub_obj(data), indent=2))
+
+
+def scrubbed_download(body: bytes) -> bytes:
+    """A downloaded result file as it is saved: JSON with its strings scrubbed, other text scrubbed,
+    anything else (a ledger) as it came."""
+    try:
+        text = body.decode("utf-8")
+    except UnicodeDecodeError:
+        return body
+    try:
+        return json.dumps(scrub_obj(json.loads(text)), indent=2).encode()
+    except ValueError:
+        return scrub(text).encode()
 
 
 def say(msg: str = "", file=None) -> None:
@@ -622,10 +647,7 @@ class Runner:
             try:
                 body = self.api.call("file", storage_path=path, raw=True)
                 target.parent.mkdir(parents=True, exist_ok=True)
-                try:  # result text is saved scrubbed; anything else (a ledger) as it came
-                    target.write_text(scrub(body.decode("utf-8")))
-                except UnicodeDecodeError:
-                    target.write_bytes(body)
+                target.write_bytes(scrubbed_download(body))
             except (ApiError, OSError) as exc:
                 rec.setdefault("download_errors", []).append(f"{'/'.join(parts)}: {scrub(exc)}")
                 continue
@@ -878,7 +900,8 @@ def cmd_run(a, api: Api, send_sleep=time.sleep, now=time.time) -> int:
     say(f"Results go to {out}")
     code = runner.run(paths, ceiling, todo)
     if code == 0:
-        say(f"\nNext: python3 -I {os.path.relpath(HERE / 'analyze.py')} {out}")
+        rel = os.path.relpath(HERE / "analyze.py")
+        say(f"\nNext: python3 -I {rel if not rel.startswith('..') else HERE / 'analyze.py'} {out}")
     return code
 
 
@@ -1032,6 +1055,12 @@ def _positive(kind):
     return parse
 
 
+def _plain_id(text):
+    if not safe_id(text):
+        raise argparse.ArgumentTypeError("letters, digits, - and _ only")
+    return text
+
+
 def _not_negative(text):
     v = float(text)
     if v < 0:
@@ -1044,8 +1073,9 @@ def parser() -> argparse.ArgumentParser:
     sub = p.add_subparsers(dest="command", required=True)
 
     def common(s):
-        s.add_argument("--workspace", required=True, help="your Jetty workspace (the API calls it a collection)")
-        s.add_argument("--task", default=DEFAULT_TASK, help=f"task name (default {DEFAULT_TASK})")
+        s.add_argument("--workspace", required=True, type=_plain_id,
+                       help="your Jetty workspace (the API calls it a collection)")
+        s.add_argument("--task", default=DEFAULT_TASK, type=_plain_id, help=f"task name (default {DEFAULT_TASK})")
         s.add_argument("--dry-run", action="store_true", help="print the requests; send nothing, write nothing")
 
     common(sub.add_parser("deploy", help="create or update the task from RUNBOOK.md"))

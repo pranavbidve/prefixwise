@@ -513,12 +513,28 @@ def test_image_plans_refuse_until_an_image_is_given(tmp_path, monkeypatch, plan)
 
 
 def test_free_smoke_runs_arm_a_with_no_image(tmp_path, monkeypatch):
+    monkeypatch.chdir(tmp_path)  # outside the repo: the hint names analyze.py by its full path
     jetty = FakeJetty()
-    code, _, err = run_main(["run", "--workspace", "ws", "--task", "task", "--plan", "free-smoke", "--out",
+    code, out, err = run_main(["run", "--workspace", "ws", "--task", "task", "--plan", "free-smoke", "--out",
                              str(tmp_path / "o"), "--poll-seconds", "1"], jetty, tmp_path, monkeypatch)
     assert code == 0, err
     runs = [json.loads(c[3]) for c in jetty.calls if "/api/v1/run/" in c[1]]
     assert len(runs) == 1 and "image" not in runs[0]["init_params"]
+    assert f"Next: python3 -I {rb.HERE / 'analyze.py'} " in out and "../" not in out
+
+
+def test_the_image_workflow_is_manual_hardened_and_injection_free():
+    wf = (ROOT / ".github" / "workflows" / "jetty-image.yml").read_text()
+    assert "on:\n  workflow_dispatch:" in wf and "pull_request" not in wf and "push:" not in wf
+    assert "if: github.ref == format('refs/heads/{0}', github.event.repository.default_branch)" in wf
+    assert "persist-credentials: false" in wf and "timeout-minutes: 30" in wf
+    assert "permissions:\n  contents: read\n  packages: write" in wf
+    assert wf.index("docker build") < wf.index("docker login")  # no credential during the build
+    assert "RepoDigests" in wf and "GITHUB_STEP_SUMMARY" in wf
+    # expressions only as env values (or the job's if), never pasted into a script
+    for line in wf.splitlines():
+        if "${{" in line:
+            assert re.match(r"^\s+[A-Z]+: \$\{\{ [A-Za-z_.]+ \}\}$", line), line
 
 
 def arms_file(tmp_path) -> Path:
@@ -536,11 +552,13 @@ def _run_args(tmp_path, *extra, out="o"):
 
 
 def test_a_run_saves_records_and_never_prints_or_writes_the_token(tmp_path, monkeypatch):
+    monkeypatch.chdir(ROOT)
     jetty = FakeJetty(polls_until_done=3, echo_token_in_errors=True)
     out_dir = tmp_path / "out"
     out_dir.mkdir()  # an existing folder without a benchmark is fine
     code, out, err = run_main(_run_args(tmp_path, "--arms", "A,B", "-n", "1", out="out"), jetty, tmp_path, monkeypatch)
     assert code == 0, err
+    assert f"Next: python3 -I experiments/jetty/analyze.py {out_dir}" in out  # a short hint
     m = json.loads((out_dir / "manifest.json").read_text())
     assert [r["status"] for r in m["runs"]] == ["completed", "completed"]
     rec = json.loads((out_dir / "B" / "01-t0002" / "run.json").read_text())
@@ -592,6 +610,72 @@ def test_a_key_echoed_by_jetty_is_never_printed_or_saved_with_a_placeholder_toke
                               monkeypatch, token="proxy-injected-placeholder")
     saved = (tmp_path / "o2" / "manifest.json").read_text()
     assert real not in out + err + saved and "Bearer <redacted>" in saved
+
+
+CURL = 'curl -fsS -H "Authorization: Bearer $JETTY_API_TOKEN" https://example.invalid exited 22'
+
+
+def test_saved_json_stays_valid_with_secrets_inside_strings(tmp_path, monkeypatch):
+    monkeypatch.setenv("JETTY_API_TOKEN", "proxy-injected-placeholder")
+    data = {"log": CURL, "note": 'key "mlc_live_AbC123xyz" in quotes', "mlc_live_KeyAsName": [CURL, 'say "Bearer abc\\"']}
+    path = tmp_path / "x.json"
+    rb.write_json(path, data)
+    back = json.loads(path.read_text())  # valid JSON
+    assert back["log"] == CURL.replace("$JETTY_API_TOKEN", "<redacted>")
+    assert back["note"] == 'key "mlc_<redacted>" in quotes' and "mlc_<redacted>" in back
+    assert "AbC123xyz" not in path.read_text() and "KeyAsName" not in path.read_text()
+    assert back["mlc_<redacted>"][1] == 'say "Bearer <redacted>\\"'  # the backslash is kept
+    raw = json.dumps({"checks": [{"id": "tests-pass", "status": "pass", "output": CURL}]}).encode()
+    assert json.loads(rb.scrubbed_download(raw))["checks"][0]["output"] == CURL.replace("$JETTY_API_TOKEN", "<redacted>")
+    assert rb.scrubbed_download(b"\xff\xfe binary") == b"\xff\xfe binary"
+    # whitespace that JSON escapes (a tab, a newline) is only whitespace once decoded: scrubbing the
+    # serialised text would miss these
+    rb.write_json(path, {"h": "Authorization: Bearer\tsk-or-v1-TabSecret"})
+    assert "TabSecret" not in path.read_text() and json.loads(path.read_text())["h"] == "Authorization: Bearer\t<redacted>"
+    raw = json.dumps({"log": "Authorization: Bearer\nsk-or-v1-NewlineSecret"}).encode()
+    assert b"NewlineSecret" not in rb.scrubbed_download(raw)
+    assert rb.scrub('echo "Bearer abc\\" done') == 'echo "Bearer <redacted>\\" done'  # plain text too
+
+
+def test_fetch_cancel_and_analyze_work_on_runs_whose_records_quote_a_bearer_header(tmp_path, monkeypatch):
+    jetty = FakeJetty(token="proxy-injected-placeholder", polls_until_done=2)
+
+    def send(method, url, headers, data):
+        status, body = jetty(method, url, headers, data)
+        path = url.split("flows-api.jetty.io", 1)[1]
+        if "/trajectory/" in path and status == 200 and b"completed" in body:
+            traj = json.loads(body)
+            traj.update(error=CURL, log=[CURL, "mlc_live_AbC123xyz"])
+            body = json.dumps(traj).encode()
+        if path.startswith("/api/v1/file/") and path.endswith("code_checks.json"):
+            body = json.dumps({"checks": [{"id": "tests-pass", "status": "pass", "output": CURL}]}).encode()
+        return status, body
+
+    code, _, err = run_main(_run_args(tmp_path, "--arms", "A,B", "-n", "1", "--concurrency", "1"), send, tmp_path,
+                            monkeypatch, token="proxy-injected-placeholder")
+    assert code == 0, err
+    d = tmp_path / "o"
+    for f in d.rglob("*.json"):
+        json.loads(f.read_text())  # every saved file is valid JSON
+    assert "AbC123xyz" not in "".join(f.read_text() for f in d.rglob("*.json"))
+    m = json.loads((d / "manifest.json").read_text())
+    assert m["runs"][0]["error"] == CURL.replace("$JETTY_API_TOKEN", "<redacted>")
+    m["runs"][1]["status"] = "running"  # one unfinished, for fetch and cancel to act on
+    rb.write_json(d / "manifest.json", m)
+    code, _, err = run_main(["fetch", "--run-dir", str(d)], jetty, tmp_path, monkeypatch,
+                            token="proxy-injected-placeholder")
+    assert code == 0, err
+    code, out, err = run_main(["cancel", "--run-dir", str(d)], jetty, tmp_path, monkeypatch,
+                              token="proxy-injected-placeholder")
+    assert code == 0, err
+    (run,) = [r for r in an.load_runs(d) if r["arm"] == "A"]
+    assert run["tests_pass"] == "pass" and run["passed"]
+
+
+def test_workspace_and_task_must_be_plain_ids(tmp_path, monkeypatch):
+    for bad in (["--workspace", "../x"], ["--workspace", "ws", "--task", "a/b"], ["--workspace", "ws", "--task", ".."]):
+        with pytest.raises(SystemExit):
+            run_main(["preflight", *bad, "--dry-run"], _never, tmp_path, monkeypatch)
 
 
 def test_inside_refuses_what_resolves_outside(tmp_path):
