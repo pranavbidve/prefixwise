@@ -1,26 +1,35 @@
 """Canonical block fingerprinting (v2).
 
-Split a rendered request into blocks in prefix order and store three
+Split a rendered request into blocks in prefix order and store four
 hashes per block:
 
 - ``raw``: SHA-256 (or HMAC) over the exact bytes as sent. This is the
   only hash that can see TOOL_RESERIALIZE, which is defined as
   canonical-equal, raw-different.
 - ``canonical``: SHA-256 (or HMAC) over canonicalised bytes (sorted keys,
-  fixed separators, NFC unicode, no trailing-whitespace variance). In a
-  tool block, the JSON Schema arrays that are sets (``required``, a list
+  fixed separators, NFC unicode). Whitespace between JSON tokens never
+  counts (blocks are hashed from the parsed request), but whitespace
+  inside a string is kept byte for byte: a string with a trailing
+  newline, CRLF line endings, tabs or another indentation is a different
+  canonical hash, as it is a different prompt to the model. In a tool
+  block, the JSON Schema arrays that are sets (``required``, a list
   ``type``) are sorted too (``schema_sets``).
 - ``masked``: hash over canonical bytes with volatile values masked out
   (dates, times, numbers, UUIDs, ids). A system block whose raw hash
   changed but whose masked hash is equal is VOLATILE_SYSTEM, not a
   SYSTEM_EDIT.
+- ``unspaced``: hash over canonical bytes with every whitespace
+  character inside strings removed (``unspaced_text``). It decides no
+  cause; it only lets a verdict say that a changed block changed in
+  whitespace alone (the ``whitespace_only`` detail), as a formatter or a
+  serializer does.
 
 Hashes are stored, never raw prompts, by default.
 
 Privacy: a bare hash of a short or predictable block (a four-word user
 message, a boilerplate system line) is dictionary-guessable. When an
 HMAC key is supplied, every hash of every block is an HMAC with the
-per-install key (raw, canonical, and masked), and so is every other
+per-install key (raw, canonical, masked and unspaced), and so is every other
 digest of prompt content a record carries (details.py, records.py).
 (Until 0.12.7 only blocks of 256 bytes or less were keyed. A length
 limit cannot be applied the same way to two blocks that are equal once
@@ -58,7 +67,8 @@ BLOCK_ROLES = (
 
 # Masked hashes are memoised by canonical hash: an agent resends the same
 # system prompt, tools and history every turn, and masking (six regex passes)
-# was ~80% of the proxy's per-request CPU on long prompts. Bounded LRU.
+# was ~80% of the proxy's per-request CPU on long prompts. Bounded LRU. The
+# unspaced hash is kept in the same entry, so it costs nothing on a repeat.
 MASK_CACHE_ENTRIES = 32768
 
 # Volatile values, masked for the `masked` hash. Dates in any common form (ISO, slash, "Nov 9, 2026",
@@ -262,6 +272,35 @@ def _schema_sets(value: object) -> object:
     return out
 
 
+# Whitespace is Unicode's White_Space: tab, line feed, vertical tab, form feed, carriage return, space,
+# U+0085, U+00A0, U+1680, U+2000 to U+200A, U+2028, U+2029, U+202F, U+205F and U+3000. In canonical JSON
+# (fixed separators, no indentation) the only whitespace is inside strings: the control characters among
+# it as escapes (\t \n \u000b \f \r), the rest as the characters themselves. An escaped backslash
+# followed by n is a literal backslash-n in the prompt, not a line break, and stays.
+_WHITESPACE_ESCAPES = ("\\n", "\\r", "\\t", "\\f", "\\u000b")
+_WHITESPACE_ESCAPE_RE = re.compile(r"(?<!\\)((?:\\\\)*)\\(?:[nrtf]|u000b)")
+
+
+def unspaced_text(canonical: str) -> str:
+    """Canonical JSON text (canonical_bytes, decoded) with every whitespace character inside its
+    strings removed: spaces, tabs, line breaks of any kind, and the rest of Unicode's White_Space
+    (above). Two blocks with the same unspaced text differ, if at all, only in whitespace inside
+    their strings (object keys included): a re-indented JSON document carried as a string, a trailing
+    newline, CRLF for LF, tabs for spaces. Only ever hashed, never parsed. (str.split() also splits on
+    U+001C to U+001F, which are not White_Space, but canonical JSON never holds those as characters: it
+    writes every control character as an escape, and those escapes are kept.)"""
+    text = canonical.replace(" ", "")
+    if "\\" in text:
+        if "\\\\" not in text:  # no escaped backslash: every backslash starts an escape (the usual case, fast)
+            for esc in _WHITESPACE_ESCAPES:
+                text = text.replace(esc, "")
+        else:
+            text = _WHITESPACE_ESCAPE_RE.sub(r"\1", text)
+    # What is left of the whitespace is outside ASCII (U+00A0, U+2028, ...): ASCII's other whitespace
+    # characters are control characters, which canonical JSON always escapes.
+    return text if text.isascii() else "".join(text.split())
+
+
 def canonical_bytes(value: object) -> bytes:
     text = json.dumps(value, sort_keys=True, separators=(",", ":"), ensure_ascii=False)
     text = unicodedata.normalize("NFC", text)
@@ -306,6 +345,10 @@ class BlockFingerprint:
     # An assistant message as the provider renders it (rendered_bytes): set on the assistant messages of
     # requests of a conversation that uses a message thread; "" elsewhere.
     rendered: str = ""
+    # Hash over the canonical bytes with every whitespace character inside strings removed
+    # (unspaced_text), keyed like the others. Only says that a changed block changed in whitespace alone;
+    # "" from an edge older than this field (0.13.0 and before), which then gets no such detail.
+    unspaced: str = ""
 
 
 @dataclass
@@ -316,16 +359,21 @@ class Fingerprinter:
     _masked_cache: OrderedDict = field(default_factory=OrderedDict, repr=False, compare=False)
     _cache_lock: threading.Lock = field(default_factory=threading.Lock, repr=False, compare=False)
 
-    def _masked_hash(self, canon: bytes, canon_hash: str) -> tuple[str, tuple[str, ...]]:
-        """(masked hash, kinds of volatile value found)."""
+    def _derived(self, canon: bytes, canon_hash: str) -> tuple[str, tuple[str, ...], str]:
+        """(masked hash, kinds of volatile value found, unspaced hash), memoised by canonical hash."""
         # canon_hash already depends on the key, so it is a safe cache key for either mode.
         with self._cache_lock:
             hit = self._masked_cache.get(canon_hash)
             if hit is not None:
                 self._masked_cache.move_to_end(canon_hash)
                 return hit
-        text, kinds = mask_volatiles_kinds(canon.decode("utf-8", "surrogatepass"), json_text=True)
-        entry = (_hash(text.encode("utf-8", "surrogatepass"), self.hmac_key), kinds)
+        canon_text = canon.decode("utf-8", "surrogatepass")
+        text, kinds = mask_volatiles_kinds(canon_text, json_text=True)
+        unspaced = unspaced_text(canon_text)
+        entry = (_hash(text.encode("utf-8", "surrogatepass"), self.hmac_key), kinds,
+                 # (no whitespace in it at all: the canonical hash is the unspaced one)
+                 canon_hash if unspaced == canon_text else _hash(unspaced.encode("utf-8", "surrogatepass"),
+                                                                  self.hmac_key))
         with self._cache_lock:
             self._masked_cache[canon_hash] = entry
             if len(self._masked_cache) > MASK_CACHE_ENTRIES:
@@ -339,19 +387,20 @@ class Fingerprinter:
             payload = canonical_bytes({"type": "soft_tokens", "count": count})
             digest = _hash(payload, self.hmac_key)
             return BlockFingerprint(role=role, index=index, raw=digest, canonical=digest,
-                                    masked=digest, byte_length=len(payload), hmac=bool(self.hmac_key))
+                                    masked=digest, byte_length=len(payload), hmac=bool(self.hmac_key),
+                                    unspaced=digest)
         raw = raw_bytes(value)
         # A tool's schema sets (`required`, a `type` list) in another order are the same tool.
         canon = canonical_bytes(schema_sets(value) if role == "tools" else value)
-        # With a key, every hash is keyed: all three, whatever the block's length (see the module's
+        # With a key, every hash is keyed: all four, whatever the block's length (see the module's
         # note on privacy for why there is no length limit).
         key = self.hmac_key
         canon_hash = _hash(canon, key)
-        masked, kinds = self._masked_hash(canon, canon_hash)
+        masked, kinds, unspaced = self._derived(canon, canon_hash)
         return BlockFingerprint(
             role=role, index=index,
             raw=_hash(raw, key), canonical=canon_hash, masked=masked,
-            byte_length=len(raw), hmac=bool(key), volatile=list(kinds),
+            byte_length=len(raw), hmac=bool(key), volatile=list(kinds), unspaced=unspaced,
         )
 
     def fingerprint_blocks(self, blocks: list[tuple[str, object]]) -> list[BlockFingerprint]:

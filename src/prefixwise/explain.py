@@ -54,6 +54,7 @@ class Explanation:
     cached_tokens: int | None = None
     secondary: list[str] = field(default_factory=list)
     diff: str | None = None  # --diff: the first differing block, before and after, from the files given
+    detail: str | None = None  # the classifier's detail (whitespace_only), when the blocks show one
 
     def to_dict(self) -> dict:
         return dict(self.__dict__)
@@ -154,7 +155,7 @@ def explain_pair(prev: Turn | None, curr: Turn, provider: str | None = None,
                        divergence=div, provider=provider, offline=curr.usage is None,
                        prompt_tokens=curr_snap.prompt_tokens if curr.usage is not None else None,
                        cached_tokens=curr_snap.cached_tokens if curr.usage is not None else None,
-                       secondary=[c.value for c in result.secondary], diff=text)
+                       secondary=[c.value for c in result.secondary], diff=text, detail=result.detail)
 
 
 # What makes a JSON object a request this module can read: a field the block extractor takes a

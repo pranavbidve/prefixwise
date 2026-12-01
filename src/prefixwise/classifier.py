@@ -209,6 +209,46 @@ class Classification:
     # verdict rests on this request's own read: no detail, no lifetime evidence, no "first changed"
     # block belongs on such a row.
     own_read: bool = False
+    # The why behind a changed-block cause, where the blocks alone show it (WHITESPACE_ONLY); the
+    # collector keeps it unless prefixwise.details names one of its own.
+    detail: str | None = None
+
+
+# A changed block that is the same once whitespace inside its strings is removed (fingerprint.unspaced_text):
+# a formatter or a serializer re-formatted it. The cause stays what the change is, since the model sees
+# other bytes and the cache misses from there; the detail says what to fix.
+WHITESPACE_ONLY = "whitespace_only"
+WHITESPACE_NOTE = "only whitespace changed (a formatter or serializer re-formatting it?)"
+
+
+def _whitespace_only(prev_blocks: list[BlockFingerprint], curr_blocks: list[BlockFingerprint],
+                     append: bool = False) -> bool:
+    """Every block that changed, paired by position, changed only in whitespace inside its strings:
+    its canonical hash differs and its unspaced hash is equal. A block changed any other way (key
+    order alone, other content, another role), one with no unspaced hash (an edge from before it,
+    0.13.0 and earlier), or a different number of blocks (`append`: the previous turn's may be
+    followed by new ones) means no. At least one block must have changed."""
+    if len(prev_blocks) != len(curr_blocks) and not (append and len(prev_blocks) <= len(curr_blocks)):
+        return False
+    changed = False
+    for a, b in zip(prev_blocks, curr_blocks):
+        if a.role != b.role:
+            return False
+        if _same(a, b):
+            continue
+        if not (a.unspaced and a.unspaced == b.unspaced and a.canonical != b.canonical):
+            return False
+        changed = True
+    return changed
+
+
+def _noting_whitespace(result: Classification, prev_blocks: list, curr_blocks: list,
+                       append: bool = False) -> Classification:
+    """The verdict, with the whitespace_only detail and its note when the change was only whitespace."""
+    if _whitespace_only(prev_blocks, curr_blocks, append):
+        result.detail = WHITESPACE_ONLY
+        result.evidence = f"{result.evidence}; {WHITESPACE_NOTE}"
+    return result
 
 
 def _blocks_by_role(blocks: list[BlockFingerprint]) -> dict[str, list[BlockFingerprint]]:
@@ -543,17 +583,19 @@ def _first_change(prev: RequestSnapshot, curr: RequestSnapshot, secondary: list,
                                   secondary, native_reason)
         if role in ("system", "system_dynamic"):
             if [b.masked for b in p] == [b.masked for b in c]:
-                return Classification(MissCause.VOLATILE_SYSTEM, False,
-                                      "system raw hash changed, masked hash equal: only volatile values differ"
-                                      + _volatile_kinds(p, c), secondary, native_reason)
-            return Classification(MissCause.SYSTEM_EDIT, None,
-                                  "system masked hash changed", secondary, native_reason)
+                return _noting_whitespace(Classification(
+                    MissCause.VOLATILE_SYSTEM, False,
+                    "system raw hash changed, masked hash equal: only volatile values differ" + _volatile_kinds(p, c),
+                    secondary, native_reason), p, c)
+            return _noting_whitespace(Classification(MissCause.SYSTEM_EDIT, None,
+                                                     "system masked hash changed", secondary, native_reason), p, c)
         if _tool_multiset(prev.blocks) == _tool_multiset(curr.blocks):
+            # (Key order and serialization: the canonical hashes are equal, so no whitespace changed.)
             return Classification(MissCause.TOOL_RESERIALIZE, False,
                                   "tool multiset of canonical hashes equal; sequence or raw bytes differ",
                                   secondary, native_reason)
-        return Classification(MissCause.TOOL_CATALOG_CHANGE, True,
-                              "tool multiset differs", secondary, native_reason)
+        return _noting_whitespace(Classification(MissCause.TOOL_CATALOG_CHANGE, True,
+                                                 "tool multiset differs", secondary, native_reason), p, c)
 
     # The conversation grows by appending: the previous turn's blocks must be an unchanged prefix of
     # this turn's. The first block that is not, in the order they were sent (messages and tool
@@ -600,16 +642,16 @@ def _first_change(prev: RequestSnapshot, curr: RequestSnapshot, secondary: list,
             ev = "previous message blocks rewritten (not a prefix of this turn) with a compaction event" \
                 if curr.compaction_event else \
                 "previous message blocks rewritten (not a prefix of this turn) without a compaction event"
-            return Classification(cause, legit, ev, secondary, native_reason)
+            return _noting_whitespace(Classification(cause, legit, ev, secondary, native_reason), pc, cc, append=True)
     if role == "tool_results":
         if curr.compaction_event:
             # Context editing that clears old tool results is a compaction.
-            return Classification(MissCause.COMPACTION_REWRITE, True,
-                                  "earlier tool results cleared or rewritten with a compaction event",
-                                  secondary, native_reason)
-        return Classification(MissCause.TOOL_RESULT_MUTATION, False,
-                              "an earlier tool result changed or was removed without a compaction event",
-                              secondary, native_reason)
+            return _noting_whitespace(Classification(MissCause.COMPACTION_REWRITE, True,
+                                                     "earlier tool results cleared or rewritten with a compaction event",
+                                                     secondary, native_reason), pc, cc, append=True)
+        return _noting_whitespace(Classification(MissCause.TOOL_RESULT_MUTATION, False,
+                                                 "an earlier tool result changed or was removed without a compaction "
+                                                 "event", secondary, native_reason), pc, cc, append=True)
     return None
 
 
@@ -1003,7 +1045,11 @@ def first_divergence(prev: list, curr: list, engine: bool = False) -> dict | Non
         if a.raw == b.raw or ((a.rebuilt or b.rebuilt) and _same(a, b)):
             continue
         if a.canonical == b.canonical:
-            kind = "same content, different bytes (key order / whitespace / serialization)"
+            # (Whitespace between JSON tokens never reaches a hash, and whitespace inside a string
+            # changes the canonical hash: see the next kind.)
+            kind = "same content, different bytes (key order / serialization)"
+        elif a.unspaced and a.unspaced == b.unspaced:
+            kind = "only whitespace inside its text changed (a formatter or serializer?)"
         elif a.masked == b.masked:
             kind = "only volatile values changed (dates, times, ids, numbers)"
         else:

@@ -58,8 +58,9 @@ from dataclasses import dataclass, field
 from datetime import datetime
 from pathlib import Path
 
+from .classifier import WHITESPACE_NOTE, WHITESPACE_ONLY
 from .diagnostics import NO_VERDICT, map_native_reason
-from .fingerprint import schema_sets
+from .fingerprint import canonical_bytes, schema_sets, unspaced_text
 from .ledger import Ledger, LedgerEntry, avoidable_for_turn, missed_for_turn, unread_write
 from .pricing import PriceTable, breakdown
 
@@ -118,6 +119,23 @@ class _Request:
     system_hash: str | None  # of the latest logged system prompt snapshot
     native: str | None  # Anthropic's cache_miss_reason, when the client asked for diagnostics
     events: list[str] = field(default_factory=list)  # attachment types / "compact_boundary" since the last request
+    # The same snapshot canonically, and with the whitespace inside its strings removed (_shapes): a
+    # system prompt that changed in whitespace alone is still system_edit, with the whitespace_only detail.
+    system_shapes: tuple[str, str] | None = None
+
+
+def _shapes(value) -> tuple[str, str]:
+    """(canonical digest, unspaced digest) of a value (prefixwise.fingerprint): two values whose
+    canonical digests differ and whose unspaced ones are equal differ only in whitespace inside strings.
+    Compared in memory, never stored."""
+    canon = canonical_bytes(value)
+    return (hashlib.sha256(canon).hexdigest()[:16],
+            hashlib.sha256(unspaced_text(canon.decode("utf-8", "surrogatepass")).encode("utf-8", "surrogatepass"))
+            .hexdigest()[:16])
+
+
+def _whitespace_only(before: tuple[str, str] | None, after: tuple[str, str] | None) -> bool:
+    return bool(before and after and before[0] != after[0] and before[1] == after[1])
 
 
 def _ts(raw) -> float | None:
@@ -143,6 +161,7 @@ def _requests(path: Path) -> dict[str, list[_Request]]:
     pending: dict[str, list[str]] = {}
     inputs: dict[str, list[tuple[float, bool]]] = {}  # (stamp, is a user entry) since the stream's previous response
     system_hash: dict[str, str] = {}
+    system_shapes: dict[str, tuple[str, str]] = {}
     with open(path, encoding="utf-8", errors="replace") as fh:
         for line in fh:
             try:
@@ -184,7 +203,8 @@ def _requests(path: Path) -> dict[str, list[_Request]]:
                 sent = max(stamps, default=None)
                 r = _Request(ids[0], sent, ts, model, usage, e.get("promptCacheRequested"),
                              e.get("version"), e.get("perTurnEffort") or e.get("effort"), system_hash.get(key),
-                             str(native) if native else None, pending.pop(key, []))
+                             str(native) if native else None, pending.pop(key, []),
+                             system_shapes=system_shapes.get(key))
                 for i in ids:
                     by_id[i] = r
                 streams.setdefault(key, []).append(r)
@@ -194,6 +214,7 @@ def _requests(path: Path) -> dict[str, list[_Request]]:
                 if att.get("type") == "prompt_snapshot" and att.get("systemPrompt") is not None:
                     system_hash[key] = hashlib.sha256(
                         json.dumps(att["systemPrompt"], sort_keys=True).encode()).hexdigest()[:16]
+                    system_shapes[key] = _shapes(att["systemPrompt"])
                 elif att.get("type"):
                     pending.setdefault(key, []).append(str(att["type"]))
                 if att.get("type") in _AT_RESPONSE:
@@ -324,6 +345,8 @@ def _classify(prev: _Request | None, prev_lane: _Lane | None, same: _Lane | None
         # went past the front was not broken there, whatever changed.
         return kept_half
     if was.system_hash and r.system_hash and was.system_hash != r.system_hash:
+        if _whitespace_only(was.system_shapes, r.system_shapes):
+            return "system_edit", None, f"the system prompt Claude Code logged changed; {WHITESPACE_NOTE}", WHITESPACE_ONLY
         return "system_edit", None, "the system prompt Claude Code logged changed", None
     if was.effort != r.effort and was.effort and r.effort and not _EFFORT_SAFE.search(r.model):
         return "param_rendered", None, f"effort changed ({was.effort} -> {r.effort})", None
@@ -504,6 +527,7 @@ class _CodexRequest:
     tools_hash: str | None  # the tool list as sent, in order
     compacted: bool
     tools_set_hash: str | None = None  # the same tools in any order: equal with tools_hash changed is a reorder
+    tools_shapes: tuple[str, str] | None = None  # the tool list in order, by _shapes: a whitespace-only change
 
 
 def _codex_usage(u: dict) -> tuple[dict, int, int]:
@@ -519,6 +543,7 @@ def _codex_requests(path: Path) -> tuple[dict, list[_CodexRequest]]:
     records: list[_CodexRequest] = []
     counts: list[_CodexRequest] = []  # older logs: token_count events, used only when no records exist
     model, tools_hash, tools_set_hash, compacted, last_input = "unknown", None, None, False, None
+    tools_shapes = None
     with open(path, encoding="utf-8", errors="replace") as fh:
         for n, line in enumerate(fh):
             try:
@@ -543,11 +568,12 @@ def _codex_requests(path: Path) -> tuple[dict, list[_CodexRequest]]:
                 # (tool_reserialize), not a catalog change.
                 tools_set_hash = (hashlib.sha256(json.dumps(sorted(json.dumps(schema_sets(t), sort_keys=True) for t in tools))
                                                  .encode()).hexdigest()[:16] if isinstance(tools, list) else None)
+                tools_shapes = _shapes([schema_sets(t) for t in tools]) if isinstance(tools, list) else None
             elif kind == "token_usage_record" and isinstance(p.get("usage"), dict) and ts is not None:
                 shaped, prompt, cached = _codex_usage(p["usage"])
                 rid = str(p.get("response_id") or f"{path.stem}:{n}")
                 records.append(_CodexRequest(rid, last_input, ts, model, shaped, prompt, cached, tools_hash, compacted,
-                                             tools_set_hash))
+                                             tools_set_hash, tools_shapes))
                 compacted = False
                 continue
             elif kind == "event_msg" and p.get("type") == "token_count" and ts is not None:
@@ -556,7 +582,7 @@ def _codex_requests(path: Path) -> tuple[dict, list[_CodexRequest]]:
                 if isinstance(last, dict):
                     shaped, prompt, cached = _codex_usage(last)
                     counts.append(_CodexRequest(f"{path.stem}:{n}", last_input, ts, model, shaped, prompt, cached,
-                                                tools_hash, compacted, tools_set_hash))
+                                                tools_hash, compacted, tools_set_hash, tools_shapes))
                     if not records:
                         compacted = False
                 continue
@@ -566,27 +592,34 @@ def _codex_requests(path: Path) -> tuple[dict, list[_CodexRequest]]:
 
 
 def _classify_codex(prev: _CodexRequest | None, r: _CodexRequest, forked: bool, subagent: bool
-                    ) -> tuple[str, bool | None, str]:
+                    ) -> tuple[str, bool | None, str, str | None]:
+    """(cause, legit, evidence, detail)."""
     reusable = min(prev.prompt, r.prompt) if prev is not None and prev.prompt else r.prompt
     if r.prompt > 0 and r.cached >= HIT_SHARE * reusable:
         return "none", None, ("read at least half of the reusable prompt from the cache" if prev is not None else
-                              "first request in this log, yet it read an existing cache entry")
+                              "first request in this log, yet it read an existing cache entry"), None
     if prev is None:
         if forked:
-            return "fork_boundary", True, "first request of a forked thread, reading little of the parent's cache"
+            return ("fork_boundary", True, "first request of a forked thread, reading little of the parent's cache",
+                    None)
         return "first_write", True, ("first request of a subagent thread" if subagent else
-                                     "first request in this log")
+                                     "first request in this log"), None
     if prev.model != r.model:
-        return "model_switch", True, f"model {prev.model} -> {r.model}"
+        return "model_switch", True, f"model {prev.model} -> {r.model}", None
     if r.compacted:
-        return "compaction_rewrite", True, "the conversation was compacted before this request"
+        return "compaction_rewrite", True, "the conversation was compacted before this request", None
     if prev.tools_hash != r.tools_hash and r.tools_hash is not None:
         if prev.tools_set_hash is not None and prev.tools_set_hash == r.tools_set_hash:
-            return "tool_reserialize", False, "the same tools were sent in a different order (dynamic tools updated)"
-        return "tool_catalog_change", True, "the tool catalog changed (dynamic tools updated)"
+            return ("tool_reserialize", False, "the same tools were sent in a different order (dynamic tools updated)",
+                    None)
+        if _whitespace_only(prev.tools_shapes, r.tools_shapes):
+            return ("tool_catalog_change", True, f"the tool catalog changed (dynamic tools updated); {WHITESPACE_NOTE}",
+                    WHITESPACE_ONLY)
+        return "tool_catalog_change", True, "the tool catalog changed (dynamic tools updated)", None
     gap = (r.sent or r.done) - (prev.sent or prev.done)
     return "unknown", None, (f"nothing in the log explains it ({gap:.0f} s since the previous request; OpenAI's "
-                             "cache lifetime is not fixed, so expiry, routing and an unlogged prompt change look alike)")
+                             "cache lifetime is not fixed, so expiry, routing and an unlogged prompt change look "
+                             "alike)"), None
 
 
 def import_codex(root: str | os.PathLike | None = None, ledger: Ledger | None = None,
@@ -618,7 +651,7 @@ def import_codex(root: str | os.PathLike | None = None, ledger: Ledger | None = 
         prev, prev_prompt = None, None
         for r in reqs:
             stats["requests"] += 1
-            cause, legit, why = _classify_codex(prev, r, bool(meta.get("forked_from_id")), subagent)
+            cause, legit, why, detail = _classify_codex(prev, r, bool(meta.get("forked_from_id")), subagent)
             gap = (r.sent or r.done) - prev.done if prev is not None else None
             # Waste (legit False, e.g. a reordered tool list) is priced as the proxy and the Claude Code
             # importer price it: the previous prompt that could have been read but was not.
@@ -644,7 +677,8 @@ def import_codex(root: str | os.PathLike | None = None, ledger: Ledger | None = 
                 legit=legit, request_id=r.request_id, completion_tokens=_int(r.usage.get("output_tokens")),
                 **prices.cost_fields(r.model, "openai", r.usage), api="responses",
                 uncached_tokens=parts.uncached_input, cache_write_tokens=parts.writes,
-                gap_seconds=gap, evidence=f"from the log: {why}", classifier_version="codex-log-2")
+                gap_seconds=gap, evidence=f"from the log: {why}", detail=detail,
+                classifier_version="codex-log-2")
             entry.avoidable_cost = prices.avoidable_cost(r.model, avoidable, r.prompt, "openai", r.usage)
             if entry.cost is None:  # no rates, or no usage: no dollar figure of any kind
                 entry.avoidable_cost = None

@@ -433,7 +433,7 @@ def rows_from_bodies(files: list[str], provider: str | None = None) -> list[dict
                          max(0, (ex.prompt_tokens or 0) - (ex.cached_tokens or 0)),
                          "divergence_role": (ex.divergence or {}).get("role"),
                          "divergence_index": (ex.divergence or {}).get("index"),
-                         "evidence": ex.evidence, "detail": None, "request_id": None})
+                         "evidence": ex.evidence, "detail": ex.detail, "request_id": None})
     return rows
 
 

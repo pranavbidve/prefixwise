@@ -295,8 +295,13 @@ FIX_ADVICE: dict[str, dict] = {
 }
 
 
-# Detail -> its fix, for details under a cause that is not waste (printed by findings.render).
+# Detail -> its fix (printed by findings.render, under the cause it came with).
 DETAIL_ADVICE: dict[str, str] = {
+    "whitespace_only": (
+        "Keep the formatting stable: send each text exactly as it was first sent, with the same indentation, "
+        "line endings and trailing newline, or have the formatter or serializer that writes it produce the same "
+        "output every time. Whitespace between the request's JSON tokens is not part of the prompt; whitespace "
+        "inside a string is."),
     "session_header_dropped": (
         "Send the conversation's id as a body session_id as well as the x-session-id header: SGLang reads the "
         "session from the body only, and a body field passes through sgl-router, which per sglang#47763 forwards "

@@ -1988,3 +1988,18 @@ def test_each_reason_a_gemini_call_goes_unrecorded_is_warned_of_once(capsys):
         c.log_success_event(_gkw(call=call + "2", additional_args={}), _GeminiResponse(GUSAGE), None, None)
     err = capsys.readouterr().err
     assert err.count("several requests") == 1 and err.count("no request body") == 1
+
+
+def test_a_re_indented_tool_result_gets_the_whitespace_only_detail(base, cb):
+    """#236 through the LiteLLM callback: the same blocks as the proxy, so the same detail."""
+    tool_turn = [{"role": "assistant", "content": None, "tool_calls": [
+                     {"id": "t1", "type": "function", "function": {"name": "read", "arguments": "{}"}}]},
+                 {"role": "tool", "tool_call_id": "t1", "content": '{"a": 1}'}]
+    head = [{"role": "system", "content": SYSTEM}, {"role": "user", "content": "read it"}]
+    call(base, "gpt-5.6", head + tool_turn, litellm_session_id="ws")
+    edited = [tool_turn[0], {**tool_turn[1], "content": '{\n  "a": 1\n}'}]
+    call(base, "gpt-5.6", head + edited + [{"role": "user", "content": "next"}], litellm_session_id="ws")
+    rows(cb, 2)
+    with cb.recorder.ledger.reader() as c:
+        got = c.execute("SELECT cause, detail FROM entries ORDER BY id").fetchall()
+    assert got == [("first_write", None), ("tool_result_mutation", "whitespace_only")]

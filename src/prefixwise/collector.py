@@ -523,6 +523,10 @@ class Collector:
                                             evicted_blocks=curr.evicted_blocks if rec.engine_caches == 1 and restored else None,
                                             engine=rec.engine is not None,
                                             prompt_served=prev is not None and served_all(prev, curr))
+        if detail is None:
+            # The classifier's own, from the blocks alone (whitespace_only), when the facts name none:
+            # one the facts name explains the miss better (markers ignored: nothing was cached at all).
+            detail = result.detail
         if new_cause:
             cause_name, legit = new_cause
             result = Classification(MissCause(cause_name), legit,

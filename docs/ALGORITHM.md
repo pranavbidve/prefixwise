@@ -59,20 +59,30 @@ of its own prompt came from the cache, else `unknown`. Such a row carries no det
 block and no evidence of how long the cache lasts, and the provider's own reason is not scored
 against it.
 
-**Each block has three hashes** (SHA-256 over the block as parsed and re-serialized, so whitespace
-and escaping in the original bytes are not seen). With a per-install key set (`PREFIXWISE_HMAC_KEY`),
+**Each block has four hashes** (SHA-256 over the block as parsed and re-serialized, so whitespace
+between JSON tokens and escaping in the original bytes are not seen; whitespace inside a string is
+part of the prompt, and the raw, canonical and masked hashes see it). With a per-install key set (`PREFIXWISE_HMAC_KEY`),
 every hash of every block is a keyed hash (HMAC) instead, so a short or predictable block cannot be
 guessed from its hash. The other digests a record carries (of each message, of the tools and
 system prompt together, of a `prompt_cache_key`, of each request parameter's value) are keyed the
 same way. (Until 0.12.7 only blocks of 256 bytes or less were keyed. A length limit
 cannot treat alike two blocks that are equal once canonical or masked but differ in raw length, so
-they compared as different.) The three hashes:
+they compared as different.) The four hashes:
 
 | Hash | Over | Equal means |
 |---|---|---|
 | raw | the content as sent, serialized | the provider saw the same content in the same form |
 | canonical | the content with keys sorted at every depth, fixed separators, NFC unicode, and JSON Schema set-arrays (`required`, a list `type`) sorted | the same content, possibly serialized differently |
 | masked | the canonical form with dates, times, UUIDs, hex ids, numbers and any token containing a digit (`v2`, `gpt4`) replaced by placeholders; line breaks and tabs stay as they are | the same words on the same lines: only volatile values differ |
+| unspaced | the canonical form with every Unicode whitespace character inside its strings removed (object keys included), whether written as the character or as a JSON escape (`\n`, `\r`, `\t`, `\f`, `\u000b`); an escaped backslash before an `n` is text and stays | at most the whitespace inside strings differs. It decides no cause (2.2) |
+
+The unspaced hash is memoised with the masked one, by canonical hash, so a block resent unchanged
+costs nothing more. On the wire (a remote collector or the record log) it travels as one more string
+in the block's list of volatile kinds, `unspaced:<digest>`, not as a key of its own: a collector up to
+0.13.0 refuses a record with a block key it does not know, and every block carries this hash, so every
+record from a newer edge would be lost. It reads the volatile kinds as a list of strings and looks only
+for the kinds it knows, so it accepts the record and ignores the entry; a newer collector takes the
+entry out. A record without it (an edge up to 0.13.0) gives no `whitespace_only` detail, nothing else.
 
 **Cache markers are not part of a block.** A `cache_control` says where to cache, not what the prompt
 is, and the usual pattern moves it to the newest message every turn, so it is left out of every hash.
@@ -299,6 +309,18 @@ rendered hash, 1.1):
 | a tool result | `tool_result_mutation` (`compaction_rewrite` with a compaction event) | yes (no) | a tool's output was re-rendered or removed after it was sent |
 | Gemini's explicit cache (`cachedContent`) | `system_edit` | not counted | the request reads another cache, or starts or stops reading one (1.2) |
 
+**Whitespace only.** When every block that changed in the part that names the cause (the tools, the
+system prompt, or the conversation up to the end of the previous turn's), paired by position, has a
+different canonical hash and an equal unspaced hash, the verdict gets the detail `whitespace_only` and
+its evidence says "only whitespace changed (a formatter or serializer re-formatting it?)". The
+cause, and whether it is waste, are the table's: the model saw other bytes, so the cache missed from
+there. A block that changed any other way beside it (a word, a value, key order, a block added or
+removed, tools reordered) means no detail; `tool_reserialize` never gets it (its canonical hashes are
+equal). The detail stays only on the verdict that names the change: a change the cache read past
+(`none`), one in a request too short to cache, or one after the entry expired, carries none. A detail
+of 2.4 that applies takes the detail column instead (`markers_ignored`: nothing was cached at all), and
+the note stays in the evidence.
+
 One exception: **a new conversation is not an edit of the previous one.** It is decided only when the
 walk reaches the conversation, so a change in the tools or the system prompt is named first, against
 whichever turn of the lane the request was compared with (an earlier point of its conversation
@@ -448,8 +470,8 @@ Applied last: when the engine keeps no prefix cache (SGLang `--disable-radix-cac
 `unknown`, legitimate, with no detail.
 
 Every other **detail** (for example `markers_ignored`, `thinking_stripped`, `sent_before_cache_written`,
-`volatile_prefix_at_start`, `output_rerendered`, `host_restored`, `session_header_dropped`) explains a
-cause without changing it, and is claimed only from facts in hand. The full list is in the guide.
+`volatile_prefix_at_start`, `output_rerendered`, `host_restored`, `session_header_dropped`, and
+`whitespace_only` from 2.2) explains a cause without changing it, and is claimed only from facts in hand. The full list is in the guide.
 `markers_ignored`: Anthropic, `cache_control` on the last block, a prompt of at least 8,192 tokens,
 nothing read and nothing written, on any cause but `none` and `below_min_prefix`. The windows of the
 details that look at another session's request (`shared_prefix_not_reused`, `volatile_prefix_at_start`)
@@ -549,7 +571,8 @@ results):
 10. **Served-all is monotonic.** If a read counts as full, every larger read does.
 11. **The hashes ignore exactly what they should.** Key order at any depth leaves canonical and masked
     equal; any content change changes canonical and raw; volatile values leave masked equal; a word
-    change does not.
+    change does not. (Whitespace inside a string changes canonical, raw and masked and leaves unspaced
+    equal: `tests/test_whitespace_only.py`.)
 
 Elsewhere in the suite: only a `Restored` verdict becomes `host_restored`
 (`tests/test_host_restored.py`); Prefixwise forwards the fields routers and gateways route by
