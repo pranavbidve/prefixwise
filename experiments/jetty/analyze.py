@@ -315,7 +315,7 @@ def render(root: Path, runs: list[dict], baseline: str | None, treatment: str | 
     row("cost source: Prefixwise / Jetty's estimate",
         lambda s: f"{s['cost_sources']['prefixwise']} / {s['cost_sources']['jetty']}"
         + (" (mixed)" if s["cost_sources"]["prefixwise"] and s["cost_sources"]["jetty"] else ""))
-    row("cost per run, mean (min to max)",
+    row("cost per run at Anthropic list price, mean (min to max)",
         lambda s: (f"{usd(s['cost_mean'])} ({usd(s['cost_min'])} to {usd(s['cost_max'])})"
                    + (" mixed sources" if s["cost_sources"]["prefixwise"] and s["cost_sources"]["jetty"] else ""))
         if s["cost_mean"] is not None else "n/a")
@@ -324,9 +324,9 @@ def render(root: Path, runs: list[dict], baseline: str | None, treatment: str | 
     row("avoidable cost per run", lambda s: usd(s["avoidable_cost_mean"]))
     row("top avoidable causes (over all runs)",
         lambda s: "; ".join(f"{c} {usd(v['cost'])} ({v['tokens']:,} tokens)" for c, v in s["causes"][:3]) or "none")
-    row("cost per successful run",
+    row("cost per successful run (list price, not your bill)",
         lambda s: usd(s["cost_per_success"], lower_bound=s["unknown_cost"] > 0) if s["passed"] else "no run passed")
-    lines.append("")
+    lines += ["", "Costs are at Anthropic's list price, not your bill: Prefixwise prices each request from its dated price table (a gateway's model ids through price aliases); what the trial, a gateway or your provider charges can differ. Jetty's own estimate has its own row.", ""]
     for a in order:
         s = stats[a]
         st = s["states"]
@@ -379,7 +379,7 @@ def render(root: Path, runs: list[dict], baseline: str | None, treatment: str | 
                                                  ("n/a: nothing predicted" if is_observe else "n/a")) + " |",
                   f"| cache-read share, {base} to {treat} | {pct(b['cache_read_share'])} to "
                   f"{pct(t['cache_read_share'])} |",
-                  f"| cost per successful run, {base} to {treat} | {usd(b['cost_per_success'])} to "
+                  f"| cost per successful run at list price, {base} to {treat} | {usd(b['cost_per_success'])} to "
                   f"{usd(t['cost_per_success'])} |", ""]
         n = min(b["states"]["finished"], t["states"]["finished"])
         lines.append(f"Realised is a difference of mean cost between unpaired agent runs, not E4's paired "

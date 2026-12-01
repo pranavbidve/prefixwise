@@ -1,14 +1,18 @@
 #!/usr/bin/env python3
 """Run the Prefixwise benchmark on Jetty: N runs of one Claude Code task per arm.
 
+    python3 -I experiments/jetty/run_benchmark.py preflight --workspace WS
     python3 -I experiments/jetty/run_benchmark.py deploy --workspace WS
     python3 -I experiments/jetty/run_benchmark.py run --workspace WS --plan free-smoke --dry-run
-    python3 -I experiments/jetty/run_benchmark.py run --workspace WS --plan free
-    python3 -I experiments/jetty/run_benchmark.py run --workspace WS --arms A_observe,B -n 5
+    python3 -I experiments/jetty/run_benchmark.py run --workspace WS --plan free-smoke
+    python3 -I experiments/jetty/run_benchmark.py run --workspace WS --plan observe-smoke --image REF
+    python3 -I experiments/jetty/run_benchmark.py run --workspace WS --plan free --image REF
     python3 -I experiments/jetty/run_benchmark.py fetch  --run-dir experiments/jetty/runs/<date>
     python3 -I experiments/jetty/run_benchmark.py cancel --run-dir experiments/jetty/runs/<date>
     python3 -I experiments/jetty/analyze.py experiments/jetty/runs/<date>
 
+preflight  read-only: the trial's status, whether the model is in Jetty's catalog, the deployed task
+        and its init-params schema. GETs only; never the workspace environment (it holds secrets).
 deploy  creates or updates the task from RUNBOOK.md (one task serves every arm).
 run     zips task/ledgerlite with image/pw_collect.py, uploads it once, starts the runs with
         each arm's init_params from arms.json (interleaved, so the arms share conditions), at
@@ -28,7 +32,10 @@ costing more. Only a spend limit on the provider key is a hard stop (README).
 
 The Jetty API token is read from JETTY_API_TOKEN and nothing else. It is sent only to the API
 host: never on a redirect to another host (a presigned download, say). It is never printed or
-written; --dry-run needs no token and sends nothing.
+written; --dry-run needs no token and sends nothing. When a network proxy injects the real key,
+JETTY_API_TOKEN holds a placeholder (e.g. proxy-injected-placeholder): the script cannot know the
+real value, so it also redacts anything shaped like `Bearer ...` or `mlc_...` in everything it prints
+or saves.
 
 Standard library only; run it with `python3 -I`. Every Jetty endpoint and response field it
 relies on is in the JETTY API block below, each marked with where the docs say it, or
@@ -91,6 +98,13 @@ ENDPOINTS = {
     # to confirm: from the jetty skill (jettyio/jettyio-skills), not the docs pages
     "statuses": ("POST", "/api/v1/trajectory/{workspace}/{task}/statuses"),
     "label": ("POST", "/api/v1/trajectory/{workspace}/{task}/{trajectory_id}/labels"),
+    # preflight, GETs only. docs: machine-instructions (the task, its init-params-schema); to confirm:
+    # the trial status and the model catalog are from the jetty skill. Never the workspace environment
+    # endpoint: it returns the variables' values (secrets-and-environment-variables).
+    "trial": ("GET", "/api/v1/trial/{workspace}"),
+    "catalog": ("GET", "/api/v1/models/catalog"),
+    "task_get": ("GET", "/api/v1/tasks/{workspace}/{task}"),
+    "init_schema": ("GET", "/api/v1/tasks/{workspace}/{task}/init-params-schema"),
 }
 TERMINAL = {"completed", "failed", "cancelled"}  # docs: runs, agent-evaluations ("A run ends with a status")
 # docs: machine-instructions calls the run id "the short hex suffix"; anything else is refused before
@@ -189,12 +203,15 @@ PROVIDERS = {
     "anthropic": {"model_provider": "anthropic", "model": "claude-haiku-5-5"},  # your own key (BYOK)
 }
 # Ready plans (README, "The free plan"). Flags given explicitly win over a plan's values.
+# The free plan's 12 runs (README): free-smoke 1 + observe-smoke 1 + free 8 = 10, two spare.
 PLANS = {
-    "free-smoke": {"arms": "A_observe", "n": 1, "max_runs": 1},
-    "free": {"arms": "A_observe,B", "n": 5, "max_runs": 10},
-    "free-baseline": {"arms": "A", "n": 5, "max_runs": 5},
+    "free-smoke": {"arms": "A", "n": 1, "max_runs": 1},  # default snapshot: needs no image
+    "observe-smoke": {"arms": "A_observe", "n": 1, "max_runs": 1},  # needs the image (--image)
+    "free": {"arms": "A_observe,B", "n": 4, "max_runs": 8},  # needs the image (--image)
+    "free-baseline": {"arms": "A", "n": 5, "max_runs": 5},  # if Jetty bypasses the wrapper
 }
-DEFAULTS = {"arms": "A_observe,B", "n": 5, "max_runs": 10}
+DEFAULTS = {"arms": "A_observe,B", "n": 4, "max_runs": 8}
+IMAGE_REF = re.compile(r"[a-z0-9][a-z0-9._/-]*[a-z0-9](:[A-Za-z0-9_][A-Za-z0-9_.-]{0,127}|@sha256:[0-9a-f]{64})")
 
 # The assumed ceiling for one run: this many tokens, all at the model's highest rate.
 ASSUMED_PROMPT_TOKENS = 2_000_000
@@ -213,11 +230,30 @@ class ApiError(Exception):
         self.status = status
 
 
-def scrub(text: str) -> str:
-    """The token's value is never shown, even inside an error a server echoed back."""
-    token = os.environ.get(TOKEN_ENV)
+# A token may be injected by a network proxy, the environment holding only a placeholder, so the
+# real key is unknown here: anything shaped like a bearer credential or a Jetty key is redacted by
+# pattern, in everything printed or saved. (Jetty keys look like `mlc_...`: integrations/bring-your-own-agent.)
+_BEARER = re.compile(r"(?i)\b(bearer)(\s+)(?!<)[^\s\"',;}\]]+")
+_JETTY_KEY = re.compile(r"mlc_[A-Za-z0-9_-]+")
+_PLACEHOLDER = re.compile(r"(?i)placeholder|dummy|injected|changeme|redacted|example|^x+$")
+MIN_SCRUB_LEN = 16  # a shorter value would mangle ordinary text ("x" in "experiments")
+
+
+def scrub(text) -> str:
+    """No credential is shown or saved: the token's own value (when it is long enough to be a real
+    one, not a placeholder), then any `Bearer ...` and any `mlc_...` key, even inside an error a server
+    echoed back."""
     text = str(text)
-    return text.replace(token, "<JETTY_API_TOKEN>") if token else text
+    token = os.environ.get(TOKEN_ENV) or ""
+    if len(token) >= MIN_SCRUB_LEN and not _PLACEHOLDER.search(token):
+        text = text.replace(token, "<JETTY_API_TOKEN>")
+    text = _BEARER.sub(lambda m: f"{m.group(1)}{m.group(2)}<redacted>", text)
+    return _JETTY_KEY.sub("mlc_<redacted>", text)
+
+
+def write_json(path: Path, data) -> None:
+    """Every JSON file the runner saves goes through scrub()."""
+    path.write_text(scrub(json.dumps(data, indent=2)))
 
 
 def say(msg: str = "", file=None) -> None:
@@ -557,7 +593,7 @@ class Runner:
                     "model": getattr(self.a, "model", None), "model_provider": getattr(self.a, "model_provider", None),
                     "max_runs": getattr(self.a, "max_runs", None), "max_usd": getattr(self.a, "max_usd", None),
                     **self.meta, "runs": self.records}
-        (self.out / "manifest.json").write_text(json.dumps(manifest, indent=2))
+        write_json(self.out / "manifest.json", manifest)
 
     def finish(self, rec: dict, traj: dict) -> None:
         rec.update(status=run_status(traj), verdict=run_verdict(traj), step_success=step_success(traj),
@@ -571,7 +607,7 @@ class Runner:
             say(f"  warning: {rec['arm']} #{rec['index']}: refusing an unsafe run folder name", sys.stderr)
             return
         (d / "files").mkdir(parents=True, exist_ok=True)
-        (d / "trajectory.json").write_text(json.dumps(traj, indent=2))
+        write_json(d / "trajectory.json", traj)
         saved, skipped = [], []
         paths = result_files(traj)
         rec["result_paths"] = paths[:200]
@@ -586,7 +622,10 @@ class Runner:
             try:
                 body = self.api.call("file", storage_path=path, raw=True)
                 target.parent.mkdir(parents=True, exist_ok=True)
-                target.write_bytes(body)
+                try:  # result text is saved scrubbed; anything else (a ledger) as it came
+                    target.write_text(scrub(body.decode("utf-8")))
+                except UnicodeDecodeError:
+                    target.write_bytes(body)
             except (ApiError, OSError) as exc:
                 rec.setdefault("download_errors", []).append(f"{'/'.join(parts)}: {scrub(exc)}")
                 continue
@@ -597,7 +636,7 @@ class Runner:
                 "leave the run folder", sys.stderr)
         rec["files"] = saved
         rec["dir"] = str(d.relative_to(self.out))
-        (d / "run.json").write_text(json.dumps(rec, indent=2))
+        write_json(d / "run.json", rec)
 
     def poll(self, rec: dict) -> bool:
         """True when the run has ended (and its results are saved)."""
@@ -754,6 +793,14 @@ def cmd_run(a, api: Api, send_sleep=time.sleep, now=time.time) -> int:
     resolve(a)
     names = [n.strip() for n in a.arms.split(",") if n.strip()]
     arms = load_arms(Path(a.arms_file), names)
+    if a.image:
+        if not IMAGE_REF.fullmatch(a.image) or a.image.endswith(":latest"):
+            say(f"Refusing --image {a.image!r}: give a pinned reference, e.g. "
+                "ghcr.io/<owner>/prefixwise-jetty:0.13.0-1 (a version tag, not latest).", sys.stderr)
+            return 2
+        for arm in arms.values():
+            if "image" in (arm.get("init_params") or {}):
+                arm["init_params"]["image"] = a.image
     todo = plan(names, a.n)
     fm = frontmatter(RUNBOOK.read_text())
     model = a.model or fm.get("model")
@@ -779,12 +826,19 @@ def cmd_run(a, api: Api, send_sleep=time.sleep, now=time.time) -> int:
             "--usd-per-run.", sys.stderr)
         return 2
     bad = [n for n in names if placeholders(arms[n])]
-    if bad and not api.dry_run:
-        say(f"Refusing: arm(s) {', '.join(bad)} still have REPLACE_ME in {a.arms_file} (an image or a URL "
-            "of yours goes there).", sys.stderr)
-        return 2
-    for n in bad:
-        say(f"(dry run) arm {n} still has REPLACE_ME in {a.arms_file}; a real run refuses it.")
+    need_image = [n for n in bad if "REPLACE_ME" in str((arms[n].get("init_params") or {}).get("image", ""))]
+    if bad:
+        what = (f"arm(s) {', '.join(need_image)} run on the benchmark image, and no image was given: build and "
+                "push it (README, \"The image\"), make the package public, then pass "
+                "--image ghcr.io/<owner>/prefixwise-jetty:<tag>") if need_image else ""
+        other = [n for n in bad if n not in need_image]
+        if other:
+            what += ("; " if what else "") + (f"arm(s) {', '.join(other)} still have REPLACE_ME in {a.arms_file} "
+                                              "(a URL of yours goes there)")
+        if not api.dry_run:
+            say(f"Refusing, nothing sent: {what}.", sys.stderr)
+            return 2
+        say(f"(dry run) a real run would refuse: {what}.")
     blob = build_zip()
     digest = hashlib.sha256(blob).hexdigest()
     if api.dry_run:
@@ -875,7 +929,85 @@ def cmd_fetch(a, api: Api) -> int:
         if others:
             say("Attach one with: fetch --run-dir <folder> --adopt ARM:INDEX=ID (then fetch again).")
     m["runs"] = runner.records
-    (run_dir / "manifest.json").write_text(json.dumps(m, indent=2))
+    write_json(run_dir / "manifest.json", m)
+    return 0
+
+
+TRIAL_FIELDS = ("active", "status", "runs_used", "runs_limit", "runs_remaining", "expires_at")
+_CLAUDE_ID = re.compile(r"(anthropic/)?claude-[a-z0-9][a-z0-9.-]*")
+
+
+def _get(api: Api, name: str, **parts):
+    try:
+        return api.call(name, **parts), None
+    except ApiError as exc:
+        return None, exc
+
+
+def _strings_in(node):
+    if isinstance(node, str):
+        yield node
+    elif isinstance(node, dict):
+        for k, v in node.items():
+            yield str(k)
+            yield from _strings_in(v)
+    elif isinstance(node, list):
+        for v in node:
+            yield from _strings_in(v)
+
+
+def cmd_preflight(a, api: Api) -> int:
+    """Read-only checks before spending a run: GETs only, a short summary, no secret values (only
+    named fields are printed, and everything printed goes through scrub())."""
+    fm = frontmatter(RUNBOOK.read_text())
+    model = a.model or (PROVIDERS[a.provider]["model"] if a.provider else fm.get("model"))
+    provider = a.model_provider or (PROVIDERS[a.provider]["model_provider"] if a.provider else fm.get("model_provider"))
+    if api.dry_run:
+        say("Dry run: the preflight's requests, all GETs (nothing is sent):")
+        api.call("trial", workspace=a.workspace)
+        api.call("catalog")
+        api.call("task_get", workspace=a.workspace, task=a.task)
+        api.call("init_schema", workspace=a.workspace, task=a.task)
+        return 0
+    say(f"Preflight for {a.workspace}/{a.task}: model {model} via {provider}. Read-only.")
+    trial, err = _get(api, "trial", workspace=a.workspace)
+    if err:
+        say(f"- trial: could not read it ({err})")
+    else:
+        shown = {k: trial[k] for k in TRIAL_FIELDS if isinstance(trial, dict)
+                 and isinstance(trial.get(k), (bool, int, float, str)) and len(str(trial[k])) <= 40}
+        say("- trial: " + (", ".join(f"{k}={v}" for k, v in shown.items()) if shown else
+                           "none of the expected fields (" + ", ".join(TRIAL_FIELDS) + ")"))
+    catalog, err = _get(api, "catalog")
+    if err:
+        say(f"- model catalog: could not read it ({err})")
+    else:
+        ids = sorted({s for s in _strings_in(catalog) if _CLAUDE_ID.fullmatch(s)})
+        want = {model, model_key(model), (model or "").split("/")[-1]}
+        offered = sorted(set(ids) & want)
+        family = (model_key(model).split("-") + ["", ""])[1]
+        near = [i for i in ids if family and family in i][:8]
+        say(f"- model catalog: {model} " + ("is offered" if offered else "is NOT listed")
+            + (f"; Claude ids with '{family}': {', '.join(near)}" if near else ""))
+    task, err = _get(api, "task_get", workspace=a.workspace, task=a.task)
+    if err:
+        say("- task: not deployed yet (run `deploy`)" if err.status == 404 else f"- task: could not read it ({err})")
+    else:
+        init = ((task.get("workflow") or {}).get("init_params") if isinstance(task, dict) else None) or \
+            (task.get("init_params") if isinstance(task, dict) else None) or {}
+        same = isinstance(init.get("instruction"), str) and init["instruction"] == RUNBOOK.read_text()
+        keys = ("agent", "model", "model_provider", "snapshot", "runbook_evals_version")
+        say("- task: " + ", ".join(f"{k}={init.get(k)}" for k in keys)
+            + f"; instruction matches RUNBOOK.md: {'yes' if same else 'no (run `deploy`)'}")
+        schema, err = _get(api, "init_schema", workspace=a.workspace, task=a.task)
+        if err:
+            say(f"- init-params-schema: could not read it ({err})")
+        else:
+            props = schema.get("properties") if isinstance(schema, dict) else None
+            declared = sorted((props if isinstance(props, dict) else schema if isinstance(schema, dict) else {}).keys())
+            say(f"- init-params-schema: {len(declared)} keys: {', '.join(declared[:30])}"
+                + "; image " + ("declared" if "image" in declared else "not declared")
+                + ", agent_env " + ("declared" if "agent_env" in declared else "not declared"))
     return 0
 
 
@@ -917,9 +1049,17 @@ def parser() -> argparse.ArgumentParser:
         s.add_argument("--dry-run", action="store_true", help="print the requests; send nothing, write nothing")
 
     common(sub.add_parser("deploy", help="create or update the task from RUNBOOK.md"))
+    pf = sub.add_parser("preflight", help="read-only checks (GETs only): the trial, the model catalog, the task")
+    common(pf)
+    pf.add_argument("--provider", choices=sorted(PROVIDERS))
+    pf.add_argument("--model")
+    pf.add_argument("--model-provider")
     r = sub.add_parser("run", help="start N runs per arm, wait for them, save their results")
     common(r)
-    r.add_argument("--plan", choices=sorted(PLANS), help="a ready plan (README): free-smoke, free, free-baseline")
+    r.add_argument("--plan", choices=sorted(PLANS),
+                   help="a ready plan (README): free-smoke, observe-smoke, free, free-baseline")
+    r.add_argument("--image", help="the benchmark image for the arms that use one, e.g. "
+                                   "ghcr.io/<owner>/prefixwise-jetty:0.13.0-1 (public, pinned)")
     r.add_argument("--arms", help=f"arms from arms.json, comma-separated (default {DEFAULTS['arms']})")
     r.add_argument("--arms-file", default=str(ARMS))
     r.add_argument("-n", type=_positive(int), help=f"runs per arm (default {DEFAULTS['n']})")
@@ -958,6 +1098,8 @@ def main(argv: list[str] | None = None, send=urllib_send, sleep=time.sleep, now=
     try:
         if a.command == "deploy":
             return cmd_deploy(a, api)
+        if a.command == "preflight":
+            return cmd_preflight(a, api)
         if a.command == "run":
             return cmd_run(a, api, send_sleep=sleep, now=now)
         if a.command == "fetch":

@@ -109,20 +109,29 @@ Haiku 5.5 slug is the one the Jetty skill's model list gives for OpenRouter; the
 is **to confirm** on the first run (if not: `--model anthropic/claude-sonnet-4.6`). With your own
 Anthropic key instead: `--provider anthropic` (`claude-haiku-5-5`).
 
-**The plan for 12 runs** (`run_benchmark.py --plan ...`):
+**The plan for 12 runs** (`run_benchmark.py --plan ...`): 10 runs, 2 spare.
 
-1. `--plan free-smoke`: **1 run of A_observe.** It answers the questions everything else depends on:
-   did Jetty pull the image and start the wrapper (`wrapper.json`), did the proxy see the requests,
-   where were Claude Code's logs, which telemetry fields and storage paths Jetty uses, which model id
-   the gateway returns, and whether it is priced.
-2. If the smoke run shows the wrapper and the proxy worked: `--plan free`: **5 A_observe + 5 B**
-   (10 runs; 11 with the smoke run, one spare). This is the comparison that isolates the fixes (same
-   image, same proxy, same gateway) and carries E4's prediction. It does not measure A against
-   A_observe (the proxy's own cost); that needs runs the free plan does not have.
-3. If the wrapper did not run (Jetty bypassed it), B and A_observe are not possible by route 1, and
-   no plan on this route can measure the fixes. `--plan free-baseline`: **5 runs of A** give
-   Prefixwise's report on Claude Code as Jetty runs it (cache-read share, avoidable cost and causes,
-   cost per successful run), and keep 6 runs for after Jetty answers the questions below.
+1. `--plan free-smoke`: **1 run of A, on the default snapshot.** It needs no image and no wrapper:
+   its last step and its `prefixwise-summary` check install Prefixwise with `uvx` or `pip`. One run
+   answers most of what every later run depends on: whether deploy (with `runbook_evals_version: 2`)
+   gives a verdict, whether the trial serves `anthropic/claude-haiku-5.5`, where the zip is
+   extracted, where Claude Code's logs are and whether the checks still see them, which model id and
+   usage fields the gateway returns and whether the aliases price them, the telemetry field names,
+   the storage layout, whether `code_checks.json` comes back and where the `tests-pass` entry is, and
+   whether checks have network. (Questions 3, 5 to 10 below.)
+2. Build the image and make it public ("The image", below). Then `--plan observe-smoke --image <ref>`:
+   **1 run of A_observe.** It answers what is left: does the free plan accept `image`, does Jetty pull
+   it, does Jetty start the wrapper (`wrapper.json`), and does the proxy see the requests (questions 1,
+   2, 4, 8).
+3. If it did: `--plan free --image <ref>`: **4 A_observe + 4 B**, interleaved. This is the comparison
+   that isolates the fixes (same image, same proxy, same gateway) and carries E4's prediction. It does
+   not measure A against A_observe (the proxy's own cost); the two spare runs could start that.
+4. If the wrapper did not run (Jetty bypassed it), A_observe and B are not possible by route 1, and no
+   plan on this route can measure the fixes. `--plan free-baseline`: **5 runs of A** give Prefixwise's
+   report on Claude Code as Jetty runs it, and keep the rest for after Jetty answers the questions.
+
+`run` refuses `observe-smoke` and `free`, before sending anything, until `--image` names the image,
+and says so.
 
 **Does Prefixwise price traffic through an OpenRouter-compatible gateway correctly?** In part:
 
@@ -153,7 +162,8 @@ Anthropic key instead: `--provider anthropic` (`claude-haiku-5-5`).
 | `image/claude-wrapper.sh` | The `claude` wrapper in the image |
 | `image/pw_collect.py` | Finds Prefixwise and Claude Code's logs, imports, writes the reports; never fails its caller |
 | `arms.json` | Each arm's `init_params`, and its role |
-| `run_benchmark.py` | Deploys the task, starts N runs per arm, polls, downloads results. Standard library only |
+| `run_benchmark.py` | Read-only preflight, deploys the task, starts N runs per arm, polls, downloads results. Standard library only |
+| `../../.github/workflows/jetty-image.yml` | A manual GitHub workflow that builds the image and pushes it to GHCR |
 | `analyze.py` | Turns a results folder into the comparison table |
 
 How the Prefixwise report gets written, so no number depends on the agent remembering:
@@ -201,33 +211,68 @@ and output paths are tested on a synthetic log in the importer's own test format
    `read -rs JETTY_API_TOKEN && export JETTY_API_TOKEN`. The scripts read it from that variable only,
    never print or write it, and send it only to Jetty's API host: a redirect to another host (a
    presigned download, say) goes without it.
-3. **For the image arms** (A_observe, B, A_image): build and push the image somewhere Jetty can pull
-   without logging in (Jetty takes no registry login: sandboxes), then put its name in `arms.json` in
-   place of `REPLACE_ME`. Whether a free workspace may use a custom image is **to confirm**.
-   ```bash
-   docker build -t ghcr.io/<you>/prefixwise-jetty:0.13.0-1 experiments/jetty/image
-   docker push ghcr.io/<you>/prefixwise-jetty:0.13.0-1
-   ```
-   If Jetty tells you the Claude Code version it pins, build with
-   `--build-arg CLAUDE_CODE_VERSION=<it>` to skip the reinstall on every run.
+
+   **When a network proxy injects the key** (the real key is a network secret, added to requests to
+   `flows-api.jetty.io` on the way out), the scripts only need a non-empty variable:
+   `export JETTY_API_TOKEN=proxy-injected-placeholder`. They cannot know the real key, so they redact
+   by pattern: anything shaped like `Bearer ...` or `mlc_...` is replaced in everything they print or
+   save (errors, `manifest.json`, `run.json`, `trajectory.json`, downloaded result text). A token's own
+   value is also replaced when it is at least 16 characters and not a placeholder, so a short value
+   cannot mangle ordinary text.
+
+## The image
+
+Needed for arms A_observe, B and A_image, and it must exist, public, **before** any of their runs.
+Nobody has built it yet. Whoever runs the benchmark builds and pushes it, under their own GitHub
+account or organization, to `ghcr.io/<owner>/prefixwise-jetty:<tag>` (a version tag, not `latest`:
+Jetty's advice). Either way:
+
+- **On a machine with Docker**, logged in to GHCR (`docker login ghcr.io`, with a token that may write
+  packages):
+  ```bash
+  docker build -t ghcr.io/<owner>/prefixwise-jetty:0.13.0-1 experiments/jetty/image
+  docker push ghcr.io/<owner>/prefixwise-jetty:0.13.0-1
+  ```
+- **Or on GitHub Actions**: the manual workflow `.github/workflows/jetty-image.yml` ("Jetty benchmark
+  image", Run workflow, with a tag) builds the same folder and pushes
+  `ghcr.io/<repository owner>/prefixwise-jetty:<tag>` with the workflow's own token. GitHub offers
+  "Run workflow" once the file is on the default branch.
+
+**Then make the package public.** A package's first push to GHCR is private, and Jetty pulls without
+logging in ("Pullable without credentials", sandboxes): on GitHub, open the package (your profile or
+organization, Packages, `prefixwise-jetty`), Package settings, Change visibility, Public. Check it
+from a machine that is not logged in: `docker pull ghcr.io/<owner>/prefixwise-jetty:0.13.0-1`.
+
+Give the reference to `run` with `--image` (or put it in `arms.json` in place of `REPLACE_ME`).
+Whether a free workspace may use a custom image is **to confirm**. If Jetty tells you the Claude Code
+version it pins, build with `--build-arg CLAUDE_CODE_VERSION=<it>` to skip the reinstall on every run.
 
 ## Run it
 
 ```bash
-# 1. See every request first. Sends nothing, needs no token, writes nothing.
+export JETTY_API_TOKEN=proxy-injected-placeholder   # or your real token (setup, step 2)
+
+# 1. Read-only checks: the trial's runs left, whether the model is in Jetty's catalog, the task.
+#    GETs only, never the workspace environment (it returns secrets).
+python3 -I experiments/jetty/run_benchmark.py preflight --workspace <ws>
+
+# 2. See every request first. Sends nothing, writes nothing.
 python3 -I experiments/jetty/run_benchmark.py deploy --workspace <ws> --dry-run
-python3 -I experiments/jetty/run_benchmark.py run --workspace <ws> --plan free --dry-run
+python3 -I experiments/jetty/run_benchmark.py run --workspace <ws> --plan free-smoke --dry-run
 
-# 2. Create the task from RUNBOOK.md (once, and after any change to it).
+# 3. Create the task from RUNBOOK.md (once, and after any change to it); preflight shows it.
 python3 -I experiments/jetty/run_benchmark.py deploy --workspace <ws>
+python3 -I experiments/jetty/run_benchmark.py preflight --workspace <ws>
 
-# 3. The smoke run, then read its files and settle the "to confirm" items.
+# 4. The first run: 1 x A on the default snapshot (no image needed). Then read its files and
+#    settle the "to confirm" items.
 python3 -I experiments/jetty/run_benchmark.py run --workspace <ws> --plan free-smoke
 
-# 4. The benchmark: 5 A_observe + 5 B, interleaved, two at a time (or --plan free-baseline).
-python3 -I experiments/jetty/run_benchmark.py run --workspace <ws> --plan free
+# 5. Only once the image is built and public ("The image"): 1 x A_observe, then 4 + 4.
+python3 -I experiments/jetty/run_benchmark.py run --workspace <ws> --plan observe-smoke --image ghcr.io/<owner>/prefixwise-jetty:0.13.0-1
+python3 -I experiments/jetty/run_benchmark.py run --workspace <ws> --plan free --image ghcr.io/<owner>/prefixwise-jetty:0.13.0-1
 
-# 5. The table.
+# 6. The table, for each results folder.
 python3 -I experiments/jetty/analyze.py experiments/jetty/runs/<date> --write
 ```
 
@@ -260,7 +305,7 @@ long-prompt output, $2.50). The last column is what the timeout alone allows if 
 every 3 seconds at 200k prompt tokens and 32k output (assumptions, not Jetty or Claude Code limits).
 On the free plan the trial pays; Jetty's paid plan is $599 a month with unlimited runs (pricing).
 
-**Caps, and what they do not bound.** `--max-runs` (default 10) bounds the runs started, failed and
+**Caps, and what they do not bound.** `--max-runs` (default 8, or the plan's) bounds the runs started, failed and
 unanswered launches included. `--max-usd` (default 25) bounds what the script commits to: `run`
 refuses, before sending anything, a plan whose runs times the assumed ceiling is over it, and while it
 runs it starts a run only if Jetty's reported cost for finished runs, plus the ceiling for each run not

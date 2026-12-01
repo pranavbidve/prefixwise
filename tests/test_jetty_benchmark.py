@@ -383,7 +383,9 @@ class FakeJetty:
     """Answers the runner's calls like Jetty would, and records them."""
 
     def __init__(self, cost=0.01, polls_until_done=1, echo_token_in_errors=False, workflow=None, extra_paths=(),
-                 prefix="ws/task"):
+                 prefix="ws/task", token=TOKEN, leak=None):
+        self.token = token
+        self.leak = leak  # a "real" key a proxy injected, which a careless server echoes everywhere
         self.calls = []
         self.cost = cost
         self.polls_until_done = polls_until_done
@@ -396,7 +398,7 @@ class FakeJetty:
 
     def __call__(self, method, url, headers, data):
         self.calls.append((method, url, dict(headers), data))
-        assert headers.get("Authorization") == "Bearer " + TOKEN  # the token is used, on the wire only
+        assert headers.get("Authorization") == "Bearer " + self.token  # the token is used, on the wire only
         path = url.split("flows-api.jetty.io", 1)[1]
         if path == "/api/v1/sandbox/upload":
             return 200, json.dumps({"upload_id": "u1", "file_paths": ["ws/_sandbox_uploads/u1/ledgerlite-task.zip"],
@@ -414,20 +416,20 @@ class FakeJetty:
             tid = path.rsplit("/", 1)[1]
             self.polled[tid] = self.polled.get(tid, 0) + 1
             if self.echo and self.polled[tid] == 1:  # a server that echoes the request headers in its error
-                return 500, f"busy; you sent Authorization: Bearer {TOKEN}".encode()
+                return 500, f"busy; you sent Authorization: Bearer {self.leak or TOKEN}".encode()
             if self.polled[tid] < self.polls_until_done:
                 return 200, json.dumps({"status": "running"}).encode()
             base = f"{self.prefix}/0000/{tid}/results"
             files = [{"path": f"{base}/prefixwise/summary.json"}, {"path": f"{base}/project/ledgerlite/__init__.py"},
                      {"path": f"{base}/code_checks.json"}] + [{"path": p} for p in self.extra_paths]
             return 200, json.dumps({
-                "status": "completed", "attributes": {"verdict": "pass"},
+                "status": "completed", "attributes": {"verdict": "pass"}, "debug": f"key {self.leak or ''}",
                 "steps": {"run": {"outputs": {"success": True, "usage": {"estimated_cost_usd": self.cost},
                                               "results_files": files}}},
             }).encode()
         if path.startswith("/api/v1/file/"):
             return 200, json.dumps({"writer": "wrapper", "prompt_tokens": 100, "cached_tokens": 90,
-                                    "cost_usd": self.cost}).encode()
+                                    "cost_usd": self.cost, "note": f"Authorization: Bearer {self.leak or 'x'}"}).encode()
         return 404, b"not found"
 
 
@@ -461,20 +463,24 @@ def test_dry_run_prints_every_request_and_sends_nothing(tmp_path, monkeypatch):
     assert out.index("# A #1") < out.index("# B #1") < out.index("# A #2")  # interleaved
     assert '"PREFIXWISE_MODE": "optimize"' in out and '"image": "ghcr.io/REPLACE_ME' in out
     assert "GET https://flows-api.jetty.io/api/v1/db/trajectory/ws/prefixwise-cache-bench/<trajectory_id>" in out
-    assert "a real run refuses it" in out and "via openrouter" in out
+    assert "a real run would refuse" in out and "via openrouter" in out
     assert TOKEN not in out + err and "<JETTY_API_TOKEN, not shown>" in out
     assert not (tmp_path / "runs").exists()  # nothing written
 
 
 def test_free_plan_and_provider_settings(tmp_path, monkeypatch):
     code, out, _ = run_main(["run", "--workspace", "ws", "--plan", "free", "--dry-run"], _never, tmp_path, monkeypatch)
-    assert code == 0 and "Plan: 10 runs (A_observe, B x 5)" in out and "--max-runs 10" in out
+    assert code == 0 and "Plan: 8 runs (A_observe, B x 4)" in out and "--max-runs 8" in out
     code, out, _ = run_main(["run", "--workspace", "ws", "--plan", "free-smoke", "--dry-run"], _never, tmp_path,
+                            monkeypatch)
+    assert code == 0 and "Plan: 1 runs (A x 1)" in out  # the first run needs no image
+    assert '"image"' not in out and "would refuse" not in out
+    code, out, _ = run_main(["run", "--workspace", "ws", "--plan", "observe-smoke", "--dry-run"], _never, tmp_path,
                             monkeypatch)
     assert code == 0 and "Plan: 1 runs (A_observe x 1)" in out
     code, out, _ = run_main(["run", "--workspace", "ws", "--plan", "free", "--arms", "A", "--provider", "anthropic",
                              "--dry-run"], _never, tmp_path, monkeypatch)
-    assert code == 0 and "Plan: 5 runs (A x 5)" in out and "model claude-haiku-5-5 via anthropic" in out
+    assert code == 0 and "Plan: 4 runs (A x 4)" in out and "model claude-haiku-5-5 via anthropic" in out
     assert '"model_provider": "anthropic"' in out and '"model": "claude-haiku-5-5"' in out
 
 
@@ -485,6 +491,34 @@ def test_dry_run_needs_no_token_and_a_real_run_does(tmp_path, monkeypatch):
     code, _, err = run_main(["run", "--workspace", "ws", "--arms", "A", "-n", "1"], _never, tmp_path, monkeypatch,
                             token=None)
     assert code == 2 and "JETTY_API_TOKEN" in err
+
+
+@pytest.mark.parametrize("plan", ["free", "observe-smoke"])
+def test_image_plans_refuse_until_an_image_is_given(tmp_path, monkeypatch, plan):
+    code, _, err = run_main(["run", "--workspace", "ws", "--plan", plan, "--out", str(tmp_path / "o")], _never,
+                            tmp_path, monkeypatch)
+    assert code == 2 and "Refusing, nothing sent" in err and "--image ghcr.io/<owner>/prefixwise-jetty:<tag>" in err
+    assert "A_observe" in err and "make the package public" in err
+    code, _, err = run_main(["run", "--workspace", "ws", "--plan", plan, "--image", "ghcr.io/me/img:latest",
+                             "--out", str(tmp_path / "o")], _never, tmp_path, monkeypatch)
+    assert code == 2 and "not latest" in err
+    jetty = FakeJetty()
+    code, _, err = run_main(["run", "--workspace", "ws", "--task", "task", "--plan", plan, "--image",
+                             "ghcr.io/me/prefixwise-jetty:0.13.0-1", "--out", str(tmp_path / "o"), "--poll-seconds", "1"],
+                            jetty, tmp_path, monkeypatch)
+    assert code == 0, err
+    body = json.loads([c for c in jetty.calls if "/api/v1/run/" in c[1]][0][3])
+    assert body["init_params"]["image"] == "ghcr.io/me/prefixwise-jetty:0.13.0-1"
+    assert body["init_params"]["snapshot"] == ""
+
+
+def test_free_smoke_runs_arm_a_with_no_image(tmp_path, monkeypatch):
+    jetty = FakeJetty()
+    code, _, err = run_main(["run", "--workspace", "ws", "--task", "task", "--plan", "free-smoke", "--out",
+                             str(tmp_path / "o"), "--poll-seconds", "1"], jetty, tmp_path, monkeypatch)
+    assert code == 0, err
+    runs = [json.loads(c[3]) for c in jetty.calls if "/api/v1/run/" in c[1]]
+    assert len(runs) == 1 and "image" not in runs[0]["init_params"]
 
 
 def arms_file(tmp_path) -> Path:
@@ -521,6 +555,128 @@ def test_a_run_saves_records_and_never_prints_or_writes_the_token(tmp_path, monk
     assert "Bearer <JETTY_API_TOKEN>" in written  # the server's echo was kept, with the value scrubbed
     code, _, err = run_main(_run_args(tmp_path, "--arms", "A", "-n", "1", out="out"), jetty, tmp_path, monkeypatch)
     assert code == 2 and "already holds a benchmark" in err
+
+
+def test_scrub_redacts_by_pattern_and_leaves_text_alone_with_a_placeholder(monkeypatch):
+    for placeholder in ("x", "proxy-injected-placeholder", "placeholder"):
+        monkeypatch.setenv("JETTY_API_TOKEN", placeholder)
+        text = "experiments --0x1f placeholder proxy-injected-placeholder"
+        assert rb.scrub(text) == text  # a short or placeholder value is not hunted in ordinary text
+    leaked = "Authorization: Bearer mlc_live_9Qz7Kk2Lm4Np6Rt8 and again mlc_live_9Qz7Kk2Lm4Np6Rt8"
+    out = rb.scrub(leaked)
+    assert "9Qz7Kk2Lm4Np6Rt8" not in out and "Bearer <redacted>" in out and "mlc_<redacted>" in out
+    assert rb.scrub('{"auth": "bearer abc.def-ghi"}') == '{"auth": "bearer <redacted>"}'
+    assert rb.scrub("Authorization: Bearer <JETTY_API_TOKEN, not shown>") == \
+        "Authorization: Bearer <JETTY_API_TOKEN, not shown>"  # the dry run's own line
+    monkeypatch.setenv("JETTY_API_TOKEN", "a-real-looking-token-1234567890")
+    assert rb.scrub("x a-real-looking-token-1234567890 y") == "x <JETTY_API_TOKEN> y"
+
+
+def test_a_key_echoed_by_jetty_is_never_printed_or_saved_with_a_placeholder_token(tmp_path, monkeypatch):
+    real = "mlc_" + "realkey" + "A1b2C3d4E5f6G7h8"  # what a proxy injected; the kit never knows it
+    jetty = FakeJetty(token="proxy-injected-placeholder", echo_token_in_errors=True, polls_until_done=3, leak=real)
+    code, out, err = run_main(_run_args(tmp_path, "--arms", "A", "-n", "1"), jetty, tmp_path, monkeypatch,
+                              token="proxy-injected-placeholder")
+    assert code == 0, err
+    written = "".join(p.read_text(errors="replace") for p in (tmp_path / "o").rglob("*") if p.is_file())
+    assert real not in out + err + written and "realkey" not in written
+    assert "Bearer <redacted>" in written and "mlc_<redacted>" in written
+    assert "experiments" in written or "prefixwise" in written  # ordinary text is intact
+
+    def echoing(method, url, headers, data):  # a launch refused with the headers echoed back
+        if "/sandbox/upload" in url:
+            return 200, json.dumps({"file_paths": ["p"]}).encode()
+        return 400, f"bad request; headers were {{'Authorization': 'Bearer {real}'}}".encode()
+
+    code, out, err = run_main(_run_args(tmp_path, "--arms", "A", "-n", "1", out="o2"), echoing, tmp_path,
+                              monkeypatch, token="proxy-injected-placeholder")
+    saved = (tmp_path / "o2" / "manifest.json").read_text()
+    assert real not in out + err + saved and "Bearer <redacted>" in saved
+
+
+def test_inside_refuses_what_resolves_outside(tmp_path):
+    base = tmp_path / "run"
+    base.mkdir()
+    assert rb.inside(base, base / "files" / "prefixwise" / "a.json")
+    assert not rb.inside(base, base / ".." / "evil.json")
+    (tmp_path / "elsewhere").mkdir()
+    (base / "link").symlink_to(tmp_path / "elsewhere")
+    assert not rb.inside(base, base / "link" / "x.json")
+
+
+class _AnyServer:
+    """A local fake Jetty for preflight: answers GETs, records every request whatever its method."""
+
+    def __init__(self, routes):
+        import threading
+        from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+        outer = self
+        self.seen = []
+
+        class H(BaseHTTPRequestHandler):
+            def _any(self):
+                outer.seen.append((self.command, self.path))
+                body = routes.get(self.path) if self.command == "GET" else None
+                code = 200 if body is not None else 404
+                data = json.dumps(body if body is not None else {"detail": "not found"}).encode()
+                self.send_response(code)
+                self.send_header("Content-Length", str(len(data)))
+                self.end_headers()
+                self.wfile.write(data)
+
+            do_GET = do_POST = do_PUT = do_PATCH = do_DELETE = _any
+
+            def log_message(self, *a):
+                pass
+
+        self.srv = ThreadingHTTPServer(("127.0.0.1", 0), H)
+        threading.Thread(target=self.srv.serve_forever, daemon=True).start()
+        self.base = f"http://127.0.0.1:{self.srv.server_port}"
+
+    def close(self):
+        self.srv.shutdown()
+        self.srv.server_close()
+
+
+def test_preflight_only_reads_and_never_prints_secrets(tmp_path, monkeypatch, no_proxy):
+    monkeypatch.setenv("JETTY_API_TOKEN", "proxy-injected-placeholder")
+    secret = "sk-or-" + "v1-trialkey" + "Zz9Yy8Xx7"  # not mlc_-shaped: only the named-field rule hides it
+    routes = {
+        "/api/v1/trial/prefixwise": {"active": True, "runs_used": 0, "runs_limit": 12, "runs_remaining": 12,
+                                     "openrouter_key": secret},
+        "/api/v1/models/catalog": {"models": [{"id": "anthropic/claude-haiku-5.5", "providers": ["openrouter"]},
+                                              {"id": "anthropic/claude-sonnet-5"}]},
+        "/api/v1/tasks/prefixwise/prefixwise-cache-bench": {"workflow": {"init_params": {
+            "agent": "claude-code", "model": "anthropic/claude-haiku-5.5", "model_provider": "openrouter",
+            "snapshot": "python312-uv", "runbook_evals_version": 2, "instruction": rb.RUNBOOK.read_text()}}},
+        "/api/v1/tasks/prefixwise/prefixwise-cache-bench/init-params-schema": {
+            "properties": {"agent": {}, "model": {}, "image": {}, "agent_env": {}, "vars": {}}},
+    }
+    srv = _AnyServer(routes)
+    try:
+        a = rb.parser().parse_args(["preflight", "--workspace", "prefixwise"])
+        out = io.StringIO()
+        with redirect_stdout(out):
+            assert rb.cmd_preflight(a, rb.Api("proxy-injected-placeholder", base=srv.base)) == 0
+        text = out.getvalue()
+        assert {m for m, _ in srv.seen} == {"GET"} and len(srv.seen) == 4
+        assert not any("environment" in path for _, path in srv.seen)
+        assert "trial: active=True, runs_used=0, runs_limit=12, runs_remaining=12" in text
+        assert "anthropic/claude-haiku-5.5 is offered" in text
+        assert "instruction matches RUNBOOK.md: yes" in text and "runbook_evals_version=2" in text
+        assert "image declared, agent_env declared" in text
+        assert secret not in text and "trialkey" not in text
+        # not deployed yet: said plainly, and still no write
+        srv.seen.clear()
+        b = rb.parser().parse_args(["preflight", "--workspace", "prefixwise", "--task", "other",
+                                    "--model", "anthropic/claude-opus-9"])
+        out = io.StringIO()
+        with redirect_stdout(out):
+            rb.cmd_preflight(b, rb.Api("proxy-injected-placeholder", base=srv.base))
+        assert "not deployed yet" in out.getvalue() and "is NOT listed" in out.getvalue()
+        assert {m for m, _ in srv.seen} == {"GET"}
+    finally:
+        srv.close()
 
 
 def test_downloads_follow_the_runs_layout_not_the_workspace_name(tmp_path, monkeypatch):
@@ -870,7 +1026,8 @@ def test_analyze_counts_every_run_and_compares_as_e4_does(tmp_path, capsys):
     assert a["cost_mean"] == pytest.approx((0.05 + 0.07 + 0.06) / 3)
     assert a["cost_sources"] == {"prefixwise": 2, "jetty": 1}
     assert "| cost source: Prefixwise / Jetty's estimate | 2 / 1 (mixed) | 2 / 0 | 2 / 0 |" in text
-    assert "| cost per run, mean (min to max) | $0.0600 ($0.0500 to $0.0700) mixed sources |" in text
+    assert "| cost per run at Anthropic list price, mean (min to max) | $0.0600 ($0.0500 to $0.0700) mixed sources |" in text
+    assert "Costs are at Anthropic's list price, not your bill" in text
     assert a["unknown_cost"] == 3 and a["cost_per_success"] == pytest.approx(0.18 / 2)
     assert "at least $0.0900" in text
     assert "A #2: its Prefixwise report has 2 error(s)" in text

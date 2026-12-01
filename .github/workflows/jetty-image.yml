@@ -1,0 +1,45 @@
+name: Jetty benchmark image
+
+# Manual only. Builds experiments/jetty/image and pushes it to
+# ghcr.io/<repository owner>/prefixwise-jetty:<tag> with the workflow's own token.
+# A new GHCR package is private: make it public (package settings) before Jetty can pull it.
+# See experiments/jetty/README.md, "The image".
+
+on:
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Image tag, e.g. 0.13.0-1 (a version, not latest)"
+        required: true
+        default: "0.13.0-1"
+
+permissions:
+  contents: read
+  packages: write
+
+jobs:
+  image:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build and push
+        env:  # inputs reach the script as variables, never pasted into it
+          TAG: ${{ inputs.tag }}
+          OWNER: ${{ github.repository_owner }}
+          ACTOR: ${{ github.actor }}
+          TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          if [[ ! "$TAG" =~ ^[A-Za-z0-9_][A-Za-z0-9_.-]{0,127}$ || "$TAG" == latest ]]; then
+            echo "bad tag: give a version such as 0.13.0-1"; exit 1
+          fi
+          IMAGE="ghcr.io/${OWNER,,}/prefixwise-jetty:$TAG"
+          echo "$TOKEN" | docker login ghcr.io -u "$ACTOR" --password-stdin
+          docker build -t "$IMAGE" experiments/jetty/image
+          docker push "$IMAGE"
+          {
+            echo "Pushed \`$IMAGE\`."
+            echo "If this is the package's first push, it is private: open the package's settings on GitHub"
+            echo "(Packages > prefixwise-jetty > Package settings > Change visibility) and make it public."
+            echo "Then: run_benchmark.py run ... --image $IMAGE"
+          } >> "$GITHUB_STEP_SUMMARY"
