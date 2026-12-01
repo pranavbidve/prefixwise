@@ -1,0 +1,291 @@
+#!/usr/bin/env python3
+"""Write Prefixwise's report on the Claude Code session logs in this sandbox.
+
+Used three ways in the Jetty benchmark (experiments/jetty/README.md):
+
+  agent-step   the runbook's last step: the agent runs it, so its own last few requests
+               are not in the log yet
+  wrapper      the image's `claude` wrapper runs it after the real CLI has exited:
+               the whole session, written before Jetty collects /app/results
+  jetty-check  a Jetty code check runs it with --summary-only after the agent has exited:
+               Jetty keeps check output (code_checks.json), not files written then, so it
+               prints one PREFIXWISE_SUMMARY line instead
+
+Steps: find Prefixwise 0.13.0 (on PATH, else uvx, else pip into a private folder; it has
+no dependencies), find Claude Code's logs ($CLAUDE_CONFIG_DIR/projects, ~/.claude/projects,
+/root/.claude/projects, and any projects folder under /logs/agent), import them into a fresh
+ledger with `prefixwise import claude-code`, then write `prefixwise report --json` and
+`prefixwise report --share`. With --proxy-ledger, the same two reports on the proxy's ledger.
+
+Model ids through an OpenRouter-compatible gateway are written with a dot
+(`anthropic/claude-haiku-5.5`), which Prefixwise 0.13.0's price table does not match (it has
+`claude-haiku-5-5`). So the import runs with PREFIXWISE_PRICES pointing at a file of aliases: each
+dotted id gets its dashed row's rates, unchanged. --write-price-aliases FILE writes only that file
+(the wrapper uses it for `prefixwise run`).
+
+Standard library only; run it with `python3 -I`. It never fails its caller: every problem is
+written to meta.json and the summary line, and the exit code is 0. --deadline bounds the whole
+run (each Prefixwise call gets what is left of it).
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import re
+import shlex
+import shutil
+import subprocess
+import sys
+import tempfile
+import time
+from pathlib import Path
+
+VERSION = "0.13.0"
+SUMMARY_TAG = "PREFIXWISE_SUMMARY"
+# The causes the proxy's --optimize fixes address in 0.13.0 (src/prefixwise/fixes.py FIX_ADVICE)
+FIX_CAUSES = ("tool_reserialize", "breakpoint_misplaced")
+_DOTTED = re.compile(r"^(claude-[a-z]+-\d+)-(\d{1,2})$")
+
+
+class Deadline:
+    def __init__(self, seconds: float | None):
+        self.end = time.monotonic() + seconds if seconds else None
+
+    def left(self, cap: float = 240) -> float:
+        if self.end is None:
+            return cap
+        return min(cap, self.end - time.monotonic())
+
+
+def _run(cmd: list[str], env: dict | None, deadline: Deadline) -> subprocess.CompletedProcess:
+    left = deadline.left()
+    if left <= 1:
+        raise TimeoutError("out of time (--deadline)")
+    return subprocess.run(cmd, capture_output=True, text=True, timeout=left, check=False,
+                          env={**os.environ, **(env or {})})
+
+
+def find_prefixwise(errors: list[str], deadline: Deadline) -> tuple[list[str], dict] | None:
+    """The command that runs Prefixwise, and the environment it needs."""
+    given = os.environ.get("PW_COLLECT_PREFIXWISE")  # e.g. "python3 -m prefixwise" (tests, or a pinned copy)
+    if given:
+        return shlex.split(given), {}
+    exe = shutil.which("prefixwise")
+    if exe:
+        return [exe], {}
+    uvx = shutil.which("uvx")
+    if uvx:
+        cmd = [uvx, "--quiet", "--from", f"prefixwise=={VERSION}", "prefixwise"]
+        probe = _run(cmd + ["--version"], None, deadline)
+        if probe.returncode == 0:
+            return cmd, {}
+        errors.append(f"uvx could not run prefixwise=={VERSION}: {probe.stderr.strip()[-300:]}")
+    target = Path(tempfile.gettempdir()) / f"prefixwise-{VERSION}"
+    if not (target / "prefixwise").is_dir():
+        pip = _run([sys.executable, "-m", "pip", "install", "--quiet", "--disable-pip-version-check",
+                    "--target", str(target), f"prefixwise=={VERSION}"], None, deadline)
+        if pip.returncode != 0:
+            errors.append(f"pip could not install prefixwise=={VERSION}: {pip.stderr.strip()[-300:]}")
+            return None
+    return [sys.executable, "-m", "prefixwise"], {"PYTHONPATH": str(target)}
+
+
+def write_price_aliases(pw: list[str], env: dict, path: Path, deadline: Deadline, errors: list[str]) -> bool:
+    """A price file giving each `claude-x-N.M` (an OpenRouter-style id) its `claude-x-N-M` row,
+    plus the rows of a PREFIXWISE_PRICES file the caller already had."""
+    out = _run(pw + ["prices", "--json"], env, deadline)
+    try:
+        models = json.loads(out.stdout)["models"]
+    except (ValueError, KeyError, TypeError):
+        errors.append(f"prices --json exited {out.returncode}: no price aliases")
+        return False
+    aliases = {}
+    for key, row in models.items():
+        m = _DOTTED.match(key)
+        if m and isinstance(row, dict):
+            aliases[f"{m.group(1)}.{m.group(2)}"] = {k: v for k, v in row.items() if k != "priced_since"}
+    own = os.environ.get("PREFIXWISE_PRICES")
+    if own and own != str(path):
+        try:
+            mine = json.loads(Path(own).read_text())
+            aliases.update(mine.get("models", mine))
+        except (OSError, ValueError, AttributeError) as exc:
+            errors.append(f"could not read PREFIXWISE_PRICES ({type(exc).__name__}); aliases only")
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(json.dumps({"models": aliases}, indent=1))
+    return True
+
+
+def _has_logs(root: Path) -> bool:
+    try:
+        return any(root.glob("*/*.jsonl"))
+    except OSError:
+        return False
+
+
+def log_roots(given: list[str], only_given: bool) -> list[Path]:
+    """Folders that hold Claude Code's `projects` layout (<project>/<session>.jsonl), each once."""
+    cands = [Path(g) for g in given]
+    if not only_given:
+        cfg = os.environ.get("CLAUDE_CONFIG_DIR")
+        if cfg:
+            cands.append(Path(cfg) / "projects")
+        cands += [Path.home() / ".claude" / "projects", Path("/root/.claude/projects")]
+        base = Path("/logs/agent")  # Jetty keeps "the agent CLI's log, session and transcript" here
+        if base.is_dir():
+            for dirpath, dirnames, _ in os.walk(base):
+                if len(Path(dirpath).relative_to(base).parts) >= 4:
+                    dirnames[:] = []
+                if Path(dirpath).name == "projects":
+                    cands.append(Path(dirpath))
+    out, seen = [], set()
+    for c in cands:
+        try:
+            key = c.resolve()
+        except OSError:
+            continue
+        if key in seen or not c.is_dir() or not _has_logs(c):
+            continue
+        seen.add(key)
+        out.append(c)
+    return out
+
+
+def summarize(report: dict | None) -> dict | None:
+    """The few numbers the benchmark compares, from `prefixwise report --json`."""
+    if not report:
+        return None
+    f = report.get("findings") or {}
+    s = f.get("summary") or {}
+    waste = f.get("waste") or []
+    fix = [w for w in waste if w.get("cause") in FIX_CAUSES]
+    fix_costs = [w.get("avoidable_cost_usd") for w in fix]
+    causes = sorted(waste, key=lambda w: (-(w.get("avoidable_cost_usd") or 0), -(w.get("avoidable_tokens") or 0)))
+    return {
+        "requests": s.get("requests"), "prompt_tokens": s.get("prompt_tokens"),
+        "cached_tokens": s.get("cached_tokens"), "cache_hit_rate": s.get("cache_hit_rate"),
+        "cost_usd": s.get("cost_usd"), "requests_priced": s.get("requests_priced"),
+        "avoidable_tokens": s.get("avoidable_tokens"), "avoidable_cost_usd": s.get("avoidable_cost_usd"),
+        "missed_cost_usd": s.get("missed_cost_usd"),
+        # what the --optimize fixes could address, from this ledger (only a proxy ledger can name these)
+        "fix_addressable": {"tokens": sum(w.get("avoidable_tokens") or 0 for w in fix),
+                            "cost_usd": None if any(c is None for c in fix_costs) else sum(fix_costs)},
+        "causes": [{"cause": w.get("cause"), "requests": w.get("requests"),
+                    "avoidable_tokens": w.get("avoidable_tokens"),
+                    "avoidable_cost_usd": w.get("avoidable_cost_usd"), "proxy_fix": w.get("proxy_fix")}
+                   for w in causes[:5]],
+        "unexplained_requests": sum(u.get("requests") or 0 for u in f.get("unexplained") or []),
+        "unpriced_models": f.get("unpriced_models") or [],
+    }
+
+
+def _report(pw: list[str], env: dict, ledger: Path, out: Path, prefix: str, errors: list[str],
+            deadline: Deadline) -> dict | None:
+    rep = _run(pw + ["report", "--json", "--ledger", str(ledger)], env, deadline)
+    data = None
+    if rep.returncode == 0:
+        try:
+            data = json.loads(rep.stdout)
+        except ValueError:
+            errors.append(f"{prefix}report --json did not print JSON")
+        (out / f"{prefix}report.json").write_text(rep.stdout)
+    else:
+        errors.append(f"{prefix}report --json exited {rep.returncode}: {rep.stderr.strip()[-300:]}")
+    share = _run(pw + ["report", "--share", "--ledger", str(ledger)], env, deadline)
+    (out / f"{prefix}share.txt").write_text(share.stdout if share.returncode == 0 else share.stderr)
+    return data
+
+
+def collect(out: Path, writer: str, mode: str | None, given: list[str], only_given: bool,
+            proxy_ledger: str | None, deadline: Deadline) -> dict:
+    out.mkdir(parents=True, exist_ok=True)
+    errors: list[str] = []
+    meta: dict = {"writer": writer, "mode": mode, "written_at": time.time(), "prefixwise_wanted": VERSION,
+                  "complete": writer != "agent-step", "errors": errors}
+    summary: dict = {"writer": writer, "mode": mode}
+    try:
+        roots = log_roots(given, only_given)
+        meta["log_roots"] = [str(r) for r in roots]
+        summary["log_roots"] = len(roots)
+        found = find_prefixwise(errors, deadline)
+        if found is None:
+            summary["error"] = "prefixwise not available"
+        else:
+            pw, env = found
+            meta["prefixwise_cmd"] = pw[:1] + (["..."] if len(pw) > 1 else [])
+            ver = _run(pw + ["--version"], env, deadline)
+            meta["prefixwise_version"] = (ver.stdout or ver.stderr).strip()
+            aliases = out / "price-aliases.json"
+            if write_price_aliases(pw, env, aliases, deadline, errors):
+                env = {**env, "PREFIXWISE_PRICES": str(aliases)}
+            ledger = out / "claude-code.db"
+            if ledger.exists():
+                ledger.unlink()  # a fresh import each time: the last writer's report covers the whole log
+            imports = []
+            for root in roots:
+                r = _run(pw + ["import", "claude-code", "--path", str(root), "--ledger", str(ledger), "--json"],
+                         env, deadline)
+                try:
+                    stats = json.loads(r.stdout) if r.returncode == 0 else None
+                except ValueError:
+                    stats = None
+                if stats is None:
+                    errors.append(f"import of {root} exited {r.returncode}: {r.stderr.strip()[-300:]}")
+                imports.append({"root": str(root), "stats": stats})
+            (out / "import.json").write_text(json.dumps(imports, indent=2))
+            if not roots:
+                errors.append("no Claude Code logs found (looked in $CLAUDE_CONFIG_DIR/projects, "
+                              "~/.claude/projects, /root/.claude/projects and /logs/agent)")
+            if ledger.exists():
+                summary.update(summarize(_report(pw, env, ledger, out, "", errors, deadline)) or {})
+            if proxy_ledger and Path(proxy_ledger).exists():
+                summary["proxy"] = summarize(_report(pw, env, Path(proxy_ledger), out, "proxy-", errors, deadline))
+    except (OSError, subprocess.SubprocessError) as exc:  # a timeout, a missing command: say so, never fail
+        errors.append(f"{type(exc).__name__}: {exc}"[:300])
+    summary["errors"] = len(errors)
+    if errors:
+        summary["first_error"] = errors[0][:200]
+    meta["summary"] = summary
+    (out / "meta.json").write_text(json.dumps(meta, indent=2))
+    (out / "summary.json").write_text(json.dumps(summary, indent=2))
+    return summary
+
+
+def main(argv: list[str] | None = None) -> int:
+    p = argparse.ArgumentParser(description=__doc__.splitlines()[0])
+    p.add_argument("--out", default="/app/results/prefixwise", help="where the reports go")
+    p.add_argument("--writer", default="agent-step", choices=["agent-step", "wrapper", "jetty-check", "manual"])
+    p.add_argument("--mode", default=os.environ.get("PREFIXWISE_MODE"), help="the arm's mode, recorded as given")
+    p.add_argument("--logs", action="append", default=[], help="also look here for a Claude Code projects folder")
+    p.add_argument("--only-given", action="store_true", help="look only in --logs folders")
+    p.add_argument("--proxy-ledger", help="also report on this proxy ledger (arm B)")
+    p.add_argument("--summary-only", action="store_true",
+                   help="write the reports to a temporary folder and print only the summary line")
+    p.add_argument("--deadline", type=float, help="seconds for the whole run (default: 150 with --summary-only)")
+    p.add_argument("--write-price-aliases", metavar="FILE", help="only write the price-alias file, then exit")
+    a = p.parse_args(argv)
+    deadline = Deadline(a.deadline if a.deadline else (150 if a.summary_only else None))
+    if a.write_price_aliases:
+        errors: list[str] = []
+        try:
+            found = find_prefixwise(errors, deadline)
+            ok = bool(found) and write_price_aliases(found[0], found[1], Path(a.write_price_aliases), deadline, errors)
+        except (OSError, subprocess.SubprocessError):
+            ok = False
+        return 0 if ok else 1
+    try:
+        if a.summary_only:
+            with tempfile.TemporaryDirectory() as tmp:
+                summary = collect(Path(tmp), a.writer, a.mode, a.logs, a.only_given, a.proxy_ledger, deadline)
+        else:
+            summary = collect(Path(a.out), a.writer, a.mode, a.logs, a.only_given, a.proxy_ledger, deadline)
+    except Exception as exc:  # noqa: BLE001 -- never fail the run or the check over a report
+        summary = {"writer": a.writer, "error": f"{type(exc).__name__}: {exc}"[:300]}
+    print(SUMMARY_TAG + " " + json.dumps(summary, separators=(",", ":"), sort_keys=True))
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
