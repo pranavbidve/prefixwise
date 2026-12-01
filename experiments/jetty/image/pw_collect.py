@@ -137,6 +137,15 @@ def write_price_aliases(pw: list[str], env: dict, path: Path, deadline: Deadline
     return True
 
 
+def _is_dir(path: Path) -> bool:
+    """A folder we may look in. Probing one we may not read (/root as a non-root user) raises
+    PermissionError: that is "no logs here", never a reason to stop."""
+    try:
+        return path.is_dir()
+    except OSError:
+        return False
+
+
 def _has_logs(root: Path) -> bool:
     try:
         return any(root.glob("*/*.jsonl"))
@@ -153,7 +162,7 @@ def log_roots(given: list[str], only_given: bool) -> list[Path]:
             cands.append(Path(cfg) / "projects")
         cands += [Path.home() / ".claude" / "projects", Path("/root/.claude/projects")]
         base = Path("/logs/agent")  # Jetty keeps "the agent CLI's log, session and transcript" here
-        if base.is_dir():
+        if _is_dir(base):
             for dirpath, dirnames, _ in os.walk(base):
                 if len(Path(dirpath).relative_to(base).parts) >= 4:
                     dirnames[:] = []
@@ -165,7 +174,7 @@ def log_roots(given: list[str], only_given: bool) -> list[Path]:
             key = c.resolve()
         except OSError:
             continue
-        if key in seen or not c.is_dir() or not _has_logs(c):
+        if key in seen or not _is_dir(c) or not _has_logs(c):
             continue
         seen.add(key)
         out.append(c)
@@ -203,7 +212,7 @@ def codex_roots(given: list[str], only_given: bool) -> list[Path]:
     out: list[Path] = []
     covered: set[Path] = set()
     for c in cands:
-        if not c.is_dir():
+        if not _is_dir(c):
             continue
         files = _rollouts(c)
         if not files or files <= covered:

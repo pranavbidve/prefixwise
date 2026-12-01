@@ -448,3 +448,23 @@ def test_analyze_sets_claude_code_codex_and_opencode_side_by_side(tmp_path):
     assert "Costs are at the model vendor's list price (Anthropic's, OpenAI's), not your bill" in text
     assert "The arms run different agents (claude-code, codex, opencode)" in text
     assert data["comparison"] is None  # no fixes arm: nothing is called a saving
+
+
+def test_a_log_folder_that_cannot_be_read_is_skipped_not_fatal(monkeypatch, tmp_path):
+    """A non-root user (CI, or a sandbox that isn't root) can't look inside /root: probing /root/.codex or
+    /root/.claude/projects raises PermissionError there, which must read as "no logs here"."""
+    import pathlib
+    real_is_dir = pathlib.Path.is_dir
+
+    def is_dir(self, *a, **k):
+        if str(self).startswith("/root"):
+            raise PermissionError(13, "Permission denied", str(self))
+        return real_is_dir(self, *a, **k)
+
+    monkeypatch.setattr(pathlib.Path, "is_dir", is_dir)
+    monkeypatch.delenv("CODEX_HOME", raising=False)
+    monkeypatch.delenv("CLAUDE_CONFIG_DIR", raising=False)
+    monkeypatch.setenv("HOME", str(tmp_path))
+    pw = _load("jetty_pw_collect", KIT / "image" / "pw_collect.py")
+    assert pw.codex_roots([], False) == []
+    assert pw.log_roots([], False) == []
