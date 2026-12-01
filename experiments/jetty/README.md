@@ -1,11 +1,15 @@
-# Prefixwise on Jetty: real Claude Code runs, with and without the fixes
+# Prefixwise on Jetty: real agent runs, with and without the fixes
 
-**Status: not yet run.** Nothing in this folder has been run against Jetty, and the image has not
-been built. The kit is tested offline (`tests/test_jetty_benchmark.py`): the task, the checks, the
-wrapper, the report collector on a synthetic Claude Code log, the runner against a fake Jetty and
-local HTTP servers, and the analysis on fixture results. Every Jetty detail below comes from
-Jetty's docs (pages under `https://jetty.io/docs/`, read 2026-12-01) and says which page; what the
-docs do not say is marked **to confirm with Jetty**.
+**Status: one run.** Arm A has run once (2026-12-01: Claude Code on `anthropic/claude-haiku-5.5`
+through `openrouter`, the default snapshot). It passed in 73 s; Prefixwise counted 10 requests with
+an 89.1% cache-read share, and priced them at $0.0256875 against Jetty's estimate of $0.02568748.
+One run is a smoke test, not a result. Nothing else has run: not arms A_observe and B, not the
+image (never built), and **not the agent arms C and O** ("Other agents", below). The kit is tested
+offline (`tests/test_jetty_benchmark.py`, `tests/test_jetty_agents.py`): the task, the checks, the
+wrapper, the report collector on synthetic Claude Code and Codex logs, the runner against a fake
+Jetty and local HTTP servers, and the analysis on fixture results. Every Jetty detail below comes
+from Jetty's docs (pages under `https://jetty.io/docs/`, read 2026-12-01) and says which page, or
+from that first run; what neither shows is marked **to confirm with Jetty**.
 
 ## What it measures, and why
 
@@ -26,6 +30,8 @@ The arms run the same task with the same runbook (`arms.json`):
   the prompt). That is E4's prediction, and the baseline for B.
 - **B, fixes on.** The same image and proxy with `prefixwise run --optimize`, so `canonical_tools`
   and `auto_breakpoints` apply live. Against A_observe only the fixes differ.
+- **C and O, other agents** (not yet run): Codex and opencode on the same task, no proxy. See "Other
+  agents", below.
 
 Per arm, over N runs: the cache-read share of prompt tokens, the cost, the avoidable tokens and cost
 with the top causes, whether the tests passed (and Jetty's overall verdict beside it), and **cost per
@@ -39,6 +45,67 @@ Claude Code that fix should do nothing. `canonical_tools` changes something only
 list changes order between requests. So B may well cost what A_observe costs, and the prediction may
 be zero. That would be a real result: Claude Code on Jetty has little for these two fixes to save.
 Arm A's avoidable cost, and its top causes, say what else could be saved and by whom.
+
+## Other agents: Codex (arm C) and opencode (arm O). Not yet run
+
+The same runbook and checks, with another agent doing the work. Both arms run on the default
+`python312-uv` snapshot, with no image and no proxy, through `openrouter`:
+
+- **C: Codex on `openai/gpt-5.6-luna`.** Prefixwise reads Codex's own session logs
+  (`prefixwise import codex`, which reads `~/.codex` by default and any folder holding Codex's
+  `rollout-*.jsonl` files). `pw_collect.py` looks in `$CODEX_HOME`, `~/.codex`, `/root/.codex` and
+  `/logs/agent`; where Jetty points `CODEX_HOME` is not in the docs (**to confirm** on the first C
+  run: `files/prefixwise/meta.json` lists the folders it imported). So C gets the same rows as A:
+  hit rate, cost, avoidable tokens and their causes, as the Codex importer classifies them (model
+  switch, compaction, tool catalog change, reordered tools; an unexplained miss stays unknown, since
+  OpenAI's cache lifetime is not fixed).
+- **O: opencode on `anthropic/claude-haiku-5.5`.** Prefixwise has no opencode importer, so O is
+  measured with **Jetty's telemetry only**: a cache-read share from Jetty's token counts, and Jetty's
+  estimated cost. **No cause analysis**: nothing says why a request missed the cache, and nothing
+  is avoidable or fixable as far as this kit can tell. Jetty calls opencode's usage "best-effort"
+  (runtime-configuration): a run can come back with no token counts, and then O has no share for it
+  and only Jetty's cost estimate, if any. The table says this in O's column.
+
+What the two arms can and cannot be compared on: A, C and O differ in agent, and C also in model.
+The table sets them side by side (pass rate, cache-read share, cost per run, cost per successful
+run); it does not call any difference an effect of caching.
+
+**How an arm picks its agent.** Each arm's `init_params` name `agent`, `model` and
+`model_provider` (`arms.json`), and the one deployed task serves every arm. The evidence that this
+works for a run: runtime-configuration, "Override it per run": "When you deploy a runbook, Jetty
+stores agent, model, model_provider and snapshot as init_params on the task, and the run step reads
+them from there. Whatever you send when you start a run merges over those defaults, caller wins. So
+a deployed runbook can run on another agent, model or provider without a redeploy", with an example
+that sends `agent` to the run endpoint. Machine-instructions says the same ("init_params merge
+shallowly, caller over task definition"); the only check against declared keys it describes is for
+a routine's `init_params_overrides` ("unknown keys are a 400"), not a run. The task's workflow also
+reads the agent from `init_params.agent` (`agent_path`). Not yet seen on a run, so the runner records
+the agent and model Jetty reports for each run (`runtime` in `run.json`), and `analyze.py` leaves out
+any run where Jetty ran another agent than its arm asked for, and says so. If that happens, the
+fallback is a task per agent: `deploy --agent codex` deploys `prefixwise-cache-bench-codex`, the same
+runbook with `agent: codex` and its model in the frontmatter (nothing else changes), and
+`run --task prefixwise-cache-bench-codex --arms C` uses it.
+
+**Pricing.** Codex through OpenRouter may log the model as `openai/gpt-5.6-luna`. Prefixwise
+0.13.0's table already matches that to its `gpt-5.6-luna` row (a vendor prefix is allowed), and the
+price-alias file now also lists every OpenAI and Anthropic row under OpenRouter's prefixed id, so the
+match does not depend on that rule (tested: a Codex log with `openai/gpt-5.6-luna` costs what the
+same log with `gpt-5.6-luna` costs, and the cost matches GPT-5.6 Luna's list rates by hand). The
+Codex importer reads the usage fields Codex logs carry: input (cached and written tokens included,
+as OpenAI counts), cached input, cache writes and output, from `token_usage_record` lines and from
+older logs' `token_count` events (tested on the importer's own test format). Whether Codex logs the
+same usage through OpenRouter as against OpenAI is **to confirm**.
+
+**The plan: `--plan agents-smoke`, 2 x C and 2 x O, 4 runs**, interleaved, with no image. On the
+free plan that is 4 of the 12 runs (1 used so far). Whether the trial's keys serve Codex through
+`openrouter` and opencode at all is **to confirm**: the runtime table lists `openrouter` for both,
+and codex must be put on OpenRouter explicitly (`model_provider: openrouter`, which the arm sends).
+The assumed per-run ceilings, from `src/prefixwise/prices.json`: $2.18 for GPT-5.6 Luna (2M prompt
+tokens at its long-prompt 12-hour write rate, $1.00 a million, and 100k output tokens at $1.80) and
+$2.25 for Haiku 5.5, so the plan commits to $8.86 against the default `--max-usd 25`.
+
+Changing the runbook (Step 10 now says "the agent's own session logs") means the task must be
+deployed again before these runs, and A runs from now on get that wording too.
 
 ## Is arm B possible on Jetty?
 
@@ -160,8 +227,8 @@ and says so.
 | `task/ledgerlite/` | The project the agent fixes: a tiny personal-ledger library (5 modules, 23 tests, 14 failing as shipped, 8 bugs in 5 files). Original code, standard library only |
 | `image/Dockerfile` | The sandbox image for arms A_observe, B and A_image |
 | `image/claude-wrapper.sh` | The `claude` wrapper in the image |
-| `image/pw_collect.py` | Finds Prefixwise and Claude Code's logs, imports, writes the reports; never fails its caller |
-| `arms.json` | Each arm's `init_params`, and its role |
+| `image/pw_collect.py` | Finds Prefixwise and the agent's logs (Claude Code's or Codex's), imports, writes the reports; never fails its caller |
+| `arms.json` | Each arm's `init_params` (with its agent and model, for C and O), and its role |
 | `run_benchmark.py` | Read-only preflight, deploys the task, starts N runs per arm, polls, downloads results. Standard library only |
 | `../../.github/workflows/jetty-image.yml` | A manual GitHub workflow that builds the image and pushes it to GHCR |
 | `analyze.py` | Turns a results folder into the comparison table |
@@ -184,7 +251,11 @@ How the Prefixwise report gets written, so no number depends on the agent rememb
    in the check (**to confirm**) it prints the reason instead of numbers.
 
 `analyze.py` takes the wrapper's report first, then the check's line, then the agent's own, and flags
-a report that recorded errors.
+a report that recorded errors. The check's line is the last `PREFIXWISE_SUMMARY` line in that
+check's own output (`details.stdout_tail` and `message` in the trajectory, or `code_checks.json`).
+The trajectory also holds the runbook, three times on the first run, and the check's command, and
+both contain the check's fallback `echo "PREFIXWISE_SUMMARY {\"error\":\"collector did not
+finish\"}"`; neither is read (tested on a trajectory of the first run's shape).
 
 **Passed** is the `tests-pass` check's own result: it copies the agent's `ledgerlite/` next to the
 **original** tests from the attachment (Jetty restores attachments from its own copy before checks)
@@ -199,7 +270,10 @@ Where Claude Code keeps its logs in the sandbox: Prefixwise's importer reads
 suggests the runtime may set `CLAUDE_CONFIG_DIR` there. **To confirm with Jetty.** `pw_collect.py`
 looks in `$CLAUDE_CONFIG_DIR/projects`, `~/.claude/projects`, `/root/.claude/projects` and any
 `projects` folder under `/logs/agent`, and imports each with an explicit `--path`. The command line
-and output paths are tested on a synthetic log in the importer's own test format.
+and output paths are tested on a synthetic log in the importer's own test format. On the first run
+it found one folder of logs, and the check saw all 10 requests; Jetty kept the session log with the
+run as `agent--sessions--projects---app--<session>.jsonl`, which suggests `/logs/agent/sessions` is
+Claude Code's config folder there.
 
 ## Setup
 
@@ -277,16 +351,38 @@ python3 -I experiments/jetty/run_benchmark.py run --workspace <ws> --plan free -
 
 # 6. The table, for each results folder.
 python3 -I experiments/jetty/analyze.py experiments/jetty/runs/<date> --write
+
+# Other agents (not yet run): redeploy once (the runbook changed), see the 4 requests, then run them.
+python3 -I experiments/jetty/run_benchmark.py deploy --workspace <ws>
+python3 -I experiments/jetty/run_benchmark.py run --workspace <ws> --plan agents-smoke --dry-run
+python3 -I experiments/jetty/run_benchmark.py run --workspace <ws> --plan agents-smoke
+
+# The first A run's report files, which the old filter did not download (see below):
+python3 -I experiments/jetty/run_benchmark.py fetch --run-dir experiments/jetty/runs/2026-12-01 --refetch
 ```
 
 Any plan's values can be overridden: `--arms A,A_observe,B -n 4 --max-runs 12`, `--provider`,
-`--model`. Results go to `experiments/jetty/runs/<date>/` (ignored by git): `manifest.json` (the plan,
-every run's id and status), and per run `<arm>/<n>-<id>/` with `run.json` (status, verdict, Jetty's
-telemetry and the field each value was read from, the result paths Jetty listed), `trajectory.json`,
-and `files/` (`validation_report.json`, `code_checks.json`, `fixes.md`, `summary.md`,
-`prefixwise/*`). Which files are downloaded is read from each path's own layout (what follows its
-`results` segment, else the run's id), never from the workspace or task name; the storage layout is
-**to confirm**, and the paths are kept in `run.json` either way. Run ids and paths from Jetty are
+`--model` (these two apply to the arms that do not set their own model: C and O keep theirs).
+Results go to `experiments/jetty/runs/<date>/` (ignored by git): `manifest.json` (the plan, each
+arm's agent, model and assumed ceiling, every run's id and status), and per run `<arm>/<n>-<id>/`
+with `run.json` (status, verdict, the agent and model Jetty ran, the check's summary line, Jetty's
+telemetry and the field each value was read from, the result paths Jetty listed),
+`trajectory.json`, and `files/` (`validation_report.json`, `code_checks.json`, `fixes.md`,
+`summary.md`, `prefixwise/*`).
+
+Which files are downloaded is read from each path's own layout, never from the workspace or task
+name. The first run showed Jetty's layout: one flat name per file, the run's id, the step and a
+counter, then the file's sandbox path with `--` for `/`:
+`prefixwise/prefixwise-cache-bench/0000/5cb9c3c9.runbook.0023.app--results--prefixwise--summary.json`.
+The kit downloads a file only when the name starts with the run's own id and its path is
+`/app/results/prefixwise/<file>` or one of the four reports in `/app/results`; nothing from the
+agent's project, the attachment or the agent's own logs. (Paths with a `results/` folder, or the
+run's id as a folder, are still read as before.) **That first run's report files were not
+downloaded:** the agent did run Step 10 (Jetty listed `app--results--prefixwise--summary.json`,
+`meta.json`, `report.json`, `share.txt`, `import.json`, `claude-code.db` and `price-aliases.json`
+among its results), but the filter looked only for a `results/` folder or the run's id as a path
+segment, found neither in a flat name, and skipped every file, the four reports included. Fixed;
+`fetch --refetch` downloads them for a completed run that has none. Run ids and paths from Jetty are
 checked before they name a folder: anything that is not a plain id, or would leave the run's folder,
 is skipped with a warning.
 
@@ -332,18 +428,30 @@ free plan, the trial's), the runbook's `timeout_sec: 900`, and Jetty's monthly r
 
 `analyze.py` prints one column per arm, every run of the manifest counted:
 
+- **agent, model (provider)**, and **measured by**: Prefixwise from the agent's own log (A, C), or
+  Jetty's telemetry only (O). If Jetty ran another agent than the arm asked for, the cell says so
+  and those runs are left out, with the reason below the table.
 - **runs: finished / running / failed to finish / missing**. Running: not finished when last polled
   (`fetch` collects it). Failed to finish: no verdict (`failed`, `cancelled`, a refused launch).
   Missing: a launch with no answer, or a finished run whose results were not downloaded. All but the
   finished count as not passed, with no cost, so cost per successful run becomes a lower bound.
 - **passed (tests-pass) / finished**, and **Jetty's overall verdict** on the next row.
-- **cache-read share of prompt tokens**: tokens read from cache over all prompt tokens, from
-  Prefixwise's import of Claude Code's own log (the same method in every arm).
+- **cache-read share of prompt tokens (Prefixwise)**: tokens read from cache over all prompt
+  tokens, from Prefixwise's import of the agent's own log. For O: "no cause analysis (Prefixwise
+  can't read opencode's logs)", as on every row only the log can fill.
+- **cache-read share (Jetty's telemetry)**, for every arm: cache reads over uncached prompt, cache
+  reads and cache writes. That assumes Jetty's prompt count leaves cached tokens out, as it did on
+  the first run (18 prompt tokens beside 805,780 cache reads; the share came out at 89.1%, the same
+  as Prefixwise's). If an agent's telemetry counts cached tokens inside the prompt (as OpenAI's
+  usage does), this share is too low; the next row shows the three counts so it can be checked.
 - **cost per run**: Prefixwise's priced total from the log (list prices, dated); Jetty's estimate
-  when there is no Prefixwise report. The row above it counts the runs priced each way and says
-  "mixed" when an arm has both.
+  when there is no Prefixwise report (always, for O). The row above it counts the runs priced each
+  way and says "mixed" when an arm has both.
 - **avoidable tokens and cost, top causes**: what Prefixwise says could have been saved, and why.
 - **cost per successful run**: every run's cost, failed ones included, over the runs that passed.
+- After the comparisons, **Prefixwise's cost against Jetty's estimate, per run**, to the
+  hundred-millionth of a dollar, with the difference. Both are list-price estimates from token
+  counts; a difference says they counted or priced tokens differently, not which one you pay.
 
 Then **the fixes** (A_observe to B, or `--baseline`/`--treatment`): predicted is what the baseline's
 fixes-off proxy ledger puts on `tool_reserialize` and `breakpoint_misplaced`, per run, as in E4. With
@@ -365,7 +473,12 @@ And **the proxy itself** (A to A_observe), when both ran: the image and the prox
 - **The agent-step report is partial**, missing the session's last requests; the wrapper and the
   check are complete.
 - **Jetty's telemetry fields and storage layout are not in the docs**; the runner searches for the
-  fields, records where each value came from, and keeps the raw result paths.
+  fields, records where each value came from, and keeps the raw result paths. On the first run
+  Jetty's `api_calls` was 1 while the log held 10 model requests: it seems to count something other
+  than requests (**to confirm**), so the table does not use it.
+- **Agent arms C and O are not yet run**, and O can never show causes: Prefixwise cannot read
+  opencode's logs. A, C and O differ in agent (and C in model), so their columns are not a
+  measurement of caching alone.
 - **Arm B depends on Jetty starting `claude` through the image's PATH** (route 1) or on hosting a
   proxy (route 2). Both are unverified.
 
@@ -399,3 +512,9 @@ And **the proxy itself** (A to A_observe), when both ran: the image and the prox
     `true`; so does this kit.)
 15. Can a list of a task's runs be filtered by creation time, so a launch whose answer was lost can be
     found without guessing?
+16. Where does the codex runtime put `CODEX_HOME` (Codex's `sessions/` rollout logs), and are the
+    logs still there when the checks run?
+17. Do the trial's keys serve `codex` on `openrouter` with `openai/gpt-5.6-luna`, and `opencode` on
+    `openrouter`? Does opencode's run record usage with cache read and write tokens, and does Jetty's
+    `prompt_tokens` for codex include cached tokens?
+18. What does `usage.api_calls` count (1 on a run whose log held 10 model requests)?

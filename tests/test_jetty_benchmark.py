@@ -383,8 +383,11 @@ class FakeJetty:
     """Answers the runner's calls like Jetty would, and records them."""
 
     def __init__(self, cost=0.01, polls_until_done=1, echo_token_in_errors=False, workflow=None, extra_paths=(),
-                 prefix="ws/task", token=TOKEN, leak=None):
+                 prefix="ws/task", token=TOKEN, leak=None, flat=False, honour_agent=True):
         self.token = token
+        self.flat = flat  # the storage layout the first live run showed: <id>.runbook.<n>.app--results--<file>
+        self.honour_agent = honour_agent  # whether a run's agent override takes
+        self.bodies: dict = {}
         self.leak = leak  # a "real" key a proxy injected, which a careless server echoes everywhere
         self.calls = []
         self.cost = cost
@@ -406,6 +409,7 @@ class FakeJetty:
         if path.startswith("/api/v1/run/"):
             self.started += 1
             wid = self.workflow(self.started) if self.workflow else f"ws-task--t{self.started:04d}"
+            self.bodies[wid.rsplit("--", 1)[-1]] = json.loads(data)["init_params"]
             return 200, json.dumps({"workflow_id": wid, "metadata": {}}).encode()
         if path.endswith("/labels"):
             return 200, b"{}"
@@ -419,13 +423,24 @@ class FakeJetty:
                 return 500, f"busy; you sent Authorization: Bearer {self.leak or TOKEN}".encode()
             if self.polled[tid] < self.polls_until_done:
                 return 200, json.dumps({"status": "running"}).encode()
-            base = f"{self.prefix}/0000/{tid}/results"
-            files = [{"path": f"{base}/prefixwise/summary.json"}, {"path": f"{base}/project/ledgerlite/__init__.py"},
-                     {"path": f"{base}/code_checks.json"}] + [{"path": p} for p in self.extra_paths]
+            if self.flat:
+                names = ["agent--config.toml", "app--results--code_checks.json", "app--assets--tools--pw_collect.py",
+                         "app--results--prefixwise--summary.json", "app--results--project--ledgerlite--__init__.py"]
+                files = [{"path": f"{self.prefix}/0000/{tid}.runbook.{n:04d}.{name}"} for n, name in enumerate(names)]
+            else:
+                base = f"{self.prefix}/0000/{tid}/results"
+                files = [{"path": f"{base}/prefixwise/summary.json"},
+                         {"path": f"{base}/project/ledgerlite/__init__.py"}, {"path": f"{base}/code_checks.json"}]
+            files += [{"path": p} for p in self.extra_paths]
+            sent = self.bodies.get(tid, {}) if self.honour_agent else {}
+            runtime = {"agent": sent.get("agent", "claude-code"),
+                       "model": sent.get("model", "anthropic/claude-haiku-5.5"),
+                       "model_provider": sent.get("model_provider", "openrouter"), "snapshot": "python312-uv"}
             return 200, json.dumps({
-                "status": "completed", "attributes": {"verdict": "pass"}, "debug": f"key {self.leak or ''}",
+                "status": "completed", "attributes": {"verdict": "pass", "runtime": runtime},
+                "debug": f"key {self.leak or ''}",
                 "steps": {"run": {"outputs": {"success": True, "usage": {"estimated_cost_usd": self.cost},
-                                              "results_files": files}}},
+                                              "runtime": runtime, "results_files": files}}},
             }).encode()
         if path.startswith("/api/v1/file/"):
             return 200, json.dumps({"writer": "wrapper", "prompt_tokens": 100, "cached_tokens": 90,
@@ -870,7 +885,7 @@ def test_max_runs_is_enforced_while_running(tmp_path, monkeypatch):
     runner = rb.Runner(rb.Api(TOKEN, send=jetty), a, json.loads(arms_file(tmp_path).read_text()), tmp_path / "o",
                        sleep=lambda s: None)
     with redirect_stdout(io.StringIO()):
-        assert runner.run(["p"], 0.01, [("A", 1), ("B", 1), ("A", 2), ("B", 2)]) == 0
+        assert runner.run(["p"], {"A": 0.01, "B": 0.01}, [("A", 1), ("B", 1), ("A", 2), ("B", 2)]) == 0
     assert jetty.started == 2 and runner.meta["stopped"] == "--max-runs 2 reached"
 
 
@@ -1110,8 +1125,8 @@ def test_analyze_counts_every_run_and_compares_as_e4_does(tmp_path, capsys):
     assert a["cost_mean"] == pytest.approx((0.05 + 0.07 + 0.06) / 3)
     assert a["cost_sources"] == {"prefixwise": 2, "jetty": 1}
     assert "| cost source: Prefixwise / Jetty's estimate | 2 / 1 (mixed) | 2 / 0 | 2 / 0 |" in text
-    assert "| cost per run at Anthropic list price, mean (min to max) | $0.0600 ($0.0500 to $0.0700) mixed sources |" in text
-    assert "Costs are at Anthropic's list price, not your bill" in text
+    assert "| cost per run at list price, mean (min to max) | $0.0600 ($0.0500 to $0.0700) mixed sources |" in text
+    assert "Costs are at the model vendor's list price (Anthropic's, OpenAI's), not your bill" in text
     assert a["unknown_cost"] == 3 and a["cost_per_success"] == pytest.approx(0.18 / 2)
     assert "at least $0.0900" in text
     assert "A #2: its Prefixwise report has 2 error(s)" in text
