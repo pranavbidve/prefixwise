@@ -1,10 +1,11 @@
 #!/usr/bin/env python3
-"""Run the Prefixwise benchmark on Jetty: N runs of one Claude Code task per arm.
+"""Run the Prefixwise benchmark on Jetty: N runs of one coding task per arm (Claude Code, Codex, opencode).
 
     python3 -I experiments/jetty/run_benchmark.py preflight --workspace WS
     python3 -I experiments/jetty/run_benchmark.py deploy --workspace WS
     python3 -I experiments/jetty/run_benchmark.py run --workspace WS --plan free-smoke --dry-run
     python3 -I experiments/jetty/run_benchmark.py run --workspace WS --plan free-smoke
+    python3 -I experiments/jetty/run_benchmark.py run --workspace WS --plan agents-smoke
     python3 -I experiments/jetty/run_benchmark.py run --workspace WS --plan observe-smoke --image REF
     python3 -I experiments/jetty/run_benchmark.py run --workspace WS --plan free --image REF
     python3 -I experiments/jetty/run_benchmark.py fetch  --run-dir experiments/jetty/runs/<date>
@@ -13,22 +14,29 @@
 
 preflight  read-only: the trial's status, whether the model is in Jetty's catalog, the deployed task
         and its init-params schema. GETs only; never the workspace environment (it holds secrets).
-deploy  creates or updates the task from RUNBOOK.md (one task serves every arm).
+deploy  creates or updates the task from RUNBOOK.md (one task serves every arm: an arm that runs
+        another agent names it in its init_params, which Jetty merges over the task's). --agent
+        codex deploys a separate task for one agent instead (prefixwise-cache-bench-codex), the
+        runbook with that agent in its frontmatter: the fallback if a run shows the override did
+        not take (README, "Other agents").
 run     zips task/ledgerlite with image/pw_collect.py, uploads it once, starts the runs with
         each arm's init_params from arms.json (interleaved, so the arms share conditions), at
-        most --concurrency at a time, polls them, and saves each run's record, Jetty's telemetry
-        and verdict, and its result files under runs/<date>/<arm>/<n>-<id>/.
+        most --concurrency at a time, polls them, and saves each run's record, Jetty's telemetry,
+        verdict and the agent and model Jetty ran, and its result files under
+        runs/<date>/<arm>/<n>-<id>/.
 fetch   polls the unfinished runs of a folder and downloads what finished; lists the task's runs
         the folder does not know (a launch whose answer was lost), and --adopt attaches one.
+        --refetch also downloads again the results of completed runs that have none saved.
 cancel  asks Jetty to cancel the runs of a folder that have not finished.
 
 Caps. --max-runs bounds the runs started (failed and unanswered launches included). --max-usd
 bounds what this script will commit to, not what a run can spend: before anything is sent,
-runs x the assumed per-run ceiling must fit; while it runs, a run starts only if Jetty's reported
-cost for finished runs, plus the ceiling for each run not finished and for the next one, fits.
-The ceiling (--usd-per-run, or by default 2M prompt tokens and 100k output tokens, all at the
-model's highest rate in Prefixwise's price table) is an assumption: nothing stops one run from
-costing more. Only a spend limit on the provider key is a hard stop (README).
+the assumed per-run ceilings of the planned runs must add up to no more; while it runs, a run
+starts only if Jetty's reported cost for finished runs, plus the ceiling for each run not finished
+and for the next one, fits. The ceiling (--usd-per-run, or by default 2M prompt tokens and 100k
+output tokens, all at the highest rate in Prefixwise's price table of the arm's model) is an
+assumption: nothing stops one run from costing more. Only a spend limit on the provider key is a
+hard stop (README).
 
 The Jetty API token is read from JETTY_API_TOKEN and nothing else. It is sent only to the API
 host: never on a redirect to another host (a presigned download, say). It is never printed or
@@ -166,6 +174,86 @@ def result_files(traj: dict) -> list[str]:
     return paths
 
 
+def run_runtime(traj: dict) -> dict:
+    """The agent, model and provider Jetty ran. Seen on the first live run (2026-12-01), not in the
+    docs: steps.run.outputs.runtime and attributes.runtime hold {agent, model, model_provider, ...};
+    steps.run.inputs holds what the step was given."""
+    step = run_step(traj)
+    out = step.get("outputs") if isinstance(step.get("outputs"), dict) else {}
+    attrs = (traj or {}).get("attributes") if isinstance((traj or {}).get("attributes"), dict) else {}
+    for src in (out.get("runtime"), attrs.get("runtime"), step.get("inputs")):
+        if isinstance(src, dict) and isinstance(src.get("agent"), str):
+            return {k: src[k][:100] for k in ("agent", "model", "model_provider", "snapshot")
+                    if isinstance(src.get(k), str)}
+    return {}
+
+
+SUMMARY_TAG = "PREFIXWISE_SUMMARY"
+SUMMARY_CHECK = "prefixwise-summary"
+# Where a check's output is, in the run step's evaluation (seen on the first live run: details.stdout_tail,
+# and message) or in code_checks.json. Never its `command`: the check's own text holds the fallback
+# `echo "PREFIXWISE_SUMMARY {...}"`, as does the runbook (the instruction) everywhere it is copied.
+CHECK_OUTPUT_KEYS = ("stdout_tail", "stdout", "output", "message")
+NOT_OUTPUT_KEYS = {"command", "instruction", "script", "source"}
+
+
+def summary_lines(text: str) -> list[dict]:
+    """Every `PREFIXWISE_SUMMARY {...}` line in a text, in order."""
+    out = []
+    for line in str(text).splitlines():
+        at = line.find(SUMMARY_TAG + " ")
+        if at < 0:
+            continue
+        try:
+            found = json.loads(line[at + len(SUMMARY_TAG) + 1:].strip())
+        except ValueError:
+            continue
+        if isinstance(found, dict):
+            out.append(found)
+    return out
+
+
+def _dicts(node):
+    if isinstance(node, dict):
+        yield node
+        for v in node.values():
+            yield from _dicts(v)
+    elif isinstance(node, list):
+        for v in node:
+            yield from _dicts(v)
+
+
+def _output_strings(node):
+    """Every string of a JSON value except under a key that holds a script or the runbook."""
+    if isinstance(node, str):
+        yield node
+    elif isinstance(node, dict):
+        for k, v in node.items():
+            if k not in NOT_OUTPUT_KEYS:
+                yield from _output_strings(v)
+    elif isinstance(node, list):
+        for v in node:
+            yield from _output_strings(v)
+
+
+def check_summary(doc) -> dict | None:
+    """The summary line the prefixwise-summary check printed: the last one in that check's output
+    (the trajectory's evaluation entry, or code_checks.json). Without such an entry, the last
+    jetty-check line in any output string. Never a line from a command or the runbook text. The line
+    can be the check's own fallback ({"error": "collector did not finish"}) when that really ran."""
+    for d in _dicts(doc):
+        if SUMMARY_CHECK not in (d.get("id"), d.get("check_id"), d.get("name")):
+            continue
+        details = d.get("details") if isinstance(d.get("details"), dict) else {}
+        for src in (details, d):
+            for key in CHECK_OUTPUT_KEYS:
+                found = summary_lines(src.get(key)) if isinstance(src.get(key), str) else []
+                if found:
+                    return found[-1]
+    found = [s for text in _output_strings(doc) for s in summary_lines(text) if s.get("writer") == "jetty-check"]
+    return found[-1] if found else None
+
+
 def listed_runs(resp: dict) -> list[dict]:
     """docs: machine-instructions: the list is wrapped as {trajectories, ...}. to confirm: the id and
     time field names of each entry."""
@@ -197,10 +285,23 @@ TELEMETRY_KEYS = {
 
 # Where the model calls go. docs: runtime-configuration: Jetty's default gateway is OpenRouter-
 # compatible, trial keys serve a workspace with no key of its own, model ids there are vendor-
-# namespaced. The Haiku 5.5 slugs are from the jetty skill's model list (to confirm on OpenRouter).
+# namespaced. The Haiku 5.5 slugs are from the jetty skill's model list (anthropic/claude-haiku-5.5
+# served the first live run through openrouter, 2026-12-01).
 PROVIDERS = {
     "openrouter": {"model_provider": "openrouter", "model": "anthropic/claude-haiku-5.5"},  # free plan: trial keys
     "anthropic": {"model_provider": "anthropic", "model": "claude-haiku-5-5"},  # your own key (BYOK)
+}
+# The agents an arm can run, with the model each runs here. docs: runtime-configuration ("Agent
+# Runtimes"): claude-code, codex and opencode are pre-installed in python312-uv; codex takes openai,
+# openrouter, cloudflare or vllm and is never put on OpenRouter unless asked (runtime-configuration/
+# codex); opencode takes any provider, with usage "best-effort". GPT-5.6 Luna is the docs' "Fast"
+# OpenAI model (openai/gpt-5.6-luna). An arm names its agent and model in its init_params (arms.json),
+# which Jetty merges over the task's ("Override it per run"); deploy --agent uses these for a
+# separate task per agent.
+AGENT_DEFAULTS = {
+    "claude-code": {"model": "anthropic/claude-haiku-5.5", "model_provider": "openrouter"},
+    "codex": {"model": "openai/gpt-5.6-luna", "model_provider": "openrouter"},
+    "opencode": {"model": "anthropic/claude-haiku-5.5", "model_provider": "openrouter"},
 }
 # Ready plans (README, "The free plan"). Flags given explicitly win over a plan's values.
 # The free plan's 12 runs (README): free-smoke 1 + observe-smoke 1 + free 8 = 10, two spare.
@@ -209,6 +310,7 @@ PLANS = {
     "observe-smoke": {"arms": "A_observe", "n": 1, "max_runs": 1},  # needs the image (--image)
     "free": {"arms": "A_observe,B", "n": 4, "max_runs": 8},  # needs the image (--image)
     "free-baseline": {"arms": "A", "n": 5, "max_runs": 5},  # if Jetty bypasses the wrapper
+    "agents-smoke": {"arms": "C,O", "n": 2, "max_runs": 4},  # Codex and opencode, default snapshot, no image
 }
 DEFAULTS = {"arms": "A_observe,B", "n": 4, "max_runs": 8}
 IMAGE_REF = re.compile(r"[a-z0-9][a-z0-9._/-]*[a-z0-9](:[A-Za-z0-9_][A-Za-z0-9_.-]{0,127}|@sha256:[0-9a-f]{64})")
@@ -444,6 +546,27 @@ def task_workflow(runbook_text: str) -> dict:
     return {"init_params": init, "steps": ["run"], "step_configs": {"run": run}}
 
 
+def variant_runbook(text: str, agent: str) -> str:
+    """The runbook with its frontmatter's agent, model and model_provider set for another agent, and
+    nothing else changed: the fallback task per agent (deploy --agent)."""
+    if agent not in AGENT_DEFAULTS:
+        raise SystemExit(f"--agent is one of {', '.join(AGENT_DEFAULTS)}")
+    if not text.startswith("---"):
+        raise SystemExit("RUNBOOK.md has no frontmatter")
+    head, sep, body = text.partition("\n---")
+    want = {"agent": agent, **AGENT_DEFAULTS[agent]}
+    lines = []
+    for line in head.splitlines():
+        key = line.partition(":")[0]
+        if key in want and not line.startswith((" ", "\t")):
+            line = f"{key}: {want[key]}"
+        lines.append(line)
+    out = "\n".join(lines) + sep + body
+    fm = frontmatter(out)
+    assert all(fm.get(k) == v for k, v in want.items()), "the variant's frontmatter did not take"
+    return out
+
+
 def build_zip() -> bytes:
     """The run's attachment: ledgerlite/ and pw_collect.py. Byte-identical on every build."""
     buf = io.BytesIO()
@@ -482,22 +605,28 @@ def model_key(model: str | None) -> str:
 
 def _rates(row: dict) -> tuple[float, float]:
     """(highest prompt-side rate, highest output rate) of a price row, per million tokens: input,
-    cache reads and writes (5-minute 1.25x, 1-hour 2x) and the long-prompt rates where there are some."""
+    cache reads and writes (Anthropic's 5-minute and 1-hour, OpenAI's 30-minute and 12-hour) and the
+    long-prompt rates where there are some."""
     rows = [row] + ([row["long_prompt"]] if isinstance(row.get("long_prompt"), dict) else [])
     prompt = max(float(r[k]) for r in rows for k in ("input", "cache_read", "cache_write_5m", "cache_write_1h",
-                                                       "cache_write")
+                                                       "cache_write", "cache_write_12h")
                  if isinstance(r.get(k), (int, float)))
     output = max(float(r["output"]) for r in rows if isinstance(r.get("output"), (int, float)))
     return prompt, output
 
 
 def price_row(model: str | None, prices: Path = PRICES) -> dict | None:
+    """The price row of a model id as a gateway writes it: the id itself, without its vendor prefix
+    (openai/gpt-5.6-luna is gpt-5.6-luna), or with dots as dashes (anthropic/claude-haiku-5.5 is
+    claude-haiku-5-5)."""
     try:
         rows = json.loads(prices.read_text())["models"]
     except (OSError, ValueError, KeyError):
         return None
-    row = rows.get(model_key(model))
-    return row if isinstance(row, dict) else None
+    for key in (model or "", (model or "").split("/")[-1], model_key(model)):
+        if isinstance(rows.get(key), dict):
+            return rows[key]
+    return None
 
 
 def ceiling_usd(model: str | None) -> float | None:
@@ -524,13 +653,25 @@ def plan(arms: list[str], n: int) -> list[tuple[str, int]]:
 
 
 def run_init_params(arm: dict, file_paths: list[str], model: str | None, provider: str | None) -> dict:
+    """An arm's init_params for one run. --model and --provider apply to the arms that do not name
+    their own model (an agent arm keeps the model it was set up with)."""
     p = json.loads(json.dumps(arm.get("init_params", {})))
     p["file_paths"] = list(file_paths)
-    if model:
-        p["model"] = model
-    if provider:
-        p["model_provider"] = provider
+    if "model" not in p and "model_provider" not in p:
+        if model:
+            p["model"] = model
+        if provider:
+            p["model_provider"] = provider
     return p
+
+
+def arm_runtime(arm: dict, model: str | None, provider: str | None, fm: dict) -> dict:
+    """The agent, model and provider an arm asks Jetty for: its own init_params, else --model and
+    --provider, else the runbook's frontmatter (the task's defaults)."""
+    p = run_init_params(arm, [], model, provider)
+    return {"agent": p.get("agent") or fm.get("agent") or "claude-code",
+            "model": p.get("model") or fm.get("model"),
+            "model_provider": p.get("model_provider") or fm.get("model_provider")}
 
 
 def extract_telemetry(traj: dict) -> dict:
@@ -567,14 +708,26 @@ def _safe_part(p: str) -> bool:
             and not any(c in p for c in "/\\\0:"))
 
 
+# The storage layout seen on the first live run (2026-12-01): flat, the file's sandbox path with each
+# "/" written as "--", after the run's id, the step's activity and a counter:
+#   prefixwise/prefixwise-cache-bench/0000/5cb9c3c9.runbook.0023.app--results--prefixwise--summary.json
+_FLAT = re.compile(r"(?P<tid>[A-Za-z0-9][A-Za-z0-9_-]{0,63})\.[a-z_]{1,32}\.\d{1,6}\.(?P<rest>.+)")
+
+
 def local_name(storage_path: str, trajectory_id: str | None = None) -> list[str] | None:
     """Where a result file goes under files/, as path parts, or None to skip it. Read from the
-    run's own result layout, never from the workspace or task name: the parts after the last
-    `results` segment, else after the run's id (to confirm: the storage layout; the jetty skill
-    shows only "{collection}/{task}/0000/..."). prefixwise/<file> keeps its folder; a few other
-    files by name; nothing else (not the agent's project)."""
+    run's own result layout, never from the workspace or task name: in Jetty's flat layout, a file
+    of this run (its id first) whose sandbox path is /app/results/...; else the parts after the last
+    `results` segment, else after the run's id. prefixwise/<file> keeps its folder; a few other
+    files by name; nothing else (not the agent's project, the attachment or the agent's logs)."""
     parts = storage_path.split("/")
-    if "results" in parts:
+    flat = _FLAT.fullmatch(parts[-1])
+    if flat and (trajectory_id is None or flat.group("tid") == trajectory_id):
+        seg = flat.group("rest").split("--")
+        if seg[:2] != ["app", "results"]:
+            return None
+        rel = seg[2:]
+    elif "results" in parts:
         rel = parts[len(parts) - 1 - parts[::-1].index("results") + 1:]
     elif trajectory_id and trajectory_id in parts:
         rel = parts[len(parts) - 1 - parts[::-1].index(trajectory_id) + 1:]
@@ -594,6 +747,19 @@ def inside(base: Path, target: Path) -> bool:
         return False
 
 
+def finished_note(rec: dict) -> str:
+    """What a finished run's line adds: the agent Jetty ran, and the check's summary line."""
+    rt = rec.get("runtime") or {}
+    note = f"; ran {rt.get('agent')} on {rt.get('model')}" if rt.get("agent") else ""
+    s = rec.get("prefixwise_check") or {}
+    if isinstance(s.get("requests"), int) and isinstance(s.get("cache_hit_rate"), (int, float)):
+        note += (f"; Prefixwise ({s.get('agent') or 'log'}): {s['requests']} requests, "
+                 f"{s['cache_hit_rate']:.1%} cache reads")
+    elif s.get("error") or s.get("first_error"):
+        note += f"; Prefixwise check: {str(s.get('error') or s.get('first_error'))[:120]}"
+    return note
+
+
 # -- the runner -----------------------------------------------------------------------------------
 
 class Runner:
@@ -603,15 +769,16 @@ class Runner:
         self.meta: dict = {}
 
     # costs for the cap
-    def spent(self, ceiling: float) -> float:
-        """Jetty's estimate for a finished run that has one; the ceiling for every other run that
+    def spent(self, ceilings: dict) -> float:
+        """Jetty's estimate for a finished run that has one; its arm's ceiling for every other run that
         may have started (running, not waited for, a launch whose answer was lost)."""
         total = 0.0
+        top = max(ceilings.values()) if ceilings else 0.0
         for r in self.records:
             if r.get("status") == "launch_failed":
                 continue
             cost = (r.get("telemetry") or {}).get("estimated_cost_usd") if r.get("status") in TERMINAL else None
-            total += cost if isinstance(cost, (int, float)) else ceiling
+            total += cost if isinstance(cost, (int, float)) else ceilings.get(r.get("arm"), top)
         return total
 
     def save_manifest(self, extra: dict | None = None) -> None:
@@ -627,7 +794,8 @@ class Runner:
 
     def finish(self, rec: dict, traj: dict) -> None:
         rec.update(status=run_status(traj), verdict=run_verdict(traj), step_success=step_success(traj),
-                   error=(traj or {}).get("error"), finished_at=self.now(), telemetry=extract_telemetry(traj))
+                   error=(traj or {}).get("error"), finished_at=self.now(), telemetry=extract_telemetry(traj),
+                   runtime=run_runtime(traj), prefixwise_check=check_summary(traj))
         if self.out is None:
             return
         tid = safe_id(rec.get("trajectory_id"))
@@ -708,7 +876,7 @@ class Runner:
             pass
         return rec
 
-    def run(self, file_paths: list[str], ceiling: float, todo: list[tuple[str, int]]) -> int:
+    def run(self, file_paths: list[str], ceilings: dict, todo: list[tuple[str, int]]) -> int:
         inflight: list[dict] = []
         launched = len(self.records)
         failures_in_a_row = 0
@@ -719,9 +887,10 @@ class Runner:
                     if launched >= self.a.max_runs:
                         stopped = f"--max-runs {self.a.max_runs} reached"
                         break
-                    if self.spent(ceiling) + ceiling > self.a.max_usd + 1e-9:
-                        stopped = (f"--max-usd {self.a.max_usd:.2f}: ${self.spent(ceiling):.2f} spent or held "
-                                   f"for runs not finished, and another run is assumed to cost up to ${ceiling:.2f}")
+                    nxt = ceilings[todo[0][0]]
+                    if self.spent(ceilings) + nxt > self.a.max_usd + 1e-9:
+                        stopped = (f"--max-usd {self.a.max_usd:.2f}: ${self.spent(ceilings):.2f} spent or held "
+                                   f"for runs not finished, and another run is assumed to cost up to ${nxt:.2f}")
                         break
                     arm, index = todo.pop(0)
                     rec = self.launch(arm, index, file_paths)
@@ -752,7 +921,8 @@ class Runner:
                 for rec in list(inflight):
                     if self.poll(rec):
                         inflight.remove(rec)
-                        say(f"  {rec['arm']} #{rec['index']}: {rec['status']}, verdict {rec.get('verdict')}")
+                        say(f"  {rec['arm']} #{rec['index']}: {rec['status']}, verdict {rec.get('verdict')}"
+                            + finished_note(rec))
                     elif self.now() - rec["launched_at"] > self.a.wait_minutes * 60:
                         inflight.remove(rec)
                         rec["status"] = "still_running_when_we_stopped_waiting"
@@ -785,10 +955,26 @@ def out_dir(base: Path) -> Path:
     return d
 
 
-def cmd_deploy(a, api: Api) -> int:
+def deployed_runbook(a) -> str:
+    """The runbook a task is deployed from: RUNBOOK.md, or its variant for --agent."""
     text = RUNBOOK.read_text()
+    agent = getattr(a, "agent", None)
+    return variant_runbook(text, agent) if agent and agent != frontmatter(text).get("agent") else text
+
+
+def per_agent_task(a) -> None:
+    """--agent codex, with the default task name: the task is prefixwise-cache-bench-codex."""
+    agent = getattr(a, "agent", None)
+    if agent and agent != frontmatter(RUNBOOK.read_text()).get("agent") and a.task == DEFAULT_TASK:
+        a.task = f"{DEFAULT_TASK}-{agent}"
+
+
+def cmd_deploy(a, api: Api) -> int:
+    per_agent_task(a)
+    text = deployed_runbook(a)
     wf = task_workflow(text)
-    description = "Prefixwise benchmark: Claude Code fixes the failing tests in a small Python project"
+    description = (f"Prefixwise benchmark: an agent ({wf['init_params']['agent']} by default) fixes the failing "
+                   "tests in a small Python project")
     # is_chat_flow as the create-runbook skill sends it (to confirm with Jetty whether it matters here)
     flags = {"has_file_uploads": True, "is_chat_flow": True}
     try:
@@ -801,7 +987,8 @@ def cmd_deploy(a, api: Api) -> int:
         api.call("task_post", workspace=a.workspace,
                  json_body={"name": a.task, "description": description, "workflow": wf, "is_private": True, **flags})
     if not api.dry_run:
-        say(f"Task {a.workspace}/{a.task} is deployed from {RUNBOOK.name}.")
+        say(f"Task {a.workspace}/{a.task} is deployed from {RUNBOOK.name}"
+            + (f", with {wf['init_params']['agent']} in its frontmatter." if text != RUNBOOK.read_text() else "."))
     return 0
 
 
@@ -832,25 +1019,36 @@ def cmd_run(a, api: Api, send_sleep=time.sleep, now=time.time) -> int:
     fm = frontmatter(RUNBOOK.read_text())
     model = a.model or fm.get("model")
     provider = a.model_provider or fm.get("model_provider")
-    ceiling = a.usd_per_run if a.usd_per_run is not None else ceiling_usd(model)
-    if ceiling is None:
-        say(f"No price for {model!r} in {PRICES.name} to assume a run's cost: pass --usd-per-run.", sys.stderr)
+    runtimes = {n: arm_runtime(arms[n], a.model, a.model_provider, fm) for n in names}
+    ceilings = {n: a.usd_per_run if a.usd_per_run is not None else ceiling_usd(runtimes[n]["model"]) for n in names}
+    unpriced = sorted({runtimes[n]["model"] or "?" for n in names if ceilings[n] is None})
+    if unpriced:
+        say(f"No price for {', '.join(map(repr, unpriced))} in {PRICES.name} to assume a run's cost: pass "
+            "--usd-per-run.", sys.stderr)
         return 2
-    worst = bounded_worst_usd(model, int(fm.get("timeout_sec", 900)))
-    say(f"Plan: {len(todo)} runs ({', '.join(names)} x {a.n}), at most {a.concurrency} at a time, "
-        f"model {model} via {provider}.")
-    say(f"Caps: --max-runs {a.max_runs}; --max-usd {a.max_usd:.2f} with each run assumed to cost at most "
-        f"${ceiling:.2f} until Jetty reports its cost. An assumption, not a stop"
-        + (f" (bounded only by the {fm.get('timeout_sec', 900)} s timeout: about ${worst:,.0f} a run at most)"
-           if worst else "") + "; the provider's spend limit is the hard stop.")
+    timeout = int(fm.get("timeout_sec", 900))
+    worst = [w for w in (bounded_worst_usd(runtimes[n]["model"], timeout) for n in names) if w]
+    say(f"Plan: {len(todo)} runs ({', '.join(names)} x {a.n}), at most {a.concurrency} at a time.")
+    for n in names:
+        rt = runtimes[n]
+        say(f"  {n}: {rt['agent']}, model {rt['model']} via {rt['model_provider']}; assumed to cost at most "
+            f"${ceilings[n]:.2f} a run")
+    own = [n for n in names if "model" in (arms[n].get("init_params") or {})]
+    if own and (a.model or a.model_provider):
+        say(f"  ({', '.join(own)} keep the model set in {Path(a.arms_file).name}; --model and --provider apply "
+            "to the other arms)")
+    total = sum(ceilings[arm] for arm, _ in todo)
+    say(f"Caps: --max-runs {a.max_runs}; --max-usd {a.max_usd:.2f} with each run assumed to cost at most its arm's "
+        "ceiling until Jetty reports its cost. An assumption, not a stop"
+        + (f" (bounded only by the {timeout} s timeout: about ${max(worst):,.0f} a run at most)" if worst else "")
+        + "; the provider's spend limit is the hard stop.")
     if len(todo) > a.max_runs:
         say(f"Refusing: {len(todo)} runs planned, --max-runs is {a.max_runs}. Lower -n or raise --max-runs.",
             sys.stderr)
         return 2
-    if len(todo) * ceiling > a.max_usd + 1e-9:
-        say(f"Refusing: {len(todo)} runs x ${ceiling:.2f} (the assumed per-run ceiling) = "
-            f"${len(todo) * ceiling:.2f}, over --max-usd {a.max_usd:.2f}. Lower -n, raise --max-usd, or set "
-            "--usd-per-run.", sys.stderr)
+    if total > a.max_usd + 1e-9:
+        say(f"Refusing: {len(todo)} runs at the assumed per-run ceilings add up to ${total:.2f}, over --max-usd "
+            f"{a.max_usd:.2f}. Lower -n, raise --max-usd, or set --usd-per-run.", sys.stderr)
         return 2
     bad = [n for n in names if placeholders(arms[n])]
     need_image = [n for n in bad if "REPLACE_ME" in str((arms[n].get("init_params") or {}).get("image", ""))]
@@ -891,7 +1089,7 @@ def cmd_run(a, api: Api, send_sleep=time.sleep, now=time.time) -> int:
     out.mkdir(parents=True, exist_ok=True)
     runner = Runner(api, a, arms, out, sleep=send_sleep, now=now)
     runner.save_manifest({"zip_sha256": digest, "model": model, "model_provider": provider,
-                          "ceiling_usd": ceiling})
+                          "arm_runtime": runtimes, "ceiling_usd": ceilings})
     try:
         uploaded = api.call("upload", upload=(ZIP_NAME, blob))
     except ApiError as exc:
@@ -903,7 +1101,7 @@ def cmd_run(a, api: Api, send_sleep=time.sleep, now=time.time) -> int:
         return 1
     runner.save_manifest({"file_paths": paths})
     say(f"Results go to {out}")
-    code = runner.run(paths, ceiling, todo)
+    code = runner.run(paths, ceilings, todo)
     if code == 0:
         rel = os.path.relpath(HERE / "analyze.py")
         say(f"\nNext: python3 -I {rel if not rel.startswith('..') else HERE / 'analyze.py'} {out}")
@@ -928,17 +1126,24 @@ def cmd_fetch(a, api: Api) -> int:
             say(f"--adopt {spec}: needs ARM:INDEX=ID for a launch with no run id, and a plain run id", sys.stderr)
             return 2
         rec.update(trajectory_id=tid, status="running", adopted=True)
+    def wanted(rec) -> bool:
+        """A run not finished; with --refetch, also a completed run with no result files saved (one
+        fetched before the kit read Jetty's flat storage layout)."""
+        return bool(safe_id(rec.get("trajectory_id"))) and (
+            rec.get("status") not in TERMINAL
+            or (getattr(a, "refetch", False) and rec.get("status") == "completed" and not rec.get("files")))
+
     if api.dry_run:
         for rec in runner.records:
-            if safe_id(rec.get("trajectory_id")) and rec.get("status") not in TERMINAL:
+            if wanted(rec):
                 api.call("trajectory", workspace=a.workspace, task=a.task, trajectory_id=rec["trajectory_id"])
         api.call("trajectories", workspace=a.workspace, task=a.task)
         return 0
     for rec in runner.records:
-        if rec.get("trajectory_id") and rec.get("status") not in TERMINAL:
+        if wanted(rec):
             done = runner.poll(rec)
             say(f"  {rec['arm']} #{rec['index']}: {rec.get('status')}"
-                + (f", verdict {rec.get('verdict')}" if done else ""))
+                + (f", verdict {rec.get('verdict')}{finished_note(rec)}" if done else ""))
     unknown = [r for r in runner.records if r.get("status") in ("launch_unknown", "launching")]
     if unknown:
         known = {r.get("trajectory_id") for r in runner.records}
@@ -962,7 +1167,7 @@ def cmd_fetch(a, api: Api) -> int:
 
 
 TRIAL_FIELDS = ("active", "status", "runs_used", "runs_limit", "runs_remaining", "expires_at")
-_CLAUDE_ID = re.compile(r"(anthropic/)?claude-[a-z0-9][a-z0-9.-]*")
+_MODEL_ID = re.compile(r"((anthropic|openai)/)?(claude|gpt)-[a-z0-9][a-z0-9.-]*")
 
 
 def _get(api: Api, name: str, **parts):
@@ -987,7 +1192,9 @@ def _strings_in(node):
 def cmd_preflight(a, api: Api) -> int:
     """Read-only checks before spending a run: GETs only, a short summary, no secret values (only
     named fields are printed, and everything printed goes through scrub())."""
-    fm = frontmatter(RUNBOOK.read_text())
+    per_agent_task(a)
+    runbook = deployed_runbook(a)
+    fm = frontmatter(runbook)
     model = a.model or (PROVIDERS[a.provider]["model"] if a.provider else fm.get("model"))
     provider = a.model_provider or (PROVIDERS[a.provider]["model_provider"] if a.provider else fm.get("model_provider"))
     if api.dry_run:
@@ -1010,23 +1217,25 @@ def cmd_preflight(a, api: Api) -> int:
     if err:
         say(f"- model catalog: could not read it ({err})")
     else:
-        ids = sorted({s for s in _strings_in(catalog) if _CLAUDE_ID.fullmatch(s)})
+        ids = sorted({s for s in _strings_in(catalog) if _MODEL_ID.fullmatch(s)})
         want = {model, model_key(model), (model or "").split("/")[-1]}
         offered = sorted(set(ids) & want)
-        family = (model_key(model).split("-") + ["", ""])[1]
+        # the family word: haiku in claude-haiku-5-5, luna in gpt-5-6-luna
+        family = next((w for w in model_key(model).split("-") if w.isalpha() and w not in ("claude", "gpt")), "")
         near = [i for i in ids if family and family in i][:8]
         say(f"- model catalog: {model} " + ("is offered" if offered else "is NOT listed")
-            + (f"; Claude ids with '{family}': {', '.join(near)}" if near else ""))
+            + (f"; ids with '{family}': {', '.join(near)}" if near else ""))
     task, err = _get(api, "task_get", workspace=a.workspace, task=a.task)
     if err:
         say("- task: not deployed yet (run `deploy`)" if err.status == 404 else f"- task: could not read it ({err})")
     else:
         init = ((task.get("workflow") or {}).get("init_params") if isinstance(task, dict) else None) or \
             (task.get("init_params") if isinstance(task, dict) else None) or {}
-        same = isinstance(init.get("instruction"), str) and init["instruction"] == RUNBOOK.read_text()
+        same = isinstance(init.get("instruction"), str) and init["instruction"] == runbook
         keys = ("agent", "model", "model_provider", "snapshot", "runbook_evals_version")
         say("- task: " + ", ".join(f"{k}={init.get(k)}" for k in keys)
-            + f"; instruction matches RUNBOOK.md: {'yes' if same else 'no (run `deploy`)'}")
+            + f"; instruction matches RUNBOOK.md{' (--agent variant)' if runbook != RUNBOOK.read_text() else ''}: "
+            + ("yes" if same else "no (run `deploy`)"))
         schema, err = _get(api, "init_schema", workspace=a.workspace, task=a.task)
         if err:
             say(f"- init-params-schema: could not read it ({err})")
@@ -1034,8 +1243,10 @@ def cmd_preflight(a, api: Api) -> int:
             props = schema.get("properties") if isinstance(schema, dict) else None
             declared = sorted((props if isinstance(props, dict) else schema if isinstance(schema, dict) else {}).keys())
             say(f"- init-params-schema: {len(declared)} keys: {', '.join(declared[:30])}"
-                + "; image " + ("declared" if "image" in declared else "not declared")
-                + ", agent_env " + ("declared" if "agent_env" in declared else "not declared"))
+                + "; " + ", ".join(f"{k} " + ("declared" if k in declared else "not declared")
+                                   for k in ("agent", "model", "model_provider", "image", "agent_env"))
+                + " (a run's init_params merge over the task's whether declared or not, per the docs; only a "
+                  "routine's overrides must be declared keys)")
     return 0
 
 
@@ -1083,16 +1294,21 @@ def parser() -> argparse.ArgumentParser:
         s.add_argument("--task", default=DEFAULT_TASK, type=_plain_id, help=f"task name (default {DEFAULT_TASK})")
         s.add_argument("--dry-run", action="store_true", help="print the requests; send nothing, write nothing")
 
-    common(sub.add_parser("deploy", help="create or update the task from RUNBOOK.md"))
+    agent_help = ("deploy a separate task for one agent (the default task name gets -<agent>): RUNBOOK.md with "
+                  "that agent and its model in the frontmatter. Not needed when a run's agent override takes")
+    d = sub.add_parser("deploy", help="create or update the task from RUNBOOK.md")
+    common(d)
+    d.add_argument("--agent", choices=sorted(AGENT_DEFAULTS), help=agent_help)
     pf = sub.add_parser("preflight", help="read-only checks (GETs only): the trial, the model catalog, the task")
     common(pf)
+    pf.add_argument("--agent", choices=sorted(AGENT_DEFAULTS), help="check the --agent task deploy made")
     pf.add_argument("--provider", choices=sorted(PROVIDERS))
     pf.add_argument("--model")
     pf.add_argument("--model-provider")
     r = sub.add_parser("run", help="start N runs per arm, wait for them, save their results")
     common(r)
     r.add_argument("--plan", choices=sorted(PLANS),
-                   help="a ready plan (README): free-smoke, observe-smoke, free, free-baseline")
+                   help="a ready plan (README): free-smoke, observe-smoke, free, free-baseline, agents-smoke")
     r.add_argument("--image", help="the benchmark image for the arms that use one, e.g. "
                                    "ghcr.io/<owner>/prefixwise-jetty:0.13.0-1 (public, pinned)")
     r.add_argument("--arms", help=f"arms from arms.json, comma-separated (default {DEFAULTS['arms']})")
@@ -1108,14 +1324,17 @@ def parser() -> argparse.ArgumentParser:
     r.add_argument("--provider", choices=sorted(PROVIDERS),
                    help="openrouter: Jetty's gateway (trial keys on the free plan); anthropic: your own key. "
                         "Sets model_provider and a Haiku model; default: the runbook's frontmatter")
-    r.add_argument("--model", help="override the model for every run, e.g. anthropic/claude-sonnet-4.6")
-    r.add_argument("--model-provider", help="override model_provider for every run")
+    r.add_argument("--model", help="override the model for every arm that does not set its own (C and O do), "
+                                   "e.g. anthropic/claude-sonnet-4.6")
+    r.add_argument("--model-provider", help="override model_provider for every arm that does not set its own")
     r.add_argument("--poll-seconds", type=_not_negative, default=20)
     r.add_argument("--wait-minutes", type=_positive(float), default=45, help="stop waiting for a run after this long")
     r.add_argument("--out", help="results folder (default runs/<date>); an existing one without a benchmark is fine")
     f = sub.add_parser("fetch", help="collect the runs of a folder that finished since; find unanswered launches")
     f.add_argument("--run-dir", required=True)
     f.add_argument("--adopt", action="append", metavar="ARM:INDEX=ID", help="attach a run id to an unanswered launch")
+    f.add_argument("--refetch", action="store_true",
+                   help="also download again the results of completed runs that have no files saved")
     f.add_argument("--dry-run", action="store_true")
     c = sub.add_parser("cancel", help="ask Jetty to cancel the unfinished runs of a folder")
     c.add_argument("--run-dir", required=True)

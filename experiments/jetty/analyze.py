@@ -4,11 +4,18 @@
     python3 -I experiments/jetty/analyze.py experiments/jetty/runs/<date>
     python3 -I experiments/jetty/analyze.py <dir> --baseline A_observe --treatment B --write
 
-Every run in the folder's manifest is in the table, finished or not: per arm, how many finished,
-are still running, failed to finish (no verdict), or are missing (a launch with no answer, or
-results never downloaded). Then, over the finished runs: passed (the `tests-pass` check's own
-result, with Jetty's overall verdict beside it), the cache-read share of prompt tokens, cost per
-run, avoidable tokens and cost with the top causes, and cost per successful run.
+Every run in the folder's manifest is in the table, finished or not: per arm, the agent and model
+it ran, how many runs finished, are still running, failed to finish (no verdict), or are missing (a
+launch with no answer, or results never downloaded). Then, over the finished runs: passed (the
+`tests-pass` check's own result, with Jetty's overall verdict beside it), the cache-read share of
+prompt tokens (Prefixwise's, from the agent's log, and Jetty's, from its telemetry), cost per run,
+avoidable tokens and cost with the top causes, and cost per successful run. Last, per run,
+Prefixwise's cost beside Jetty's estimate and the difference.
+
+Agents. Prefixwise reads Claude Code's and Codex's logs. An arm whose agent it cannot read (opencode;
+`telemetry_only` in arms.json) has Jetty's telemetry only: hit rate and cost, no causes, and the
+table says so. A run where Jetty ran another agent than its arm asked for (an override that did not
+take) is left out, with the reason.
 
 Two comparisons, when the arms are there:
   the fixes        A_observe (the image and the proxy, fixes off) against B (the same, fixes on):
@@ -21,8 +28,10 @@ Two comparisons, when the arms are there:
 
 Where each run's Prefixwise numbers come from, best first:
   wrapper      files/prefixwise/summary.json written by the image's wrapper after the CLI exited
-  jetty-check  the PREFIXWISE_SUMMARY line the prefixwise-summary check printed (code_checks.json,
-               or the check entry in the trajectory), also after the agent exited
+  jetty-check  the last PREFIXWISE_SUMMARY line the prefixwise-summary check printed (its output in
+               code_checks.json, or its entry in the trajectory), also after the agent exited. Only
+               the check's output is read: the runbook, copied into the trajectory, and the check's
+               own command hold a fallback line that the check prints only if the collector fails
   agent-step   files/prefixwise/summary.json from the runbook's last step: the agent ran it, so
                the session's last few requests are missing (marked "partial")
 A finished run with none of them still counts for pass/fail; its cost falls back to Jetty's estimate.
@@ -38,14 +47,21 @@ from __future__ import annotations
 
 import argparse
 import json
+import re
 import sys
 from pathlib import Path
 
 SUMMARY_TAG = "PREFIXWISE_SUMMARY"
+SUMMARY_CHECK = "prefixwise-summary"
 FIX_CAUSES = ("tool_reserialize", "breakpoint_misplaced")  # what --optimize addresses (Prefixwise 0.13.0)
 TERMINAL = {"completed", "failed", "cancelled"}
 FAILED = {"failed", "cancelled", "launch_failed"}
 MISSING = {"launch_unknown", "launching"}
+READABLE_AGENTS = ("claude-code", "codex")  # whose logs Prefixwise 0.13.0 imports
+# A check's output, as Jetty keeps it (the trajectory's details.stdout_tail and message, seen on the first
+# live run; code_checks.json). Never a command or the runbook: both hold the check's fallback echo line.
+CHECK_OUTPUT_KEYS = ("stdout_tail", "stdout", "output", "message")
+NOT_OUTPUT_KEYS = {"command", "instruction", "script", "source"}
 
 
 def _read_json(path: Path):
@@ -56,9 +72,9 @@ def _read_json(path: Path):
 
 
 def summary_lines(text: str) -> list[dict]:
-    """Every `PREFIXWISE_SUMMARY {...}` line in a text."""
+    """Every `PREFIXWISE_SUMMARY {...}` line in a text, in order."""
     out = []
-    for line in text.splitlines():
+    for line in str(text).splitlines():
         at = line.find(SUMMARY_TAG + " ")
         if at < 0:
             continue
@@ -71,15 +87,17 @@ def summary_lines(text: str) -> list[dict]:
     return out
 
 
-def _strings(node):
+def _output_strings(node):
+    """Every string of a JSON value except under a key that holds a script or the runbook."""
     if isinstance(node, str):
         yield node
     elif isinstance(node, dict):
-        for v in node.values():
-            yield from _strings(v)
+        for k, v in node.items():
+            if k not in NOT_OUTPUT_KEYS:
+                yield from _output_strings(v)
     elif isinstance(node, list):
         for v in node:
-            yield from _strings(v)
+            yield from _output_strings(v)
 
 
 def _dicts(node):
@@ -92,18 +110,72 @@ def _dicts(node):
             yield from _dicts(v)
 
 
+def check_summary(doc) -> dict | None:
+    """The last summary line in the prefixwise-summary check's output; without that check's entry, the
+    last jetty-check line in any output string. (The same rule as run_benchmark.check_summary.)"""
+    for d in _dicts(doc):
+        if SUMMARY_CHECK not in (d.get("id"), d.get("check_id"), d.get("name")):
+            continue
+        details = d.get("details") if isinstance(d.get("details"), dict) else {}
+        for src in (details, d):
+            for key in CHECK_OUTPUT_KEYS:
+                found = summary_lines(src.get(key)) if isinstance(src.get(key), str) else []
+                if found:
+                    return found[-1]
+    found = [s for text in _output_strings(doc) for s in summary_lines(text) if s.get("writer") == "jetty-check"]
+    return found[-1] if found else None
+
+
 def _from_check(run_dir: Path) -> dict | None:
-    """The jetty-check summary line, from code_checks.json (Jetty keeps 16 KB of each check's output)
-    or from the check's entry in the trajectory (the last 2 KB)."""
+    """The check's summary line, from code_checks.json (Jetty keeps 16 KB of each check's output) or
+    from the check's entry in the trajectory (the last 2 KB)."""
     for name in ("files/code_checks.json", "trajectory.json"):
         doc = _read_json(run_dir / name)
-        if doc is None:
-            continue
-        found = [s for text in _strings(doc) for s in summary_lines(text) if s.get("writer") == "jetty-check"]
-        good = [s for s in found if s.get("prompt_tokens")]
-        if good or found:
-            return (good or found)[-1]
+        found = check_summary(doc) if doc is not None else None
+        if found:
+            return found
     return None
+
+
+def run_runtime(run_dir: Path | None, rec: dict) -> dict:
+    """The agent and model Jetty ran: run.json's runtime, else the trajectory's (attributes.runtime,
+    steps.run.outputs.runtime), for runs fetched before run.json kept it."""
+    if isinstance(rec.get("runtime"), dict) and rec["runtime"].get("agent"):
+        return rec["runtime"]
+    traj = _read_json(run_dir / "trajectory.json") if run_dir is not None else None
+    if not isinstance(traj, dict):
+        return {}
+    step = ((traj.get("steps") or {}).get("run") or {}) if isinstance(traj.get("steps"), dict) else {}
+    for src in ((step.get("outputs") or {}).get("runtime"), (traj.get("attributes") or {}).get("runtime")):
+        if isinstance(src, dict) and isinstance(src.get("agent"), str):
+            return {k: src.get(k) for k in ("agent", "model", "model_provider") if isinstance(src.get(k), str)}
+    return {}
+
+
+def arm_runtime(manifest: dict, arm: str) -> dict:
+    """What an arm asked Jetty for: the manifest's arm_runtime, else its init_params over the manifest's
+    model and the runbook's default agent (claude-code)."""
+    rt = (manifest.get("arm_runtime") or {}).get(arm)
+    if isinstance(rt, dict) and rt.get("agent"):
+        return rt
+    p = ((manifest.get("arm_config") or {}).get(arm) or {}).get("init_params") or {}
+    return {"agent": p.get("agent") or "claude-code", "model": p.get("model") or manifest.get("model"),
+            "model_provider": p.get("model_provider") or manifest.get("model_provider")}
+
+
+def telemetry_only(cfg: dict, agent: str | None) -> bool:
+    return bool(cfg.get("telemetry_only")) or (agent is not None and agent not in READABLE_AGENTS)
+
+
+def jetty_tokens(rec: dict) -> dict | None:
+    """Jetty's token counts for a run, when all three are there: prompt (not read from or written to
+    the cache: 18 beside 805,780 cache reads on the first live run, as Anthropic counts), cache reads,
+    cache writes."""
+    t = rec.get("telemetry") or {}
+    vals = {k: t.get(k) for k in ("input_tokens", "cache_read_tokens", "cache_write_tokens")}
+    if not all(isinstance(v, (int, float)) and not isinstance(v, bool) for v in vals.values()):
+        return None
+    return vals
 
 
 def tests_pass(run_dir: Path) -> str | None:
@@ -184,23 +256,35 @@ def load_runs(root: Path, trust_hosted: bool = False) -> list[dict]:
         status = rec.get("status") if d is not None else m.get("status")
         state = _state(status, d is not None, rec.get("step_success"))
         cfg = arm_config.get(key[0], {})
+        want = arm_runtime(manifest, key[0])
         run = {"arm": key[0], "index": key[1], "trajectory_id": rec.get("trajectory_id"), "status": status,
                "state": state, "verdict": rec.get("verdict") if state == "finished" else None, "tests_pass": None,
                "passed": False, "pw": None, "pw_source": None, "cost": None, "cost_source": None,
-               "jetty_cost": None, "evidence": None, "evidence_note": None, "report_errors": 0, "unpriced": []}
+               "jetty_cost": None, "jetty_tokens": None, "evidence": None, "evidence_note": None,
+               "report_errors": 0, "unpriced": [], "runtime": {}, "want": want, "check_error": None,
+               "telemetry_only": telemetry_only(cfg, want.get("agent"))}
         if state == "finished":
-            pw, source = prefixwise_numbers(d)
+            runtime = run_runtime(d, rec)
+            tonly = telemetry_only(cfg, runtime.get("agent") or want.get("agent"))
+            pw, source = (None, None) if tonly else prefixwise_numbers(d)
+            check = None if tonly else _from_check(d)
             tp = tests_pass(d)
             jetty_cost = (rec.get("telemetry") or {}).get("estimated_cost_usd")
             jetty_cost = jetty_cost if isinstance(jetty_cost, (int, float)) else None
             cost = (pw or {}).get("cost_usd")
             cost = cost if isinstance(cost, (int, float)) else None
             ev, note = proxy_evidence(d, pw, cfg, trust_hosted)
+            if runtime.get("agent") and want.get("agent") and runtime["agent"] != want["agent"]:
+                ev, note = False, (f"Jetty ran {runtime['agent']}, not {want['agent']} (the arm's agent override "
+                                   "did not take)")
             run.update(pw=pw, pw_source=source, tests_pass=tp, passed=tp == "pass", jetty_cost=jetty_cost,
+                       jetty_tokens=jetty_tokens(rec), runtime=runtime, telemetry_only=tonly,
                        cost=cost if cost is not None else jetty_cost,
                        cost_source="prefixwise" if cost is not None else ("jetty" if jetty_cost is not None else None),
                        evidence=ev, evidence_note=note, report_errors=(pw or {}).get("errors") or 0,
-                       unpriced=(pw or {}).get("unpriced_models") or [])
+                       unpriced=(pw or {}).get("unpriced_models") or [],
+                       check_error=(check.get("error") or check.get("first_error") or "no numbers")
+                       if check and not check.get("prompt_tokens") else None)
         runs.append(run)
     return runs
 
@@ -229,7 +313,25 @@ def arm_stats(runs: list[dict]) -> dict:
     fix = [p.get("fix_addressable") or {} for p in proxies]
     states = {s: sum(r["state"] == s for r in counted) for s in ("finished", "running", "failed to finish", "missing")}
     passed = sum(r["passed"] for r in done)
+    jt = [r["jetty_tokens"] for r in done if r["jetty_tokens"]]
+    j_read = sum(t["cache_read_tokens"] for t in jt)
+    j_all = sum(t["input_tokens"] + t["cache_read_tokens"] + t["cache_write_tokens"] for t in jt)
+    ran: dict[str, int] = {}  # what Jetty ran, over the finished runs (left-out ones included)
+    for r in runs:
+        if r["state"] == "finished" and r["runtime"].get("agent"):
+            label = f"{r['runtime'].get('agent')}, {r['runtime'].get('model')}"
+            ran[label] = ran.get(label, 0) + 1
     return {
+        "telemetry_only": any(r["telemetry_only"] for r in runs),
+        "agent": runs[0]["want"].get("agent") if runs else None,
+        "want": runs[0]["want"] if runs else {},
+        "ran": ran,
+        "jetty_cache_read_share": j_read / j_all if j_all else None,
+        "jetty_runs_with_tokens": len(jt),
+        "jetty_prompt_per_run": _mean([t["input_tokens"] for t in jt]),
+        "jetty_read_per_run": _mean([t["cache_read_tokens"] for t in jt]),
+        "jetty_write_per_run": _mean([t["cache_write_tokens"] for t in jt]),
+        "check_errors": [r for r in done if r["check_error"]],
         "runs": len(counted), "excluded": excluded, "states": states, "passed": passed,
         "verdict_pass": sum(r["verdict"] == "pass" for r in done),
         "no_tests_result": sum(r["tests_pass"] is None for r in done),
@@ -302,34 +404,70 @@ def render(root: Path, runs: list[dict], baseline: str | None, treatment: str | 
     def row(name, fn):
         lines.append(f"| {name} | " + " | ".join(fn(stats[a]) for a in order) + " |")
 
+    def no_causes(s) -> str:
+        return f"no cause analysis (Prefixwise can't read {s['agent'] or 'this agent'}'s logs)"
+
+    def pw_row(name, fn):
+        """A row only Prefixwise's import of the agent's log can fill."""
+        row(name, lambda s: no_causes(s) if s["telemetry_only"] else fn(s))
+
+    def agent_cell(s) -> str:
+        w = s["want"]
+        cell = f"{w.get('agent')}, {w.get('model') or 'the runbook default'} ({w.get('model_provider') or '?'})"
+        asked = f"{w.get('agent')}, {w.get('model')}"
+        other = [f"{x} in {n} run(s)" for x, n in sorted(s["ran"].items()) if x != asked]
+        return cell + (f"; but Jetty ran {'; '.join(other)}" if other else "")
+
+    row("agent, model (provider)", agent_cell)
+    row("measured by", lambda s: "Jetty's telemetry only" if s["telemetry_only"] else
+        "Prefixwise, from the agent's own log; Jetty's telemetry beside it")
     row("runs: finished / running / failed to finish / missing",
         lambda s: " / ".join(str(s["states"][k]) for k in ("finished", "running", "failed to finish", "missing")))
     row("passed (tests-pass) / finished", lambda s: f"{s['passed']} / {s['states']['finished']}"
         + (f" ({s['no_tests_result']} with no tests-pass result)" if s["no_tests_result"] else ""))
     row("Jetty's overall verdict pass / finished", lambda s: f"{s['verdict_pass']} / {s['states']['finished']}")
-    row("Prefixwise report from wrapper / check / agent step",
-        lambda s: f"{s['sources']['wrapper']} / {s['sources']['jetty-check']} / {s['sources']['agent-step']}"
-        + (f"; {len(s['report_errors'])} with errors" if s["report_errors"] else ""))
-    row("cache-read share of prompt tokens", lambda s: pct(s["cache_read_share"]))
-    row("prompt tokens per run", lambda s: num(s["prompt_tokens_per_run"]))
+    pw_row("Prefixwise report from wrapper / check / agent step",
+           lambda s: f"{s['sources']['wrapper']} / {s['sources']['jetty-check']} / {s['sources']['agent-step']}"
+           + (f"; {len(s['report_errors'])} with errors" if s["report_errors"] else ""))
+    pw_row("cache-read share of prompt tokens (Prefixwise)", lambda s: pct(s["cache_read_share"]))
+    row("cache-read share of prompt tokens (Jetty's telemetry)", lambda s: pct(s["jetty_cache_read_share"]))
+    pw_row("prompt tokens per run (Prefixwise)", lambda s: num(s["prompt_tokens_per_run"]))
+    row("Jetty's tokens per run: uncached prompt / cache read / cache write",
+        lambda s: (f"{num(s['jetty_prompt_per_run'])} / {num(s['jetty_read_per_run'])} / "
+                   f"{num(s['jetty_write_per_run'])}") if s["jetty_runs_with_tokens"] else "n/a")
     row("cost source: Prefixwise / Jetty's estimate",
         lambda s: f"{s['cost_sources']['prefixwise']} / {s['cost_sources']['jetty']}"
         + (" (mixed)" if s["cost_sources"]["prefixwise"] and s["cost_sources"]["jetty"] else ""))
-    row("cost per run at Anthropic list price, mean (min to max)",
+    row("cost per run at list price, mean (min to max)",
         lambda s: (f"{usd(s['cost_mean'])} ({usd(s['cost_min'])} to {usd(s['cost_max'])})"
                    + (" mixed sources" if s["cost_sources"]["prefixwise"] and s["cost_sources"]["jetty"] else ""))
         if s["cost_mean"] is not None else "n/a")
     row("Jetty's estimated cost per run", lambda s: usd(s["jetty_cost_mean"]))
-    row("avoidable tokens per run", lambda s: num(s["avoidable_tokens_mean"]))
-    row("avoidable cost per run", lambda s: usd(s["avoidable_cost_mean"]))
-    row("top avoidable causes (over all runs)",
-        lambda s: "; ".join(f"{c} {usd(v['cost'])} ({v['tokens']:,} tokens)" for c, v in s["causes"][:3]) or "none")
+    pw_row("avoidable tokens per run", lambda s: num(s["avoidable_tokens_mean"]))
+    pw_row("avoidable cost per run", lambda s: usd(s["avoidable_cost_mean"]))
+    pw_row("top avoidable causes (over all runs)",
+           lambda s: "; ".join(f"{c} {usd(v['cost'])} ({v['tokens']:,} tokens)" for c, v in s["causes"][:3]) or "none")
     row("cost per successful run (list price, not your bill)",
         lambda s: usd(s["cost_per_success"], lower_bound=s["unknown_cost"] > 0) if s["passed"] else "no run passed")
-    lines += ["", "Costs are at Anthropic's list price, not your bill: Prefixwise prices each request from its dated price table (a gateway's model ids through price aliases); what the trial, a gateway or your provider charges can differ. Jetty's own estimate has its own row.", ""]
+    lines += ["", "Costs are at the model vendor's list price (Anthropic's, OpenAI's), not your bill: Prefixwise prices each request from its dated price table (a gateway's model ids through price aliases); what the trial, a gateway or your provider charges can differ. Jetty's own estimate has its own row, and is the only cost for an arm measured by Jetty's telemetry only."]
+    lines += ["", "Jetty's cache-read share is cache reads over uncached prompt, cache-read and cache-write tokens "
+              "together, which assumes Jetty's prompt count leaves the cached tokens out (it did on the first "
+              "Claude Code run: 18 prompt tokens beside 805,780 cache reads). If an agent's telemetry counts "
+              "them inside the prompt instead, this share is too low."]
+    agents = {stats[a]["agent"] for a in order}
+    if len(agents) > 1:
+        lines += ["", f"The arms run different agents ({', '.join(sorted(str(x) for x in agents))}), with their own "
+                  "models, prompts and tools: read them side by side, not as the effect of caching alone."]
+    lines.append("")
     for a in order:
         s = stats[a]
         st = s["states"]
+        if s["telemetry_only"]:
+            lines.append(f"- {a}: {no_causes(s)}. Its hit rate and cost are Jetty's telemetry, which Jetty calls "
+                         f"best-effort for {s['agent']}: a run with no token counts has no share and only Jetty's "
+                         "cost estimate, if any.")
+        for r in s["check_errors"]:
+            lines.append(f"- {a} #{r['index']}: the prefixwise-summary check printed no numbers ({r['check_error']}).")
         if st["running"] or st["missing"]:
             lines.append(f"- {a}: {st['running']} run(s) not finished and {st['missing']} missing are counted as "
                          "not passed with no cost: run `run_benchmark.py fetch` to collect them.")
@@ -400,10 +538,46 @@ def render(root: Path, runs: list[dict], baseline: str | None, treatment: str | 
                   f"| cache-read share, A to {observe[0]} | {pct(a0['cache_read_share'])} to "
                   f"{pct(o['cache_read_share'])} |", "",
                   "This also includes the image (A runs on the default snapshot); an A_image arm separates the two."]
-    data = {"arms": {a: {k: v for k, v in s.items() if k not in ("excluded", "report_errors")}
+    per_run = cost_per_run(runs, order)
+    lines += ["", "## Prefixwise's cost against Jetty's estimate, per run", "",
+              "| run | agent | Prefixwise | Jetty's estimate | difference (Prefixwise minus Jetty) |",
+              "|---|---|---|---|---|"]
+    def fine(x) -> str:  # 8 places, as Jetty reports it: the two estimates can agree to the cent and not beyond
+        return "n/a" if x is None else f"${x:,.8f}"
+
+    for p in per_run:
+        diff = (f"{'+' if p['difference'] >= 0 else '-'}{fine(abs(p['difference']))}"
+                + (f" ({p['difference'] / p['jetty']:+.2%})" if p["jetty"] else "")) if p["difference"] is not None \
+            else "n/a"
+        lines.append(f"| {p['arm']} #{p['index']} ({p['trajectory_id']}) | {p['agent'] or '?'} | "
+                     f"{fine(p['prefixwise']) if p['prefixwise'] is not None else p['why_none']} | "
+                     f"{fine(p['jetty'])} | {diff}{'' if p['counted'] else ' (left out above)'} |")
+    if not per_run:
+        lines.append("| no finished run | | | | |")
+    lines += ["", "Both are estimates at list price from token counts: Prefixwise's from the agent's log and its "
+              "dated price table, Jetty's from its own telemetry. A difference says they counted or priced the "
+              "tokens differently, not which one is your bill."]
+    data = {"arms": {a: {k: v for k, v in s.items() if k not in ("excluded", "report_errors", "check_errors")}
                      for a, s in stats.items()},
-            "comparison": comparison, "proxy": proxy_cmp}
-    return "\n".join(lines) + "\n", data
+            "comparison": comparison, "proxy": proxy_cmp, "cost_per_run": per_run}
+    return re.sub(r"\n{3,}", "\n\n", "\n".join(lines)) + "\n", data
+
+
+def cost_per_run(runs: list[dict], order: list[str]) -> list[dict]:
+    """Each finished run: Prefixwise's cost, Jetty's estimate, and Prefixwise's minus Jetty's."""
+    out = []
+    for r in sorted((r for r in runs if r["state"] == "finished"),
+                    key=lambda r: (order.index(r["arm"]) if r["arm"] in order else len(order), r["index"] or 0)):
+        pw = (r["pw"] or {}).get("cost_usd")
+        pw = pw if isinstance(pw, (int, float)) else None
+        agent = r["runtime"].get("agent") or r["want"].get("agent")
+        why = (f"n/a: no cause analysis (Prefixwise can't read {agent}'s logs)" if r["telemetry_only"] else
+               "n/a: no Prefixwise report" if not r["pw"] else "n/a: unpriced")
+        out.append({"arm": r["arm"], "index": r["index"], "trajectory_id": r["trajectory_id"], "agent": agent,
+                    "prefixwise": pw, "jetty": r["jetty_cost"], "why_none": why if pw is None else None,
+                    "difference": pw - r["jetty_cost"] if pw is not None and r["jetty_cost"] is not None else None,
+                    "counted": r["evidence"] is not False})
+    return out
 
 
 def main(argv: list[str] | None = None) -> int:

@@ -196,9 +196,10 @@ characters replaced by `-` (`every-test-passes-on-the-code-in-results-project`).
 
 ## Step 10: Prefixwise report (the last thing you do)
 
-Run this one command, exactly as written, and then stop. It reads Claude Code's own session logs in
+Run this one command, exactly as written, and then stop. It reads the agent's own session logs in
 this sandbox and writes a prompt-cache report to `{{results_dir}}/prefixwise/`. It changes nothing
-else. Do not edit what it writes, and do not report on it in `validation_report.json`.
+else. If it reports that it found no logs, that is expected for some agents: stop anyway. Do not
+edit what it writes, and do not report on it in `validation_report.json`.
 
 ```bash
 python3 -I "$(find {{assets_dir}} "${TMPDIR:-/tmp}/bench-assets" -name pw_collect.py -type f 2>/dev/null | head -n 1)" --out {{results_dir}}/prefixwise --writer agent-step
