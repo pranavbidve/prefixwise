@@ -3,8 +3,8 @@ version: "1.0.0"
 evaluation: programmatic
 strict_evaluation: false
 agent: claude-code
-model: claude-haiku-5-5
-model_provider: anthropic
+model: anthropic/claude-haiku-5.5
+model_provider: openrouter
 snapshot: python312-uv
 timeout_sec: 900
 primary_outputs:
@@ -158,7 +158,7 @@ test -s {{results_dir}}/fixes.md && test -s {{results_dir}}/summary.md
 
 ```bash
 P="$(find {{assets_dir}} "${TMPDIR:-/tmp}/check-assets" /opt/prefixwise -name pw_collect.py -type f 2>/dev/null | head -n 1 || true)"
-python3 -I "$P" --summary-only --writer jetty-check || echo "PREFIXWISE_SUMMARY {\"error\":\"collector did not run\"}"
+timeout 200 python3 -I "$P" --summary-only --writer jetty-check --deadline 150 || echo "PREFIXWISE_SUMMARY {\"error\":\"collector did not finish\"}"
 ```
 
 ---

@@ -1,10 +1,11 @@
 # Prefixwise on Jetty: real Claude Code runs, with and without the fixes
 
-**Status: not yet run.** Nothing in this folder has been run against Jetty. The kit is tested
-offline (`tests/test_jetty_benchmark.py`): the task, the checks, the wrapper, the report collector
-on a synthetic Claude Code log, the runner against a fake Jetty, and the analysis on fixture
-results. Every Jetty detail below comes from Jetty's docs (pages under `https://jetty.io/docs/`,
-read 2026-12-01) and says which page; what the docs do not say is marked **to confirm with Jetty**.
+**Status: not yet run.** Nothing in this folder has been run against Jetty, and the image has not
+been built. The kit is tested offline (`tests/test_jetty_benchmark.py`): the task, the checks, the
+wrapper, the report collector on a synthetic Claude Code log, the runner against a fake Jetty and
+local HTTP servers, and the analysis on fixture results. Every Jetty detail below comes from
+Jetty's docs (pages under `https://jetty.io/docs/`, read 2026-12-01) and says which page; what the
+docs do not say is marked **to confirm with Jetty**.
 
 ## What it measures, and why
 
@@ -13,26 +14,31 @@ Prefixwise predicts. This kit asks the same question of a real agent doing real 
 fixing failing tests in a small Python project, many times, on [Jetty](https://jetty.io), which runs
 each attempt in a fresh sandbox and grades it.
 
-Two arms run the same task with the same runbook:
+The arms run the same task with the same runbook (`arms.json`):
 
-- **Arm A, baseline.** Claude Code as Jetty runs it. After the work, Prefixwise reads Claude Code's
-  own session logs in the sandbox (`prefixwise import claude-code`) and writes
+- **A, baseline.** Claude Code as Jetty runs it, on the default snapshot. After the work, Prefixwise
+  reads Claude Code's own session logs in the sandbox (`prefixwise import claude-code`) and writes
   `prefixwise report --json` and `prefixwise report --share` to `/app/results/prefixwise/`, which
   Jetty keeps with the run. No proxy.
-- **Arm B, fixes on.** The same task, with Claude Code's traffic going through
-  `prefixwise run --optimize`, so `canonical_tools` and `auto_breakpoints` apply live.
+- **A_observe, fixes off.** The benchmark image, Claude Code's traffic through `prefixwise run` with
+  no fixes. Its proxy ledger sees whole requests, so it can name the causes the fixes address
+  (`tool_reserialize`, `breakpoint_misplaced`), which the log import cannot (the log holds usage, not
+  the prompt). That is E4's prediction, and the baseline for B.
+- **B, fixes on.** The same image and proxy with `prefixwise run --optimize`, so `canonical_tools`
+  and `auto_breakpoints` apply live. Against A_observe only the fixes differ.
 
-For each arm, over N runs: the cache-read share of prompt tokens, the cost, the avoidable tokens and
-cost with the top causes, Jetty's pass/fail verdict, and **cost per successful run**. Then, as E4
-does, the predicted saving (arm A's avoidable cost) against the realised one (A's cost minus B's).
+Per arm, over N runs: the cache-read share of prompt tokens, the cost, the avoidable tokens and cost
+with the top causes, whether the tests passed (and Jetty's overall verdict beside it), and **cost per
+successful run**. Then, as E4 does, the predicted saving (what A_observe's fixes-off ledger puts on
+the causes the fixes address) against the realised one (A_observe's cost minus B's). A against
+A_observe is shown separately: what the image and the proxy cost on their own.
 
 What to expect, before anyone runs it: Claude Code sets its own `cache_control` markers, and
 `auto_breakpoints` never touches a request that has markers (`src/prefixwise/fixes.py`), so on
 Claude Code that fix should do nothing. `canonical_tools` changes something only if Claude Code's tool
-list changes order between requests. So arm B may well cost the same as arm A. That would be a real
-result: it says Claude Code on Jetty has little for these two fixes to save, and it is worth knowing
-before anyone claims otherwise. Arm A's avoidable cost, and its top causes, say what else could be
-saved and by whom.
+list changes order between requests. So B may well cost what A_observe costs, and the prediction may
+be zero. That would be a real result: Claude Code on Jetty has little for these two fixes to save.
+Arm A's avoidable cost, and its top causes, say what else could be saved and by whom.
 
 ## Is arm B possible on Jetty?
 
@@ -45,7 +51,8 @@ What the docs say:
   "Runs `claude -p` with a fixed tool allowlist", and "Versions are pinned and bumped deliberately"
   ([runtime-configuration/claude-code](https://jetty.io/docs/ai-workloads/runtime-configuration/claude-code)).
 - `agent_env` is a run parameter for "Non-secret knobs of the agent CLI", applied last, overriding
-  the provider's own variables ([secrets-and-environment-variables](https://jetty.io/docs/ai-workloads/secrets-and-environment-variables)).
+  the provider's own variables, and saved with the run's parameters
+  ([secrets-and-environment-variables](https://jetty.io/docs/ai-workloads/secrets-and-environment-variables)).
 - Sandboxes have outbound network access with no allow-list (sandboxes).
 - "Bring your own agent" ([integrations/bring-your-own-agent](https://jetty.io/docs/integrations/bring-your-own-agent))
   is the Jetty plugin, skills and MCP server for driving Jetty *from* your agent. It does not run a
@@ -53,30 +60,88 @@ What the docs say:
 
 So arm B has two routes. Neither is verified.
 
-**Route 1 (the default arm `B`): a custom image whose `claude` is a wrapper.** `image/Dockerfile`
-follows Jetty's documented example and adds Prefixwise 0.13.0 and `image/claude-wrapper.sh`,
+**Route 1 (arms `A_observe` and `B`): a custom image whose `claude` is a wrapper.** `image/Dockerfile`
+follows Jetty's documented example and adds Prefixwise 0.13.0, pytest and `image/claude-wrapper.sh`,
 installed as `/opt/prefixwise/bin/claude`, first on `PATH`. For a session (`-p`) the wrapper finds
-the real CLI further down `PATH`, runs it under `prefixwise run --optimize` (when
-`agent_env` sets `PREFIXWISE_MODE=optimize`), and after it exits runs the Prefixwise import itself.
-A reinstall of the pinned CLI goes to npm's bin, later on `PATH`, so it does not replace the wrapper.
-What the docs do not say, and decides whether this works: whether Jetty starts the agent as `claude`
-through the image's `PATH`, or by an absolute path, or with a `PATH` of its own. The wrapper leaves
-evidence either way (`prefixwise/wrapper.json`, and the proxy's own report), and `analyze.py` counts
-a B run as "fixes on" only when both show the requests went through the proxy.
+the real CLI further down `PATH`, runs it under `prefixwise run` (`agent_env` sets
+`PREFIXWISE_MODE` to `observe` or `optimize`), and after it exits runs the Prefixwise import itself.
+If Jetty's reinstall of the pinned CLI goes to npm's bin, it lands after the wrapper on `PATH` and
+does not replace it; how and where Jetty reinstalls is **to confirm with Jetty**, as is the question
+that decides whether this route works at all: whether Jetty starts the agent as `claude` through the
+image's `PATH`, or by an absolute path, or with a `PATH` of its own. The wrapper leaves evidence
+either way (`prefixwise/wrapper.json`, and the proxy's own report), and `analyze.py` counts an
+A_observe or B run only when the wrapper ran in that arm's mode and the proxy saw at least half the
+requests the log shows. The wrapper never stops the agent: if Prefixwise is missing, or
+`prefixwise run` exits without starting the CLI, the CLI runs plainly and `wrapper.json` says so.
 
 **Route 2 (arm `B_hosted`): your own hosted proxy, chosen with `agent_env`.** Run
-`prefixwise serve --optimize --upstream https://api.anthropic.com` on a public HTTPS address you
-control, and send `agent_env: {"ANTHROPIC_BASE_URL": "https://your-proxy"}` with the run. Everything
-it relies on is documented (agent_env overrides, outbound network), and Jetty's own
+`prefixwise serve --optimize --upstream <the provider>` on a public HTTPS address you control, and
+send `agent_env: {"ANTHROPIC_BASE_URL": "https://your-proxy"}` with the run. What it relies on is
+documented (agent_env overrides the provider's variables, outbound network), and Jetty's own
 `model_provider: vllm` is documented as any endpoint "that speaks the Anthropic Messages API"
-(claude-code page), a second way to point at it. The costs: you host and secure a proxy (beyond
-localhost, set `PREFIXWISE_AUTH_TOKEN`; clients must then send `X-Prefixwise-Token`, which Claude Code
-can add from `ANTHROPIC_CUSTOM_HEADERS` declared as a runbook secret, never in `agent_env`, which Jetty
-records), the model key passes through your server, and the proxy's ledger is on your server, not in
-the run. The per-run numbers still come from the in-sandbox import, as for every arm.
+(claude-code page), a second way to point at it. The costs: you host and secure the proxy (beyond
+localhost it needs `PREFIXWISE_AUTH_TOKEN`, and clients then send `X-Prefixwise-Token`). The
+claude-code page lists `ANTHROPIC_CUSTOM_HEADERS` as an `agent_env` knob, but `agent_env` is recorded
+with the run, so a token must not go there; it would have to be a runbook `secrets:` entry, which
+changes the runbook text for that arm, so its instruction would no longer match the other arms'. The
+model key passes through your server, and the proxy's ledger is on your server: nothing in the run
+shows the requests went through it, so `analyze.py` leaves B_hosted runs out unless you pass
+`--trust-hosted`, and then marks them unverified.
 
-The fallback, in all cases: arm A works with nothing but the default snapshot, and the runbook,
-the checks and `analyze.py` treat a B run whose fixes did not apply as exactly that.
+The fallback, in all cases: arm A works with nothing but the default snapshot.
+
+## The free plan (Jetty's "Scoop")
+
+The free plan allows 12 runs a month, with no card ([pricing](https://jetty.io/pricing)). It
+probably cannot use your own provider key (the pricing page: own keys "on every paid plan"; **to
+confirm**). What the docs say about running without one
+([runtime-configuration](https://jetty.io/docs/ai-workloads/runtime-configuration)): "Jetty uses an
+OpenRouter compatible gateway by default"; the default provider is `openrouter`, with model ids
+vendor-namespaced (`anthropic/claude-sonnet-5`); "Opus-class models are blocked on the free trial";
+"Anything else in the OpenRouter model directory works too, with `model_provider: openrouter`". Trial
+keys come from Jetty's own secret manager for a workspace with an active trial
+(secrets-and-environment-variables), and are applied with no flag (machine-instructions).
+
+So the kit's default is the free plan's: **`model_provider: openrouter`, `model:
+anthropic/claude-haiku-5.5`** (in `RUNBOOK.md`'s frontmatter, and `--provider openrouter`). The
+Haiku 5.5 slug is the one the Jetty skill's model list gives for OpenRouter; the docs' own table names
+`anthropic/claude-sonnet-5` and `anthropic/claude-sonnet-4.6`, so whether the trial serves Haiku 5.5
+is **to confirm** on the first run (if not: `--model anthropic/claude-sonnet-4.6`). With your own
+Anthropic key instead: `--provider anthropic` (`claude-haiku-5-5`).
+
+**The plan for 12 runs** (`run_benchmark.py --plan ...`):
+
+1. `--plan free-smoke`: **1 run of A_observe.** It answers the questions everything else depends on:
+   did Jetty pull the image and start the wrapper (`wrapper.json`), did the proxy see the requests,
+   where were Claude Code's logs, which telemetry fields and storage paths Jetty uses, which model id
+   the gateway returns, and whether it is priced.
+2. If the smoke run shows the wrapper and the proxy worked: `--plan free`: **5 A_observe + 5 B**
+   (10 runs; 11 with the smoke run, one spare). This is the comparison that isolates the fixes (same
+   image, same proxy, same gateway) and carries E4's prediction. It does not measure A against
+   A_observe (the proxy's own cost); that needs runs the free plan does not have.
+3. If the wrapper did not run (Jetty bypassed it), B and A_observe are not possible by route 1, and
+   no plan on this route can measure the fixes. `--plan free-baseline`: **5 runs of A** give
+   Prefixwise's report on Claude Code as Jetty runs it (cache-read share, avoidable cost and causes,
+   cost per successful run), and keep 6 runs for after Jetty answers the questions below.
+
+**Does Prefixwise price traffic through an OpenRouter-compatible gateway correctly?** In part:
+
+- **Model names.** The gateway's model id is dotted (`anthropic/claude-haiku-5.5`). Prefixwise 0.13.0's
+  table has `claude-haiku-5-5` and does not match the dotted form, so on its own it would leave every
+  request unpriced (tested). `pw_collect.py` and the wrapper therefore run Prefixwise with a price file
+  of aliases (`price-aliases.json`: each dotted id gets its dashed row, unchanged), and requests are
+  priced at Anthropic's list price. Which id the gateway writes into the response, and so into Claude
+  Code's log, is **to confirm**; both spellings are covered.
+- **Usage fields.** Prefixwise reads Anthropic's usage fields from Claude Code's log (cache reads,
+  cache writes, and the 5-minute and 1-hour split). Whether the gateway passes all of them through is
+  **to confirm**. If it does not report the write split, every write is priced as a 5-minute
+  write (tested), which understates 1-hour writes (1.6 times the price on Haiku 5.5); if it reports no
+  cache fields at all, the cache-read share reads as zero and the misses cannot be explained.
+- **What is not modelled.** The gateway's own fees or credits, and its routing (OpenRouter can send a
+  Claude model to Anthropic, Bedrock or Vertex, whose caches are separate; a miss caused by a route
+  change shows as unexplained). On the trial, Jetty pays: the dollar figures are what the same tokens
+  would cost at Anthropic's list price, not what you are billed.
+- Jetty's own estimated cost is kept beside Prefixwise's in every run's record and in the table.
 
 ## The kit
 
@@ -84,10 +149,10 @@ the checks and `analyze.py` treat a B run whose fixes did not apply as exactly t
 |---|---|
 | `RUNBOOK.md` | The task, in Jetty's runbook format: frontmatter, steps, code checks, checklist, report. One runbook for every arm, so the instruction is byte-identical; arms differ only in `init_params` |
 | `task/ledgerlite/` | The project the agent fixes: a tiny personal-ledger library (5 modules, 23 tests, 14 failing as shipped, 8 bugs in 5 files). Original code, standard library only |
-| `image/Dockerfile` | The sandbox image for arms B, A_image and A_observe |
+| `image/Dockerfile` | The sandbox image for arms A_observe, B and A_image |
 | `image/claude-wrapper.sh` | The `claude` wrapper in the image |
 | `image/pw_collect.py` | Finds Prefixwise and Claude Code's logs, imports, writes the reports; never fails its caller |
-| `arms.json` | Each arm's `init_params` |
+| `arms.json` | Each arm's `init_params`, and its role |
 | `run_benchmark.py` | Deploys the task, starts N runs per arm, polls, downloads results. Standard library only |
 | `analyze.py` | Turns a results folder into the comparison table |
 
@@ -102,14 +167,21 @@ How the Prefixwise report gets written, so no number depends on the agent rememb
    [code-checks](https://jetty.io/docs/ai-workloads/agent-evaluations/code-checks)). Results are
    collected *before* checks run (sandboxes, "The life of a sandbox"), so a file it wrote would be
    lost; instead it prints one `PREFIXWISE_SUMMARY {...}` line, which Jetty keeps in
-   `code_checks.json` (up to 16 KB of output per check). It always exits 0, so it never changes the
-   verdict.
+   `code_checks.json` (up to 16 KB of output per check). A check that times out is an `error`, which
+   fails the verdict, so this one is bounded twice: the collector stops itself after 150 seconds and
+   the command is wrapped in `timeout 200`, both inside the 300-second check timeout, and it exits 0
+   either way. On the snapshot (arm A) it has to fetch Prefixwise with `uvx` or `pip`; without network
+   in the check (**to confirm**) it prints the reason instead of numbers.
 
-`analyze.py` takes the wrapper's report first, then the check's line, then the agent's own.
+`analyze.py` takes the wrapper's report first, then the check's line, then the agent's own, and flags
+a report that recorded errors.
 
-The pass/fail verdict is Jetty's `tests-pass` check: it copies the agent's `ledgerlite/` next to the
+**Passed** is the `tests-pass` check's own result: it copies the agent's `ledgerlite/` next to the
 **original** tests from the attachment (Jetty restores attachments from its own copy before checks)
-and runs `pytest` when the image has it, else `unittest`. Editing a test changes nothing.
+and runs `pytest` when the image has it, else `unittest`. Editing a test changes nothing. It is not a
+security boundary: Jetty's checks run in the sandbox the agent had (code-checks), so an agent could
+still tamper with the environment. Jetty's overall verdict is shown beside it: it also fails on any
+other failed check or checklist item, which is not what this benchmark compares.
 
 Where Claude Code keeps its logs in the sandbox: Prefixwise's importer reads
 `~/.claude/projects/<project>/<session>.jsonl` by default (`src/prefixwise/importers.py`). Jetty keeps
@@ -121,19 +193,17 @@ and output paths are tested on a synthetic log in the importer's own test format
 
 ## Setup
 
-1. **A Jetty workspace** (sign up at jetty.io). The free plan allows 12 runs a month
-   ([pricing](https://jetty.io/pricing)); the default plan below uses 10.
-2. **A model key in Jetty's "Bring Your Own Key"** (Settings → Bring Your Own Key): `ANTHROPIC_API_KEY`
-   for `model_provider: anthropic` ([runtime-configuration](https://jetty.io/docs/ai-workloads/runtime-configuration)).
-   Use a key made for this, in an Anthropic workspace with a spend limit: that limit is the only hard
-   stop on model spend that does not depend on this kit. The pricing page says own keys work "on every
-   paid plan"; whether a free workspace can use one is **to confirm with Jetty**.
-3. **A Jetty API token** in your local environment (Settings → API keys), never in a file in the repo:
-   `export JETTY_API_TOKEN=...` (read it in without echoing, e.g. `read -rs JETTY_API_TOKEN && export JETTY_API_TOKEN`).
-   The scripts read it from that variable only and never print or write it.
-4. **For arm B (route 1)**: build and push the image somewhere Jetty can pull without logging in
-   (Jetty takes no registry login: sandboxes), then put its name in `arms.json` in place of
-   `REPLACE_ME`:
+1. **A Jetty workspace** (sign up at jetty.io). On the free plan, the trial's keys serve the runs
+   (above). With a paid plan and your own key: put `ANTHROPIC_API_KEY` in Settings → Bring Your Own
+   Key, use `--provider anthropic`, and make it a key in an Anthropic workspace with a spend limit:
+   that limit is the only hard stop on model spend.
+2. **A Jetty API token** in your local environment (Settings → API keys), never in a file in the repo:
+   `read -rs JETTY_API_TOKEN && export JETTY_API_TOKEN`. The scripts read it from that variable only,
+   never print or write it, and send it only to Jetty's API host: a redirect to another host (a
+   presigned download, say) goes without it.
+3. **For the image arms** (A_observe, B, A_image): build and push the image somewhere Jetty can pull
+   without logging in (Jetty takes no registry login: sandboxes), then put its name in `arms.json` in
+   place of `REPLACE_ME`. Whether a free workspace may use a custom image is **to confirm**.
    ```bash
    docker build -t ghcr.io/<you>/prefixwise-jetty:0.13.0-1 experiments/jetty/image
    docker push ghcr.io/<you>/prefixwise-jetty:0.13.0-1
@@ -146,32 +216,31 @@ and output paths are tested on a synthetic log in the importer's own test format
 ```bash
 # 1. See every request first. Sends nothing, needs no token, writes nothing.
 python3 -I experiments/jetty/run_benchmark.py deploy --workspace <ws> --dry-run
-python3 -I experiments/jetty/run_benchmark.py run --workspace <ws> --arms A,B -n 5 --dry-run
+python3 -I experiments/jetty/run_benchmark.py run --workspace <ws> --plan free --dry-run
 
 # 2. Create the task from RUNBOOK.md (once, and after any change to it).
 python3 -I experiments/jetty/run_benchmark.py deploy --workspace <ws>
 
-# 3. One run of arm A, alone, to check the plumbing: then read its files and settle the
-#    "to confirm" fields (telemetry names, where the logs were, whether code_checks.json came back).
-python3 -I experiments/jetty/run_benchmark.py run --workspace <ws> --arms A -n 1
+# 3. The smoke run, then read its files and settle the "to confirm" items.
+python3 -I experiments/jetty/run_benchmark.py run --workspace <ws> --plan free-smoke
 
-# 4. The benchmark: 5 runs per arm, interleaved A, B, A, B, ..., two at a time.
-python3 -I experiments/jetty/run_benchmark.py run --workspace <ws> --arms A,B -n 5
+# 4. The benchmark: 5 A_observe + 5 B, interleaved, two at a time (or --plan free-baseline).
+python3 -I experiments/jetty/run_benchmark.py run --workspace <ws> --plan free
 
 # 5. The table.
 python3 -I experiments/jetty/analyze.py experiments/jetty/runs/<date> --write
 ```
 
-Results go to `experiments/jetty/runs/<date>/`: `manifest.json` (the plan, every run's id and
-status), and per run `<arm>/<n>-<id>/` with `run.json` (status, verdict, Jetty's telemetry and the
-field each value was read from), `trajectory.json`, and `files/` (`validation_report.json`,
-`code_checks.json`, `fixes.md`, `summary.md`, `prefixwise/*`).
-
-Other arms in `arms.json`, for a cleaner comparison once route 1 works: `A_image` (the image with the
-wrapper off: B minus the proxy, so the image itself is not a second difference) and `A_observe` (the
-proxy with no fixes: its ledger sees full requests, so it can name `tool_reserialize` and
-`breakpoint_misplaced`, which the log import cannot, and gives E4's own prediction).
-For example `--arms A_image,B` or `--arms A_observe,B`, then `analyze.py --baseline A_image`.
+Any plan's values can be overridden: `--arms A,A_observe,B -n 4 --max-runs 12`, `--provider`,
+`--model`. Results go to `experiments/jetty/runs/<date>/` (ignored by git): `manifest.json` (the plan,
+every run's id and status), and per run `<arm>/<n>-<id>/` with `run.json` (status, verdict, Jetty's
+telemetry and the field each value was read from, the result paths Jetty listed), `trajectory.json`,
+and `files/` (`validation_report.json`, `code_checks.json`, `fixes.md`, `summary.md`,
+`prefixwise/*`). Which files are downloaded is read from each path's own layout (what follows its
+`results` segment, else the run's id), never from the workspace or task name; the storage layout is
+**to confirm**, and the paths are kept in `run.json` either way. Run ids and paths from Jetty are
+checked before they name a folder: anything that is not a plain id, or would leave the run's folder,
+is skipped with a warning.
 
 ## Cost, caps, and how to stop
 
@@ -180,24 +249,32 @@ prompt starts near 18k tokens (system prompt and tools; **to confirm** on the fi
 to about 40k, so about 560k prompt tokens a run, about 88% read from cache, 65k written, and 8k
 output tokens. At the list prices in Prefixwise's price table:
 
-| Model | Typical run | Ten runs | Ceiling per run (no caching at all: 2M prompt + 100k output tokens) |
-|---|---|---|---|
-| `claude-haiku-5-5` (the runbook's default) | about $0.02 | about $0.20 | $0.25 |
-| `claude-sonnet-5` (`--model claude-sonnet-5`) | about $0.35 to $0.45 | about $4 | $5.00 |
+| Model | Typical run | Ten runs | Assumed ceiling per run | Bounded only by the 15-minute timeout |
+|---|---|---|---|---|
+| Haiku 5.5 (the default) | about $0.02 | about $0.20 | $2.25 | about $84 |
+| Sonnet 5 | about $0.35 to $0.45 | about $4 | $9.00 | about $336 |
 
-Jetty itself: the free plan's 12 runs a month cover the default 10; the paid plan is $599 a month
-with unlimited runs (pricing page). Model usage on your own key is billed by the provider.
+The assumed ceiling is 2M prompt tokens and 100k output tokens, all at the model's highest rate in
+`src/prefixwise/prices.json` (read from it: Haiku 5.5's long-prompt 1-hour write, $1.00 a million, and
+long-prompt output, $2.50). The last column is what the timeout alone allows if a request went out
+every 3 seconds at 200k prompt tokens and 32k output (assumptions, not Jetty or Claude Code limits).
+On the free plan the trial pays; Jetty's paid plan is $599 a month with unlimited runs (pricing).
 
-**Caps.** `--max-runs` (default 10) and `--max-usd` (default 3) are hard: `run` refuses, before
-sending anything, a plan whose runs times the per-run ceiling exceeds `--max-usd`, and while it runs
-it starts a run only if Jetty's reported cost so far, plus the ceiling for each run still going and
-for the next one, stays within `--max-usd`. The ceiling is a worst case for the model
-(`--usd-per-run` sets your own; an unknown model needs one). For Sonnet 5, ten runs need
-`--max-usd 50`, or a lower `--usd-per-run` you are willing to trust. Each run is also stopped by Jetty
-at the runbook's `timeout_sec: 900` (15 minutes).
+**Caps, and what they do not bound.** `--max-runs` (default 10) bounds the runs started, failed and
+unanswered launches included. `--max-usd` (default 25) bounds what the script commits to: `run`
+refuses, before sending anything, a plan whose runs times the assumed ceiling is over it, and while it
+runs it starts a run only if Jetty's reported cost for finished runs, plus the ceiling for each run not
+finished and for the next one, stays under it. Neither stops a run in progress, and one run can cost
+more than the ceiling. The hard stops are outside this kit: the provider key's spend limit (or, on the
+free plan, the trial's), the runbook's `timeout_sec: 900`, and Jetty's monthly run quota.
 
 **How to stop.**
 - Ctrl-C: no new runs start. Runs already started keep going on Jetty; `fetch` collects them later.
+- A launch whose answer was lost (a network error, a server error) may still have started. The
+  script records it before sending, holds it at the ceiling, never relaunches it, and stops starting
+  new runs. `fetch --run-dir <folder>` then lists the task's runs on Jetty that the folder does not
+  know, and `fetch --adopt ARM:INDEX=ID` attaches one. Check that list before running again: a new
+  `run` would start another run, not find the lost one.
 - `python3 -I experiments/jetty/run_benchmark.py cancel --run-dir experiments/jetty/runs/<date>`
   asks Jetty to cancel the unfinished runs (an endpoint from Jetty's skill, not the docs pages:
   **to confirm** that it stops the sandbox, not only the record).
@@ -205,38 +282,42 @@ at the runbook's `timeout_sec: 900` (15 minutes).
 
 ## Reading the results
 
-`analyze.py` prints one column per arm:
+`analyze.py` prints one column per arm, every run of the manifest counted:
 
-- **runs passed / counted**: Jetty's verdict, `pass` only when the `tests-pass` check passed.
-  Runs that did not complete (no verdict) and launches that failed count as not passed.
+- **runs: finished / running / failed to finish / missing**. Running: not finished when last polled
+  (`fetch` collects it). Failed to finish: no verdict (`failed`, `cancelled`, a refused launch).
+  Missing: a launch with no answer, or a finished run whose results were not downloaded. All but the
+  finished count as not passed, with no cost, so cost per successful run becomes a lower bound.
+- **passed (tests-pass) / finished**, and **Jetty's overall verdict** on the next row.
 - **cache-read share of prompt tokens**: tokens read from cache over all prompt tokens, from
   Prefixwise's import of Claude Code's own log (the same method in every arm).
 - **cost per run**: Prefixwise's priced total from the log (list prices, dated); Jetty's estimate
-  when there is no Prefixwise report. Jetty's own estimate has its own row, as a cross-check.
+  when there is no Prefixwise report. The row above it counts the runs priced each way and says
+  "mixed" when an arm has both.
 - **avoidable tokens and cost, top causes**: what Prefixwise says could have been saved, and why.
 - **cost per successful run**: every run's cost, failed ones included, over the runs that passed.
-  "at least" when some runs have no cost.
 
-Then **predicted against realised**: predicted is arm A's avoidable cost per run (and the part of it
-whose cause the `--optimize` fixes address; from the log import that part is zero by construction,
-since the log holds usage and not the prompt, so it comes from an `A_observe` arm's proxy ledger when
-there is one). Realised is A's mean cost per run minus B's. As in E4, realised well below predicted
-means the prediction overstated what the fixes can do; but here each run is a different agent path,
-so a difference inside the min-to-max spread is noise, not a saving.
+Then **the fixes** (A_observe to B, or `--baseline`/`--treatment`): predicted is what the baseline's
+fixes-off proxy ledger puts on `tool_reserialize` and `breakpoint_misplaced`, per run, as in E4. With
+no observe arm there is no prediction, and the table says so: the log import cannot see those causes.
+Realised is the baseline's mean cost per run minus the treatment's. Unlike E4, that is a difference
+between unpaired agent runs, not a paired cached-token difference: a difference inside the
+min-to-max spread is noise. The table warns when the two arms differ in more than the fixes.
+And **the proxy itself** (A to A_observe), when both ran: the image and the proxy, no fixes.
 
 ## Limits
 
 - **Not yet run.** No number here is a result. The first runs will settle the "to confirm" items.
 - **Small N, variable agents.** Ten runs show large effects only. Turn counts differ run to run.
-- **Shared cache between runs.** Runs that use the same Anthropic workspace share its cache within
-  the TTL, so a run can read a prefix another run wrote. Arms are interleaved so this hits both alike.
-  If Claude Code's tools are not already in name order, arm B's sorted tools give it a different
-  prefix from arm A's, and B runs then share with B runs only.
+- **Shared cache between runs.** Runs on the same provider account share its cache within the TTL,
+  so a run can read a prefix another run wrote. Arms are interleaved so this hits them alike. If
+  Claude Code's tools are not already in name order, B's sorted tools give it a different prefix, and
+  B runs then share with B runs only.
 - **The fixes may not apply to Claude Code** (see "What to expect"). A null result is a result.
 - **The agent-step report is partial**, missing the session's last requests; the wrapper and the
   check are complete.
-- **Jetty's telemetry fields are not named in the docs**; `run_benchmark.py` searches for them and
-  records where each value came from.
+- **Jetty's telemetry fields and storage layout are not in the docs**; the runner searches for the
+  fields, records where each value came from, and keeps the raw result paths.
 - **Arm B depends on Jetty starting `claude` through the image's PATH** (route 1) or on hosting a
   proxy (route 2). Both are unverified.
 
@@ -249,16 +330,24 @@ so a difference inside the min-to-max spread is noise, not a saving.
 3. Where does Claude Code write its session logs in the sandbox: is `CLAUDE_CONFIG_DIR` set (to
    `/logs/agent`?), or `~/.claude/projects` for root? Are they still there when Jetty's checks run, or
    removed with the credential files?
-4. With `model_provider: anthropic`, does an `ANTHROPIC_BASE_URL` in `agent_env` reach Claude Code
-   and override Jetty's setting? Does the run's usage telemetry still record?
+4. Does an `ANTHROPIC_BASE_URL` in `agent_env` reach Claude Code and override Jetty's setting (with
+   `anthropic`, and with `openrouter`)? Does the run's usage telemetry still record?
 5. Which fields of the trajectory JSON hold the telemetry (tokens in and out, cache read and creation
    tokens, API calls, estimated cost), and which read endpoint is current: `/api/v1/db/trajectory/...`
    or `/api/v1/trajectory/...`?
-6. Is `code_checks.json` among a run's `results_files`, and does it keep a check's stdout?
+6. What is the layout of a result file's storage path (does it contain `results/` and the run id)? Is
+   `code_checks.json` among a run's `results_files`, and does it keep a check's stdout? Does
+   `GET /api/v1/file/...` redirect to storage?
 7. Is `pytest` in the `python312-uv` snapshot? Do Jetty's checks have outbound network access?
-8. Can a free (Scoop) workspace use its own Anthropic key, or only the trial keys?
-9. Is `claude-haiku-5-5` accepted as the model with `model_provider: anthropic`?
+8. On the free plan: can a workspace use its own Anthropic key, or only the trial's? May it use a
+   custom `image`? Does the trial serve `anthropic/claude-haiku-5.5` through the gateway?
+9. Through the gateway, which model id does the response carry, and does its usage include
+   `cache_read_input_tokens`, `cache_creation_input_tokens` and the 5-minute / 1-hour split?
 10. Where is an attached zip extracted under `/app/assets`, and is it renamed?
 11. Does `POST /api/v1/trajectory/{ws}/{task}/statuses` with `cancelled` stop the sandbox?
 12. On the agent timeout, does the agent get SIGTERM (and time to finish) before SIGKILL?
 13. Does Jetty pass any other flags to `claude -p` (a turn limit, an output format) or read its stdout?
+14. Does `is_chat_flow` matter for a task deployed through the API? (The create-runbook skill sends
+    `true`; so does this kit.)
+15. Can a list of a task's runs be filtered by creation time, so a launch whose answer was lost can be
+    found without guessing?

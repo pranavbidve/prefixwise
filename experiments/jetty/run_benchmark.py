@@ -2,30 +2,33 @@
 """Run the Prefixwise benchmark on Jetty: N runs of one Claude Code task per arm.
 
     python3 -I experiments/jetty/run_benchmark.py deploy --workspace WS
-    python3 -I experiments/jetty/run_benchmark.py run --workspace WS --arms A,B -n 5 --dry-run
-    python3 -I experiments/jetty/run_benchmark.py run --workspace WS --arms A,B -n 5
+    python3 -I experiments/jetty/run_benchmark.py run --workspace WS --plan free-smoke --dry-run
+    python3 -I experiments/jetty/run_benchmark.py run --workspace WS --plan free
+    python3 -I experiments/jetty/run_benchmark.py run --workspace WS --arms A_observe,B -n 5
     python3 -I experiments/jetty/run_benchmark.py fetch  --run-dir experiments/jetty/runs/<date>
     python3 -I experiments/jetty/run_benchmark.py cancel --run-dir experiments/jetty/runs/<date>
     python3 -I experiments/jetty/analyze.py experiments/jetty/runs/<date>
 
 deploy  creates or updates the task from RUNBOOK.md (one task serves every arm).
 run     zips task/ledgerlite with image/pw_collect.py, uploads it once, starts the runs with
-        each arm's init_params from arms.json (interleaved A, B, A, B, ... so the arms share
-        conditions), at most --concurrency at a time, polls them, and saves each run's record,
-        Jetty's telemetry and verdict, and its result files under runs/<date>/<arm>/<n>-<id>/.
-fetch   polls the runs of a folder again and downloads what finished (after an interruption).
+        each arm's init_params from arms.json (interleaved, so the arms share conditions), at
+        most --concurrency at a time, polls them, and saves each run's record, Jetty's telemetry
+        and verdict, and its result files under runs/<date>/<arm>/<n>-<id>/.
+fetch   polls the unfinished runs of a folder and downloads what finished; lists the task's runs
+        the folder does not know (a launch whose answer was lost), and --adopt attaches one.
 cancel  asks Jetty to cancel the runs of a folder that have not finished.
 
-Caps, both hard: --max-runs (runs started, failed launches included) and --max-usd. Before
-anything is sent, the plan must fit both: runs x the per-run ceiling (--usd-per-run, by default
-a worst case for the model: 2M prompt tokens at the uncached input rate plus 100k output tokens)
-must be at most --max-usd. While it runs, a run starts only if the cost so far (Jetty's estimate
-for finished runs, the ceiling for runs without one and for runs still going) plus one more
-ceiling stays within --max-usd. The cap is only as good as the ceiling: set a spend limit on the
-provider key as well (README).
+Caps. --max-runs bounds the runs started (failed and unanswered launches included). --max-usd
+bounds what this script will commit to, not what a run can spend: before anything is sent,
+runs x the assumed per-run ceiling must fit; while it runs, a run starts only if Jetty's reported
+cost for finished runs, plus the ceiling for each run not finished and for the next one, fits.
+The ceiling (--usd-per-run, or by default 2M prompt tokens and 100k output tokens, all at the
+model's highest rate in Prefixwise's price table) is an assumption: nothing stops one run from
+costing more. Only a spend limit on the provider key is a hard stop (README).
 
-The Jetty API token is read from JETTY_API_TOKEN and nothing else. It is never printed or written;
---dry-run needs no token and sends nothing.
+The Jetty API token is read from JETTY_API_TOKEN and nothing else. It is sent only to the API
+host: never on a redirect to another host (a presigned download, say). It is never printed or
+written; --dry-run needs no token and sends nothing.
 
 Standard library only; run it with `python3 -I`. Every Jetty endpoint and response field it
 relies on is in the JETTY API block below, each marked with where the docs say it, or
@@ -37,9 +40,11 @@ from __future__ import annotations
 import argparse
 import datetime as _dt
 import hashlib
+import http.client
 import io
 import json
 import os
+import re
 import sys
 import time
 import urllib.error
@@ -55,6 +60,7 @@ COLLECTOR = HERE / "image" / "pw_collect.py"
 RUNBOOK = HERE / "RUNBOOK.md"
 ARMS = HERE / "arms.json"
 RUNS = HERE / "runs"
+PRICES = HERE.parents[1] / "src" / "prefixwise" / "prices.json"  # Prefixwise's dated price table
 TOKEN_ENV = "JETTY_API_TOKEN"
 DEFAULT_TASK = "prefixwise-cache-bench"
 ZIP_NAME = "ledgerlite-task.zip"
@@ -72,12 +78,14 @@ ENDPOINTS = {
     # docs: machine-instructions ("Files in and out"): pre-stage with the upload endpoint and
     # pass the returned storage paths in init_params.file_paths; zips are auto-extracted.
     "upload": ("POST", "/api/v1/sandbox/upload"),
-    # docs: reference/api: async, returns {workflow_id, metadata}
+    # docs: machine-instructions ("Running runbooks"): async, 200 {workflow_id, metadata}
     "run": ("POST", "/api/v1/run/{workspace}/{task}"),
     # to confirm: machine-instructions lists both forms ("Reading runs" names /db/trajectory;
     # "Running runbooks" and the webhook payload name /trajectory). The first is tried first.
     "trajectory": ("GET", "/api/v1/db/trajectory/{workspace}/{task}/{trajectory_id}"),
     "trajectory_alt": ("GET", "/api/v1/trajectory/{workspace}/{task}/{trajectory_id}"),
+    # docs: machine-instructions ("Reading runs"): {trajectories, total, page, limit, has_more}
+    "trajectories": ("GET", "/api/v1/db/trajectories/{workspace}/{task}?limit=50"),
     # docs: machine-instructions ("GET /api/v1/file/{storage_path}"; one artifact)
     "file": ("GET", "/api/v1/file/{storage_path}"),
     # to confirm: from the jetty skill (jettyio/jettyio-skills), not the docs pages
@@ -85,12 +93,20 @@ ENDPOINTS = {
     "label": ("POST", "/api/v1/trajectory/{workspace}/{task}/{trajectory_id}/labels"),
 }
 TERMINAL = {"completed", "failed", "cancelled"}  # docs: runs, agent-evaluations ("A run ends with a status")
+# docs: machine-instructions calls the run id "the short hex suffix"; anything else is refused before
+# it is used in a path or a URL.
+SAFE_ID = re.compile(r"[A-Za-z0-9][A-Za-z0-9_-]{0,63}")
+
+
+def safe_id(value) -> str | None:
+    return value if isinstance(value, str) and SAFE_ID.fullmatch(value) else None
 
 
 def trajectory_id_of(start: dict) -> str | None:
     """docs: machine-instructions: workflow_id is "{workspace}-{task}--{trajectory_id}"."""
     wid = (start or {}).get("workflow_id") or ""
-    return wid.rsplit("--", 1)[-1] if "--" in wid else (start or {}).get("trajectory_id")
+    tid = wid.rsplit("--", 1)[-1] if isinstance(wid, str) and "--" in wid else (start or {}).get("trajectory_id")
+    return safe_id(tid)
 
 
 def uploaded_paths(resp: dict) -> list[str]:
@@ -129,11 +145,25 @@ def result_files(traj: dict) -> list[str]:
     out = run_step(traj).get("outputs") or {}
     files = out.get("results_files") if isinstance(out, dict) else None
     paths = []
-    for f in files or []:
+    for f in files if isinstance(files, list) else []:
         p = f.get("path") if isinstance(f, dict) else f
         if isinstance(p, str):
             paths.append(p)
     return paths
+
+
+def listed_runs(resp: dict) -> list[dict]:
+    """docs: machine-instructions: the list is wrapped as {trajectories, ...}. to confirm: the id and
+    time field names of each entry."""
+    items = (resp or {}).get("trajectories")
+    out = []
+    for t in items if isinstance(items, list) else []:
+        if isinstance(t, dict):
+            tid = safe_id(t.get("trajectory_id") or t.get("id"))
+            if tid:
+                out.append({"trajectory_id": tid, "status": t.get("status"),
+                            "created": t.get("created_at") or t.get("created") or t.get("start_time")})
+    return out
 
 
 # to confirm: the docs say a run records "duration, tokens in and out, API calls, and an estimated
@@ -151,19 +181,35 @@ TELEMETRY_KEYS = {
 }
 # =====================================================================================
 
-# Worst-case rates per million tokens (input, output) for the per-run ceiling, from Prefixwise's
-# dated price table (src/prefixwise/prices.json, Anthropic list prices checked 2026-11-26/28).
-CEILING_RATES = {
-    "claude-haiku-5-5": (0.10, 0.50), "claude-sonnet-5": (2.0, 10.0), "claude-sonnet-5-5": (2.0, 10.0),
-    "claude-opus-5": (5.0, 25.0), "claude-opus-5-5": (4.0, 20.0), "claude-sonnet-4-6": (3.0, 15.0),
+# Where the model calls go. docs: runtime-configuration: Jetty's default gateway is OpenRouter-
+# compatible, trial keys serve a workspace with no key of its own, model ids there are vendor-
+# namespaced. The Haiku 5.5 slugs are from the jetty skill's model list (to confirm on OpenRouter).
+PROVIDERS = {
+    "openrouter": {"model_provider": "openrouter", "model": "anthropic/claude-haiku-5.5"},  # free plan: trial keys
+    "anthropic": {"model_provider": "anthropic", "model": "claude-haiku-5-5"},  # your own key (BYOK)
 }
-CEILING_PROMPT_TOKENS = 2_000_000
-CEILING_OUTPUT_TOKENS = 100_000
+# Ready plans (README, "The free plan"). Flags given explicitly win over a plan's values.
+PLANS = {
+    "free-smoke": {"arms": "A_observe", "n": 1, "max_runs": 1},
+    "free": {"arms": "A_observe,B", "n": 5, "max_runs": 10},
+    "free-baseline": {"arms": "A", "n": 5, "max_runs": 5},
+}
+DEFAULTS = {"arms": "A_observe,B", "n": 5, "max_runs": 10}
+
+# The assumed ceiling for one run: this many tokens, all at the model's highest rate.
+ASSUMED_PROMPT_TOKENS = 2_000_000
+ASSUMED_OUTPUT_TOKENS = 100_000
+# What bounds a run at all: Jetty stops the agent at timeout_sec. With at most one request per
+# MIN_SECONDS_PER_REQUEST, each at most CONTEXT_TOKENS in and MAX_OUTPUT_TOKENS out (assumptions,
+# not Jetty or Claude Code limits), this is printed as the bounded worst case.
+MIN_SECONDS_PER_REQUEST = 3
+CONTEXT_TOKENS = 200_000
+MAX_OUTPUT_TOKENS = 32_000
 
 
 class ApiError(Exception):
     def __init__(self, status: int, message: str):
-        super().__init__(f"HTTP {status}: {message}")
+        super().__init__(f"HTTP {status}: {message}" if status else message)
         self.status = status
 
 
@@ -178,15 +224,43 @@ def say(msg: str = "", file=None) -> None:
     print(scrub(msg), file=file or sys.stdout, flush=True)
 
 
+def _origin(url: str) -> tuple:
+    u = urllib.parse.urlsplit(url)
+    return u.scheme.lower(), (u.hostname or "").lower(), u.port or {"https": 443, "http": 80}.get(u.scheme.lower())
+
+
+class _AuthOnlyToSameOrigin(urllib.request.HTTPRedirectHandler):
+    """urllib copies a request's headers onto a redirect, whatever its host. The token travels as an
+    unredirected header (never copied), and is put back only for a redirect to the same origin."""
+
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        new = super().redirect_request(req, fp, code, msg, headers, newurl)
+        auth = req.unredirected_hdrs.get("Authorization")
+        if new is not None and auth and _origin(req.full_url) == _origin(new.full_url):
+            new.add_unredirected_header("Authorization", auth)
+        return new
+
+
 def urllib_send(method: str, url: str, headers: dict, data: bytes | None, timeout: float = 120) -> tuple[int, bytes]:
-    req = urllib.request.Request(url, data=data, method=method, headers=headers)
+    req = urllib.request.Request(url, data=data, method=method)
+    for k, v in headers.items():
+        if k.lower() == "authorization":
+            req.add_unredirected_header("Authorization", v)
+        else:
+            req.add_header(k, v)
+    opener = urllib.request.build_opener(_AuthOnlyToSameOrigin)
     try:
-        with urllib.request.urlopen(req, timeout=timeout) as resp:
+        with opener.open(req, timeout=timeout) as resp:
             return resp.status, resp.read()
     except urllib.error.HTTPError as exc:
-        return exc.code, exc.read() or b""
-    except urllib.error.URLError as exc:  # no response at all: DNS, TLS, refused, timed out
-        raise ApiError(0, f"network error: {exc.reason}") from None
+        try:
+            return exc.code, exc.read() or b""
+        except (OSError, http.client.HTTPException):
+            return exc.code, b""
+    except (urllib.error.URLError, http.client.HTTPException, OSError) as exc:
+        # no answer, or an answer cut off: DNS, TLS, refused, reset, RemoteDisconnected, timed out
+        reason = getattr(exc, "reason", None) or exc
+        raise ApiError(0, f"network error ({type(exc).__name__}): {reason}") from None
 
 
 def multipart(field: str, filename: str, content: bytes) -> tuple[bytes, str]:
@@ -321,6 +395,9 @@ def build_zip() -> bytes:
 
 def load_arms(path: Path, names: list[str]) -> dict:
     arms = json.loads(path.read_text())
+    bad = [n for n in names if not safe_id(n)]
+    if bad:
+        raise SystemExit(f"arm names are letters, digits, - and _ only (they name folders): {', '.join(bad)}")
     missing = [n for n in names if n not in arms or n.startswith("_")]
     if missing:
         raise SystemExit(f"no arm {', '.join(missing)} in {path} (have: "
@@ -333,15 +410,46 @@ def placeholders(arm: dict) -> bool:
 
 
 def model_key(model: str | None) -> str:
-    m = (model or "").split("/")[-1]
-    return m.replace(".", "-")
+    """claude-haiku-5-5 for claude-haiku-5-5, anthropic/claude-haiku-5-5 or anthropic/claude-haiku-5.5."""
+    return (model or "").split("/")[-1].replace(".", "-")
+
+
+def _rates(row: dict) -> tuple[float, float]:
+    """(highest prompt-side rate, highest output rate) of a price row, per million tokens: input,
+    cache reads and writes (5-minute 1.25x, 1-hour 2x) and the long-prompt rates where there are some."""
+    rows = [row] + ([row["long_prompt"]] if isinstance(row.get("long_prompt"), dict) else [])
+    prompt = max(float(r[k]) for r in rows for k in ("input", "cache_read", "cache_write_5m", "cache_write_1h",
+                                                       "cache_write")
+                 if isinstance(r.get(k), (int, float)))
+    output = max(float(r["output"]) for r in rows if isinstance(r.get("output"), (int, float)))
+    return prompt, output
+
+
+def price_row(model: str | None, prices: Path = PRICES) -> dict | None:
+    try:
+        rows = json.loads(prices.read_text())["models"]
+    except (OSError, ValueError, KeyError):
+        return None
+    row = rows.get(model_key(model))
+    return row if isinstance(row, dict) else None
 
 
 def ceiling_usd(model: str | None) -> float | None:
-    rates = CEILING_RATES.get(model_key(model))
-    if not rates:
+    """The assumed per-run ceiling: ASSUMED_* tokens at the model's highest rates."""
+    row = price_row(model)
+    if not row:
         return None
-    return round(CEILING_PROMPT_TOKENS / 1e6 * rates[0] + CEILING_OUTPUT_TOKENS / 1e6 * rates[1], 4)
+    p, o = _rates(row)
+    return round(ASSUMED_PROMPT_TOKENS / 1e6 * p + ASSUMED_OUTPUT_TOKENS / 1e6 * o, 2)
+
+
+def bounded_worst_usd(model: str | None, timeout_sec: int) -> float | None:
+    row = price_row(model)
+    if not row:
+        return None
+    p, o = _rates(row)
+    requests = timeout_sec // MIN_SECONDS_PER_REQUEST
+    return round(requests * (CONTEXT_TOKENS / 1e6 * p + MAX_OUTPUT_TOKENS / 1e6 * o), 2)
 
 
 def plan(arms: list[str], n: int) -> list[tuple[str, int]]:
@@ -388,12 +496,36 @@ def extract_telemetry(traj: dict) -> dict:
 WANTED_FILES = {"validation_report.json", "code_checks.json", "fixes.md", "summary.md"}
 
 
-def local_name(storage_path: str) -> str | None:
-    """Where a result file goes under files/: prefixwise/* keep their folder; a few others by name."""
+def _safe_part(p: str) -> bool:
+    return (isinstance(p, str) and p not in ("", ".", "..") and len(p) <= 200
+            and not any(c in p for c in "/\\\0:"))
+
+
+def local_name(storage_path: str, trajectory_id: str | None = None) -> list[str] | None:
+    """Where a result file goes under files/, as path parts, or None to skip it. Read from the
+    run's own result layout, never from the workspace or task name: the parts after the last
+    `results` segment, else after the run's id (to confirm: the storage layout; the jetty skill
+    shows only "{collection}/{task}/0000/..."). prefixwise/<file> keeps its folder; a few other
+    files by name; nothing else (not the agent's project)."""
     parts = storage_path.split("/")
-    if "prefixwise" in parts[:-1]:
-        return "prefixwise/" + parts[-1]
-    return parts[-1] if parts[-1] in WANTED_FILES else None
+    if "results" in parts:
+        rel = parts[len(parts) - 1 - parts[::-1].index("results") + 1:]
+    elif trajectory_id and trajectory_id in parts:
+        rel = parts[len(parts) - 1 - parts[::-1].index(trajectory_id) + 1:]
+    else:
+        return None
+    if len(rel) == 2 and rel[0] == "prefixwise" and _safe_part(rel[1]):
+        return rel
+    if len(rel) == 1 and rel[0] in WANTED_FILES:
+        return rel
+    return None
+
+
+def inside(base: Path, target: Path) -> bool:
+    try:
+        return target.resolve().is_relative_to(base.resolve())
+    except (OSError, ValueError):
+        return False
 
 
 # -- the runner -----------------------------------------------------------------------------------
@@ -402,9 +534,12 @@ class Runner:
     def __init__(self, api: Api, args, arms: dict, out: Path | None, sleep=time.sleep, now=time.time):
         self.api, self.a, self.arms, self.out, self.sleep, self.now = api, args, arms, out, sleep, now
         self.records: list[dict] = []
+        self.meta: dict = {}
 
     # costs for the cap
     def spent(self, ceiling: float) -> float:
+        """Jetty's estimate for a finished run that has one; the ceiling for every other run that
+        may have started (running, not waited for, a launch whose answer was lost)."""
         total = 0.0
         for r in self.records:
             if r.get("status") == "launch_failed":
@@ -413,12 +548,15 @@ class Runner:
             total += cost if isinstance(cost, (int, float)) else ceiling
         return total
 
-    def save_manifest(self, extra: dict) -> None:
+    def save_manifest(self, extra: dict | None = None) -> None:
         if self.out is None:
             return
+        self.meta.update(extra or {})
         manifest = {"workspace": self.a.workspace, "task": self.a.task, "arms": list(self.arms),
-                    "arm_config": self.arms, "n_per_arm": self.a.n, "model": self.a.model,
-                    "max_runs": self.a.max_runs, "max_usd": self.a.max_usd, **extra, "runs": self.records}
+                    "arm_config": self.arms, "n_per_arm": getattr(self.a, "n", None),
+                    "model": getattr(self.a, "model", None), "model_provider": getattr(self.a, "model_provider", None),
+                    "max_runs": getattr(self.a, "max_runs", None), "max_usd": getattr(self.a, "max_usd", None),
+                    **self.meta, "runs": self.records}
         (self.out / "manifest.json").write_text(json.dumps(manifest, indent=2))
 
     def finish(self, rec: dict, traj: dict) -> None:
@@ -426,33 +564,52 @@ class Runner:
                    error=(traj or {}).get("error"), finished_at=self.now(), telemetry=extract_telemetry(traj))
         if self.out is None:
             return
-        d = self.out / rec["arm"] / f"{rec['index']:02d}-{rec['trajectory_id']}"
+        tid = safe_id(rec.get("trajectory_id"))
+        d = self.out / rec["arm"] / f"{int(rec['index']):02d}-{tid}"
+        if not tid or not safe_id(rec["arm"]) or not inside(self.out, d):
+            rec["error"] = "unsafe run folder name: results not saved"
+            say(f"  warning: {rec['arm']} #{rec['index']}: refusing an unsafe run folder name", sys.stderr)
+            return
         (d / "files").mkdir(parents=True, exist_ok=True)
         (d / "trajectory.json").write_text(json.dumps(traj, indent=2))
-        saved = []
-        for path in result_files(traj):
-            name = local_name(path)
-            if not name:
+        saved, skipped = [], []
+        paths = result_files(traj)
+        rec["result_paths"] = paths[:200]
+        for path in paths:
+            parts = local_name(path, tid)
+            if not parts:
+                continue
+            target = d.joinpath("files", *parts)
+            if not inside(d / "files", target):
+                skipped.append(path)
                 continue
             try:
                 body = self.api.call("file", storage_path=path, raw=True)
-            except ApiError as exc:
-                rec.setdefault("download_errors", []).append(f"{name}: {exc}")
+                target.parent.mkdir(parents=True, exist_ok=True)
+                target.write_bytes(body)
+            except (ApiError, OSError) as exc:
+                rec.setdefault("download_errors", []).append(f"{'/'.join(parts)}: {scrub(exc)}")
                 continue
-            target = d / "files" / name
-            target.parent.mkdir(parents=True, exist_ok=True)
-            target.write_bytes(body)
-            saved.append(name)
+            saved.append("/".join(parts))
+        if skipped:
+            rec["skipped_paths"] = skipped
+            say(f"  warning: {rec['arm']} #{rec['index']}: skipped {len(skipped)} result path(s) that would "
+                "leave the run folder", sys.stderr)
         rec["files"] = saved
         rec["dir"] = str(d.relative_to(self.out))
         (d / "run.json").write_text(json.dumps(rec, indent=2))
 
     def poll(self, rec: dict) -> bool:
         """True when the run has ended (and its results are saved)."""
+        tid = safe_id(rec.get("trajectory_id"))
+        if not tid:
+            return False
         try:
-            traj = self.api.trajectory(self.a.workspace, self.a.task, rec["trajectory_id"])
+            traj = self.api.trajectory(self.a.workspace, self.a.task, tid)
         except ApiError as exc:
             rec["last_poll_error"] = str(exc)
+            return False
+        if not isinstance(traj, dict):
             return False
         if run_status(traj) in TERMINAL:
             self.finish(rec, traj)
@@ -464,19 +621,22 @@ class Runner:
         body = {"init_params": run_init_params(self.arms[arm], file_paths, self.a.model, self.a.model_provider)}
         rec = {"arm": arm, "index": index, "launched_at": self.now(), "status": "launching"}
         self.records.append(rec)
+        self.save_manifest()  # before sending: an interrupted or unanswered launch leaves a trace
         try:
             start = self.api.call("run", workspace=self.a.workspace, task=self.a.task, json_body=body)
         except ApiError as exc:
-            rec.update(status="launch_failed", error=str(exc))
+            # Jetty refused it (4xx): nothing started. No answer, or a server error: it may have started.
+            unknown = exc.status == 0 or exc.status >= 500
+            rec.update(status="launch_unknown" if unknown else "launch_failed", error=str(exc))
             return rec
-        rec.update(workflow_id=(start or {}).get("workflow_id"), trajectory_id=trajectory_id_of(start),
-                   status="running")
-        if not rec["trajectory_id"]:
-            rec.update(status="launch_failed", error="no workflow_id in the response")
+        tid = trajectory_id_of(start)
+        rec["workflow_id"] = scrub(str((start or {}).get("workflow_id") or ""))[:200]
+        if not tid:
+            rec.update(status="launch_unknown", error="Jetty answered without a usable run id")
             return rec
+        rec.update(trajectory_id=tid, status="running")
         try:  # a label so the runs can be told apart in Jetty's own run list; not needed here
-            self.api.call("label", workspace=self.a.workspace, task=self.a.task,
-                          trajectory_id=rec["trajectory_id"],
+            self.api.call("label", workspace=self.a.workspace, task=self.a.task, trajectory_id=tid,
                           json_body={"key": "prefixwise.arm", "value": arm, "author": "run_benchmark.py"})
         except ApiError:
             pass
@@ -495,27 +655,32 @@ class Runner:
                         break
                     if self.spent(ceiling) + ceiling > self.a.max_usd + 1e-9:
                         stopped = (f"--max-usd {self.a.max_usd:.2f}: ${self.spent(ceiling):.2f} spent or held "
-                                   f"for runs going, and another run may cost up to ${ceiling:.2f}")
+                                   f"for runs not finished, and another run is assumed to cost up to ${ceiling:.2f}")
                         break
                     arm, index = todo.pop(0)
                     rec = self.launch(arm, index, file_paths)
                     launched += 1
-                    if rec["status"] == "launch_failed":
+                    if rec["status"] == "launch_unknown":
+                        say(f"  {arm} #{index}: no usable answer to the launch ({rec['error']}). It may have "
+                            "started: it is held at the ceiling, and nothing is relaunched for it. Run `fetch` "
+                            "to find it in Jetty's run list before starting more runs.", sys.stderr)
+                        stopped = "a launch got no usable answer (see above)"
+                    elif rec["status"] == "launch_failed":
                         failures_in_a_row += 1
-                        say(f"  {arm} #{index}: launch failed: {rec['error']}", sys.stderr)
+                        say(f"  {arm} #{index}: launch refused: {rec['error']}", sys.stderr)
                         if failures_in_a_row >= 3:
                             stopped = "three launches in a row failed"
                     else:
                         failures_in_a_row = 0
                         inflight.append(rec)
                         say(f"  {arm} #{index}: started {rec['trajectory_id']}")
-                    self.save_manifest({})
+                    self.save_manifest()
                 if stopped and todo:
                     say(f"Not starting the {len(todo)} remaining run(s): {stopped}.")
                     todo = []
-                if stopped and not inflight:
-                    break
                 if not inflight:
+                    if stopped:
+                        break
                     continue
                 self.sleep(self.a.poll_seconds)
                 for rec in list(inflight):
@@ -525,13 +690,15 @@ class Runner:
                     elif self.now() - rec["launched_at"] > self.a.wait_minutes * 60:
                         inflight.remove(rec)
                         rec["status"] = "still_running_when_we_stopped_waiting"
-                        say(f"  {rec['arm']} #{rec['index']}: still running after {self.a.wait_minutes} min; "
+                        say(f"  {rec['arm']} #{rec['index']}: still running after {self.a.wait_minutes:g} min; "
                             "`fetch` collects it later")
-                self.save_manifest({})
+                self.save_manifest()
         except KeyboardInterrupt:
             say("\nStopped: no new runs will start. Runs already started keep running on Jetty;\n"
                 f"  collect them:  python3 -I {Path(__file__).name} fetch --run-dir <this folder>\n"
-                f"  or cancel them: python3 -I {Path(__file__).name} cancel --run-dir <this folder>")
+                f"  or cancel them: python3 -I {Path(__file__).name} cancel --run-dir <this folder>\n"
+                "A launch interrupted while waiting for its answer shows as `launching`: `fetch` lists the "
+                "task's runs this folder does not know, so it can be found.")
             self.save_manifest({"interrupted": True})
             return 130
         if stopped:
@@ -543,7 +710,7 @@ class Runner:
 # -- commands -------------------------------------------------------------------------------------
 
 def out_dir(base: Path) -> Path:
-    day = _dt.date.today().isoformat()
+    day = _dt.datetime.now(_dt.timezone.utc).date().isoformat()
     d = base / day
     k = 2
     while d.exists():
@@ -556,40 +723,60 @@ def cmd_deploy(a, api: Api) -> int:
     text = RUNBOOK.read_text()
     wf = task_workflow(text)
     description = "Prefixwise benchmark: Claude Code fixes the failing tests in a small Python project"
+    # is_chat_flow as the create-runbook skill sends it (to confirm with Jetty whether it matters here)
+    flags = {"has_file_uploads": True, "is_chat_flow": True}
     try:
         api.call("task_put", workspace=a.workspace, task=a.task,
-                 json_body={"workflow": wf, "description": description, "has_file_uploads": True})
+                 json_body={"workflow": wf, "description": description, **flags})
     except ApiError as exc:
         if exc.status != 404:
             say(f"deploy failed: {exc}", sys.stderr)
             return 1
         api.call("task_post", workspace=a.workspace,
-                 json_body={"name": a.task, "description": description, "workflow": wf,
-                            "is_private": True, "has_file_uploads": True})
+                 json_body={"name": a.task, "description": description, "workflow": wf, "is_private": True, **flags})
     if not api.dry_run:
         say(f"Task {a.workspace}/{a.task} is deployed from {RUNBOOK.name}.")
     return 0
 
 
+def resolve(a) -> None:
+    """A plan's values, then the defaults, for whatever was not given explicitly; then the provider."""
+    preset = PLANS.get(a.plan or "", {})
+    for k, v in DEFAULTS.items():
+        if getattr(a, k) is None:
+            setattr(a, k, preset.get(k, v))
+    if a.provider:
+        a.model_provider = a.model_provider or PROVIDERS[a.provider]["model_provider"]
+        a.model = a.model or PROVIDERS[a.provider]["model"]
+
+
 def cmd_run(a, api: Api, send_sleep=time.sleep, now=time.time) -> int:
+    resolve(a)
     names = [n.strip() for n in a.arms.split(",") if n.strip()]
     arms = load_arms(Path(a.arms_file), names)
     todo = plan(names, a.n)
-    model = a.model or frontmatter(RUNBOOK.read_text()).get("model")
+    fm = frontmatter(RUNBOOK.read_text())
+    model = a.model or fm.get("model")
+    provider = a.model_provider or fm.get("model_provider")
     ceiling = a.usd_per_run if a.usd_per_run is not None else ceiling_usd(model)
     if ceiling is None:
-        say(f"No price for {model!r} to bound a run's cost: pass --usd-per-run.", sys.stderr)
+        say(f"No price for {model!r} in {PRICES.name} to assume a run's cost: pass --usd-per-run.", sys.stderr)
         return 2
-    say(f"Plan: {len(todo)} runs ({', '.join(names)} x {a.n}), at most {a.concurrency} at a time, model {model}.")
-    say(f"Caps: --max-runs {a.max_runs}, --max-usd {a.max_usd:.2f}; a run is held at ${ceiling:.2f} until "
-        "Jetty reports its cost.")
+    worst = bounded_worst_usd(model, int(fm.get("timeout_sec", 900)))
+    say(f"Plan: {len(todo)} runs ({', '.join(names)} x {a.n}), at most {a.concurrency} at a time, "
+        f"model {model} via {provider}.")
+    say(f"Caps: --max-runs {a.max_runs}; --max-usd {a.max_usd:.2f} with each run assumed to cost at most "
+        f"${ceiling:.2f} until Jetty reports its cost. An assumption, not a stop"
+        + (f" (bounded only by the {fm.get('timeout_sec', 900)} s timeout: about ${worst:,.0f} a run at most)"
+           if worst else "") + "; the provider's spend limit is the hard stop.")
     if len(todo) > a.max_runs:
         say(f"Refusing: {len(todo)} runs planned, --max-runs is {a.max_runs}. Lower -n or raise --max-runs.",
             sys.stderr)
         return 2
     if len(todo) * ceiling > a.max_usd + 1e-9:
-        say(f"Refusing: {len(todo)} runs x ${ceiling:.2f} (the per-run ceiling) = ${len(todo) * ceiling:.2f}, "
-            f"over --max-usd {a.max_usd:.2f}. Lower -n, raise --max-usd, or set --usd-per-run.", sys.stderr)
+        say(f"Refusing: {len(todo)} runs x ${ceiling:.2f} (the assumed per-run ceiling) = "
+            f"${len(todo) * ceiling:.2f}, over --max-usd {a.max_usd:.2f}. Lower -n, raise --max-usd, or set "
+            "--usd-per-run.", sys.stderr)
         return 2
     bad = [n for n in names if placeholders(arms[n])]
     if bad and not api.dry_run:
@@ -613,12 +800,17 @@ def cmd_run(a, api: Api, send_sleep=time.sleep, now=time.time) -> int:
                  json_body={"key": "prefixwise.arm", "value": "<arm>", "author": "run_benchmark.py"})
         say("\n# then, for each run, until its status is completed, failed or cancelled:")
         api.call("trajectory", workspace=a.workspace, task=a.task, trajectory_id="<trajectory_id>")
-        api.call("file", storage_path="<each results_files path under prefixwise/, and the reports>")
+        api.call("file", storage_path="<each results_files path under results/prefixwise/, and the reports>")
         return 0
     out = Path(a.out) if a.out else out_dir(RUNS)
-    out.mkdir(parents=True, exist_ok=False)
+    if (out / "manifest.json").exists():
+        say(f"Refusing: {out} already holds a benchmark (manifest.json). Use `fetch` on it, or another --out.",
+            sys.stderr)
+        return 2
+    out.mkdir(parents=True, exist_ok=True)
     runner = Runner(api, a, arms, out, sleep=send_sleep, now=now)
-    runner.save_manifest({"zip_sha256": digest})
+    runner.save_manifest({"zip_sha256": digest, "model": model, "model_provider": provider,
+                          "ceiling_usd": ceiling})
     try:
         uploaded = api.call("upload", upload=(ZIP_NAME, blob))
     except ApiError as exc:
@@ -628,7 +820,7 @@ def cmd_run(a, api: Api, send_sleep=time.sleep, now=time.time) -> int:
     if not paths:
         say("upload returned no file_paths; nothing started (see uploaded_paths in run_benchmark.py)", sys.stderr)
         return 1
-    runner.save_manifest({"zip_sha256": digest, "file_paths": paths})
+    runner.save_manifest({"file_paths": paths})
     say(f"Results go to {out}")
     code = runner.run(paths, ceiling, todo)
     if code == 0:
@@ -644,18 +836,44 @@ def cmd_fetch(a, api: Api) -> int:
     run_dir = Path(a.run_dir)
     m = _manifest(run_dir)
     a.workspace, a.task = m["workspace"], m["task"]
-    if api.dry_run:
-        going = [r for r in m["runs"] if r.get("trajectory_id") and r.get("status") not in TERMINAL]
-        for rec in going:
-            api.call("trajectory", workspace=a.workspace, task=a.task, trajectory_id=rec["trajectory_id"])
-        return 0
     runner = Runner(api, a, m.get("arm_config", {}), run_dir)
     runner.records = m["runs"]
+    for spec in a.adopt or []:
+        key, _, tid = spec.partition("=")
+        arm, _, index = key.partition(":")
+        rec = next((r for r in runner.records if r.get("arm") == arm and str(r.get("index")) == index), None)
+        if rec is None or not safe_id(tid) or rec.get("trajectory_id"):
+            say(f"--adopt {spec}: needs ARM:INDEX=ID for a launch with no run id, and a plain run id", sys.stderr)
+            return 2
+        rec.update(trajectory_id=tid, status="running", adopted=True)
+    if api.dry_run:
+        for rec in runner.records:
+            if safe_id(rec.get("trajectory_id")) and rec.get("status") not in TERMINAL:
+                api.call("trajectory", workspace=a.workspace, task=a.task, trajectory_id=rec["trajectory_id"])
+        api.call("trajectories", workspace=a.workspace, task=a.task)
+        return 0
     for rec in runner.records:
         if rec.get("trajectory_id") and rec.get("status") not in TERMINAL:
             done = runner.poll(rec)
             say(f"  {rec['arm']} #{rec['index']}: {rec.get('status')}"
                 + (f", verdict {rec.get('verdict')}" if done else ""))
+    unknown = [r for r in runner.records if r.get("status") in ("launch_unknown", "launching")]
+    if unknown:
+        known = {r.get("trajectory_id") for r in runner.records}
+        try:
+            others = [t for t in listed_runs(api.call("trajectories", workspace=a.workspace, task=a.task))
+                      if t["trajectory_id"] not in known]
+        except ApiError as exc:
+            others = []
+            say(f"Could not list the task's runs: {exc}", sys.stderr)
+        say(f"{len(unknown)} launch(es) got no usable answer: "
+            + ", ".join(f"{r['arm']}:{r['index']}" for r in unknown) + ".")
+        say("Runs of this task on Jetty that this folder does not know (another benchmark's, or one of these):"
+            if others else "Jetty lists no run of this task that this folder does not know.")
+        for t in others:
+            say(f"  {t['trajectory_id']}  {t.get('status')}  {t.get('created') or ''}")
+        if others:
+            say("Attach one with: fetch --run-dir <folder> --adopt ARM:INDEX=ID (then fetch again).")
     m["runs"] = runner.records
     (run_dir / "manifest.json").write_text(json.dumps(m, indent=2))
     return 0
@@ -663,45 +881,70 @@ def cmd_fetch(a, api: Api) -> int:
 
 def cmd_cancel(a, api: Api) -> int:
     m = _manifest(Path(a.run_dir))
-    going = [r["trajectory_id"] for r in m["runs"] if r.get("trajectory_id") and r.get("status") not in TERMINAL]
+    going = [r["trajectory_id"] for r in m["runs"]
+             if safe_id(r.get("trajectory_id")) and r.get("status") not in TERMINAL]
     if not going:
-        say("No unfinished runs in that folder.")
+        say("No unfinished runs with a run id in that folder (`fetch` finds unanswered launches).")
         return 0
     api.call("statuses", workspace=m["workspace"], task=m["task"], json_body={t: "cancelled" for t in going})
     say(f"Asked Jetty to cancel {len(going)} run(s). (to confirm: that this stops the sandbox, not only the record)")
     return 0
 
 
+def _positive(kind):
+    def parse(text):
+        v = kind(text)
+        if v <= 0:
+            raise argparse.ArgumentTypeError("must be more than 0")
+        return v
+    return parse
+
+
+def _not_negative(text):
+    v = float(text)
+    if v < 0:
+        raise argparse.ArgumentTypeError("must be 0 or more")
+    return v
+
+
 def parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(prog="run_benchmark.py", description=__doc__.split("\n\n")[0])
     sub = p.add_subparsers(dest="command", required=True)
 
-    def common(s, workspace=True):
-        if workspace:
-            s.add_argument("--workspace", required=True, help="your Jetty workspace (the API calls it a collection)")
-            s.add_argument("--task", default=DEFAULT_TASK, help=f"task name (default {DEFAULT_TASK})")
+    def common(s):
+        s.add_argument("--workspace", required=True, help="your Jetty workspace (the API calls it a collection)")
+        s.add_argument("--task", default=DEFAULT_TASK, help=f"task name (default {DEFAULT_TASK})")
         s.add_argument("--dry-run", action="store_true", help="print the requests; send nothing, write nothing")
 
     common(sub.add_parser("deploy", help="create or update the task from RUNBOOK.md"))
     r = sub.add_parser("run", help="start N runs per arm, wait for them, save their results")
     common(r)
-    r.add_argument("--arms", default="A,B", help="arms from arms.json, comma-separated (default A,B)")
+    r.add_argument("--plan", choices=sorted(PLANS), help="a ready plan (README): free-smoke, free, free-baseline")
+    r.add_argument("--arms", help=f"arms from arms.json, comma-separated (default {DEFAULTS['arms']})")
     r.add_argument("--arms-file", default=str(ARMS))
-    r.add_argument("-n", type=int, default=5, help="runs per arm (default 5)")
-    r.add_argument("--concurrency", type=int, default=2, help="runs at a time (default 2)")
-    r.add_argument("--max-runs", type=int, default=10, help="hard cap on runs started (default 10)")
-    r.add_argument("--max-usd", type=float, default=3.0, help="hard cap on model spend, in dollars (default 3)")
-    r.add_argument("--usd-per-run", type=float, help="the most one run may cost (default: a worst case for the model)")
-    r.add_argument("--model", help="override the runbook's model for every run, e.g. claude-sonnet-5")
+    r.add_argument("-n", type=_positive(int), help=f"runs per arm (default {DEFAULTS['n']})")
+    r.add_argument("--concurrency", type=_positive(int), default=2, help="runs at a time (default 2)")
+    r.add_argument("--max-runs", type=_positive(int), help=f"runs started, at most (default {DEFAULTS['max_runs']})")
+    r.add_argument("--max-usd", type=_positive(float), default=25.0,
+                   help="what the script commits to, with each run at the assumed ceiling (default 25)")
+    r.add_argument("--usd-per-run", type=_positive(float), help="the assumed ceiling for one run (default: "
+                   f"{ASSUMED_PROMPT_TOKENS:,} prompt and {ASSUMED_OUTPUT_TOKENS:,} output tokens at the model's "
+                   "highest rates)")
+    r.add_argument("--provider", choices=sorted(PROVIDERS),
+                   help="openrouter: Jetty's gateway (trial keys on the free plan); anthropic: your own key. "
+                        "Sets model_provider and a Haiku model; default: the runbook's frontmatter")
+    r.add_argument("--model", help="override the model for every run, e.g. anthropic/claude-sonnet-4.6")
     r.add_argument("--model-provider", help="override model_provider for every run")
-    r.add_argument("--poll-seconds", type=float, default=20)
-    r.add_argument("--wait-minutes", type=float, default=45, help="stop waiting for a run after this long")
-    r.add_argument("--out", help="results folder (default runs/<date>)")
-    for name, help_ in (("fetch", "collect the runs of a folder that finished since"),
-                        ("cancel", "ask Jetty to cancel the unfinished runs of a folder")):
-        s = sub.add_parser(name, help=help_)
-        s.add_argument("--run-dir", required=True)
-        s.add_argument("--dry-run", action="store_true")
+    r.add_argument("--poll-seconds", type=_not_negative, default=20)
+    r.add_argument("--wait-minutes", type=_positive(float), default=45, help="stop waiting for a run after this long")
+    r.add_argument("--out", help="results folder (default runs/<date>); an existing one without a benchmark is fine")
+    f = sub.add_parser("fetch", help="collect the runs of a folder that finished since; find unanswered launches")
+    f.add_argument("--run-dir", required=True)
+    f.add_argument("--adopt", action="append", metavar="ARM:INDEX=ID", help="attach a run id to an unanswered launch")
+    f.add_argument("--dry-run", action="store_true")
+    c = sub.add_parser("cancel", help="ask Jetty to cancel the unfinished runs of a folder")
+    c.add_argument("--run-dir", required=True)
+    c.add_argument("--dry-run", action="store_true")
     return p
 
 

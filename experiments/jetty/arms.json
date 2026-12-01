@@ -1,32 +1,39 @@
 {
-  "_about": "One entry per arm: the init_params a run of that arm sends over the task's defaults (Jetty merges them per top-level key, caller wins: reference/api/machine-instructions). Every arm runs the same RUNBOOK.md, so the instruction is byte-identical across arms. run_benchmark.py refuses an arm whose values still contain REPLACE_ME. Pick arms with --arms A,B.",
+  "_about": "One entry per arm: the init_params a run of that arm sends over the task's defaults (Jetty merges them per top-level key, caller wins: reference/api/machine-instructions). Every arm runs the same RUNBOOK.md. run_benchmark.py refuses an arm whose values still contain REPLACE_ME. role: observe = the proxy with no fixes (the prediction and the baseline for B); fixes_on = the proxy with --optimize; hosted_proxy = the proxy is yours, outside the run, so analyze.py has no evidence from the run that it was used (--trust-hosted).",
   "A": {
     "label": "baseline: Claude Code as Jetty runs it (default snapshot, no proxy)",
     "init_params": {}
   },
+  "A_image": {
+    "label": "the image with the wrapper off: A plus the image, no proxy",
+    "init_params": {
+      "snapshot": "",
+      "image": "ghcr.io/REPLACE_ME/prefixwise-jetty:0.13.0-1",
+      "agent_env": {
+        "PREFIXWISE_MODE": "off"
+      }
+    }
+  },
+  "A_observe": {
+    "label": "fixes off, same image and proxy as B: the baseline for B, and E4's prediction",
+    "init_params": {
+      "snapshot": "",
+      "image": "ghcr.io/REPLACE_ME/prefixwise-jetty:0.13.0-1",
+      "agent_env": {
+        "PREFIXWISE_MODE": "observe"
+      }
+    },
+    "role": "observe"
+  },
   "B": {
-    "label": "fixes on: benchmark image, the wrapper runs the CLI under prefixwise run --optimize",
+    "label": "fixes on: the benchmark image, the wrapper runs the CLI under prefixwise run --optimize",
     "fixes_on": true,
     "init_params": {
       "snapshot": "",
       "image": "ghcr.io/REPLACE_ME/prefixwise-jetty:0.13.0-1",
-      "agent_env": {"PREFIXWISE_MODE": "optimize"}
-    }
-  },
-  "A_image": {
-    "label": "control for B: the same image with the wrapper off (only the after-exit import)",
-    "init_params": {
-      "snapshot": "",
-      "image": "ghcr.io/REPLACE_ME/prefixwise-jetty:0.13.0-1",
-      "agent_env": {"PREFIXWISE_MODE": "off"}
-    }
-  },
-  "A_observe": {
-    "label": "E4-style prediction: the same image, traffic through the proxy with no fixes",
-    "init_params": {
-      "snapshot": "",
-      "image": "ghcr.io/REPLACE_ME/prefixwise-jetty:0.13.0-1",
-      "agent_env": {"PREFIXWISE_MODE": "observe"}
+      "agent_env": {
+        "PREFIXWISE_MODE": "optimize"
+      }
     }
   },
   "B_hosted": {
@@ -34,7 +41,9 @@
     "fixes_on": true,
     "hosted_proxy": true,
     "init_params": {
-      "agent_env": {"ANTHROPIC_BASE_URL": "https://REPLACE_ME.example.com"}
+      "agent_env": {
+        "ANTHROPIC_BASE_URL": "https://REPLACE_ME.example.com"
+      }
     }
   }
 }

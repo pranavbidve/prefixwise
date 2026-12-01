@@ -34,8 +34,9 @@ RUN npm install -g "@anthropic-ai/claude-code${CLAUDE_CODE_VERSION:+@${CLAUDE_CO
 # Prefixwise (no runtime dependencies) and pytest for the tests-pass check.
 RUN pip install --no-cache-dir "prefixwise==0.13.0" "pytest==8.3.4"
 
-# The wrapper and the collector. /opt/prefixwise/bin comes first on PATH, so a reinstall of
-# the CLI into npm's bin does not replace the wrapper.
+# The wrapper and the collector. /opt/prefixwise/bin comes first on PATH, so if Jetty reinstalls
+# the CLI with npm it lands in npm's bin, after the wrapper. How and where Jetty reinstalls it is
+# not in the docs: to confirm with Jetty.
 COPY pw_collect.py /opt/prefixwise/pw_collect.py
 COPY claude-wrapper.sh /opt/prefixwise/bin/claude
 RUN chmod 0755 /opt/prefixwise/bin/claude /opt/prefixwise/pw_collect.py
