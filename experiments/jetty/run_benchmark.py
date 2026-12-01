@@ -285,6 +285,9 @@ def say(msg: str = "", file=None) -> None:
     print(scrub(msg), file=file or sys.stdout, flush=True)
 
 
+USER_AGENT = "jetty-bench/1.0"
+
+
 def _origin(url: str) -> tuple:
     u = urllib.parse.urlsplit(url)
     return u.scheme.lower(), (u.hostname or "").lower(), u.port or {"https": 443, "http": 80}.get(u.scheme.lower())
@@ -349,7 +352,9 @@ class Api:
     def call(self, name: str, *, json_body=None, upload: tuple[str, bytes] | None = None, raw: bool = False,
              **parts):
         method, url = self.url(name, **parts)
-        headers = {"Accept": "application/json"}
+        # Jetty's API sits behind Cloudflare, which refuses Python's default "Python-urllib/3.x"
+        # signature (error 1010, HTTP 403). A plain client name of our own is accepted.
+        headers = {"Accept": "application/json", "User-Agent": USER_AGENT}
         data = None
         shown = ""
         if json_body is not None:

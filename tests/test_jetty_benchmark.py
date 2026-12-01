@@ -1177,3 +1177,15 @@ def test_writes_without_a_ttl_split_are_priced_as_five_minute_writes():
     one_hour = {**bare, "cache_creation": {"ephemeral_5m_input_tokens": 0, "ephemeral_1h_input_tokens": 50_000}}
     assert t.cost_fields("claude-haiku-5-5", "anthropic", bare)["cost"] == pytest.approx(0.05 * 0.125)
     assert t.cost_fields("claude-haiku-5-5", "anthropic", one_hour)["cost"] == pytest.approx(0.05 * 0.2)
+
+
+def test_every_request_sends_a_user_agent_of_its_own(no_proxy):
+    """Jetty's API sits behind Cloudflare, which refuses urllib's default "Python-urllib/3.x" (error 1010)."""
+    srv = _Server(lambda h: _reply(h, 200, b"{}"))
+    try:
+        api = rb.Api(TOKEN, base=f"http://127.0.0.1:{srv.port}")
+        api.call("file", storage_path="ws/t/results/prefixwise/summary.json", raw=True)
+        agent = srv.seen[0][1].get("User-Agent", "")
+        assert agent == rb.USER_AGENT and not agent.startswith("Python-urllib")
+    finally:
+        srv.close()
