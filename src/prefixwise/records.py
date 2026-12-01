@@ -12,7 +12,10 @@ hashes, positions and counts (`prefixwise.details`), the usage is the provider's
 Request parameters that affect the prompt are carried as digests of their values (`param_fingerprint`),
 and so is `prompt_cache_key`: only equality is ever asked of them. `TurnRecord.to_dict()` /
 `from_dict()` are its wire form; `RECORD_VERSION` changes when a field's meaning does, and a
-collector refuses a version it does not know rather than guess.
+collector refuses a version it does not know rather than guess. A collector also refuses a field it
+does not know, so a new field is left out when it holds its default (an older collector then still
+reads the record), and a block's unspaced hash, which every block carries, travels inside a field an
+older collector already reads (UNSPACED_TAG).
 """
 
 from __future__ import annotations
@@ -26,6 +29,14 @@ from .details import Facts
 from .fingerprint import BlockFingerprint
 
 RECORD_VERSION = 1
+
+# A block's unspaced hash (after 0.13.0) travels in the block's `volatile` list as one more string,
+# UNSPACED_TAG + the 64-character digest, not as a key of its own. A collector up to 0.13.0 refuses a
+# block with a key it does not know (the whole record is rejected and lost), and every block carries
+# this hash; but it reads `volatile` as a list of strings and only ever looks for the kinds it knows
+# in it, so it accepts the record and ignores the entry. A volatile kind is a plain word, never
+# containing ':', so the tag cannot be taken for one. from_dict takes the entry back out.
+UNSPACED_TAG = "unspaced:"
 
 # Prompt-affecting request parameters the classifier compares (RequestSnapshot.params). A change
 # in one of these re-renders the prompt without changing any block.
@@ -164,6 +175,9 @@ class TurnRecord:
                 b.pop("rebuilt", None)
             if not b.get("rendered"):
                 b.pop("rendered", None)
+            unspaced = b.pop("unspaced", "")  # (after 0.13.0) in `volatile`: see UNSPACED_TAG
+            if unspaced:
+                b["volatile"] = [*b["volatile"], UNSPACED_TAG + unspaced]
         return d
 
     @classmethod
@@ -188,6 +202,16 @@ class TurnRecord:
         for b in blocks:
             if not isinstance(b.volatile, list) or not all(isinstance(k, str) for k in b.volatile):
                 raise RecordError("a block's volatile kinds must be a list of strings")
+            tagged = [k for k in b.volatile if k.startswith(UNSPACED_TAG)]
+            if tagged:  # the unspaced hash, as an edge after 0.13.0 sends it (UNSPACED_TAG)
+                if len(tagged) > 1 or b.unspaced:
+                    raise RecordError("a block carries more than one unspaced hash")
+                b.unspaced = tagged[0][len(UNSPACED_TAG):]
+                if len(b.unspaced) != 64:  # (an empty tag too: an edge sends the tag only with a hash)
+                    raise RecordError("a block's unspaced hash is not a 64-character digest")
+                b.volatile = [k for k in b.volatile if not k.startswith(UNSPACED_TAG)]
+            if not (b.unspaced == "" or (isinstance(b.unspaced, str) and len(b.unspaced) == 64)):
+                raise RecordError("a block's unspaced hash is not a 64-character digest")
             if not all(isinstance(getattr(b, h), str) and len(getattr(b, h)) == 64 for h in ("raw", "canonical", "masked")):
                 raise RecordError("a block hash is not a 64-character digest")
             if not isinstance(b.rebuilt, bool) or not (b.rendered == "" or (isinstance(b.rendered, str)

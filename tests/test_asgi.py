@@ -328,3 +328,20 @@ def test_configuration_from_the_environment_and_the_multi_worker_warning(tmp_pat
     assert prefixwise.PrefixwiseMiddleware is PrefixwiseMiddleware
     with pytest.raises(AttributeError):
         prefixwise.NoSuchThing  # noqa: B018
+
+
+def test_a_re_indented_tool_result_gets_the_whitespace_only_detail():
+    """#236 in the engine's own server: the same blocks as the proxy, so the same detail."""
+    eng = FakeEngine([("json", openai_payload(0)), ("json", openai_payload(0, prompt=2100))])
+    mw = middleware(eng)
+    head = [{"role": "system", "content": SYSTEM}, {"role": "user", "content": "read it"},
+            {"role": "assistant", "content": None, "tool_calls": [
+                {"id": "t1", "type": "function", "function": {"name": "read", "arguments": "{}"}}]}]
+    h = {"x-prefixwise-session-id": "ws"}
+    call(mw, "POST", "/v1/chat/completions",
+         {"model": "m", "messages": head + [{"role": "tool", "tool_call_id": "t1", "content": "a\nb"}]}, h)
+    _, hd, _, _ = call(mw, "POST", "/v1/chat/completions", {"model": "m", "messages": head + [
+        {"role": "tool", "tool_call_id": "t1", "content": "a\r\nb\r\n"}, {"role": "user", "content": "go"}]}, h)
+    assert hd["x-prefixwise-cause"] == "tool_result_mutation"
+    assert mw.proxy.ledger.recent(1)[0]["detail"] == "whitespace_only"
+    mw.proxy.close()

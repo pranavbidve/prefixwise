@@ -519,3 +519,20 @@ def test_a_dropped_stream_is_left_to_the_sdk_and_nothing_is_patched_onto_its_res
     finally:
         gc.enable()
     assert errors(rec) == [None]
+
+
+def test_a_tool_result_re_indented_gets_the_whitespace_only_detail(server):
+    """#236 through prefixwise.wrap: the same blocks as the proxy, so the same detail."""
+    rec = Recorder(":memory:")
+    client = prefixwise.wrap(openai.OpenAI(base_url=server + "/v1", api_key="sk-test"), recorder=rec)
+    call = [{"role": "assistant", "content": None, "tool_calls": [
+        {"id": "t1", "type": "function", "function": {"name": "read", "arguments": "{}"}}]}]
+    head = [{"role": "system", "content": SYSTEM}, {"role": "user", "content": "read it"}] + call
+    with prefixwise.session("ws"):
+        client.chat.completions.create(model="gpt-5.6", messages=head + [
+            {"role": "tool", "tool_call_id": "t1", "content": '{"a": 1}'}])
+        client.chat.completions.create(model="gpt-5.6", messages=head + [
+            {"role": "tool", "tool_call_id": "t1", "content": '{\n  "a": 1\n}'}, {"role": "user", "content": "go"}])
+    with rec.ledger.reader() as c:
+        got = c.execute("SELECT cause, detail FROM entries ORDER BY id").fetchall()
+    assert got == [("first_write", None), ("tool_result_mutation", "whitespace_only")]

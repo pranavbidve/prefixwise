@@ -25,7 +25,7 @@ CAUSE_PLAIN = {
     "volatile_system": "the system prompt changed only in a date, time or id",
     "system_edit": "the system prompt was edited",
     "tool_reserialize": "the same tools were sent in a different order or format",
-    "tool_catalog_change": "tools were added or removed",
+    "tool_catalog_change": "tools were added, removed or changed",
     "compaction_rewrite": "the conversation was compacted (summarised)",
     "history_edit": "earlier messages were rewritten",
     "tool_result_mutation": "an earlier tool result was re-rendered differently",
@@ -58,6 +58,7 @@ DETAIL_PLAIN = {
     "cache_key_changed": "prompt_cache_key changed between turns",
     "session_header_dropped": "the worker runs session radix cache, but the session was sent only in an "
                               "x-session-id header, which SGLang does not read, so its KV was evicted first",
+    "whitespace_only": "only whitespace changed (a formatter or serializer re-formatting it?)",
 }
 
 
@@ -700,6 +701,8 @@ f"{n:,} request{'' if n == 1 else 's'} on {m} (recorded before the table of {sin
                              f"{_n(w['avoidable_tokens'])} tokens{cost}).")
                 for d in w.get("details") or []:
                     lines.append(f"     {d['requests']} of these: {d['what']}.")
+                    if d["detail"] in DETAIL_FIX:
+                        lines.append(f"     For those: {DETAIL_FIX[d['detail']]}")
                 if w.get("fix"):
                     lines.append(f"     Fix: {w['fix']}")
                 if w.get("proxy_fix"):
