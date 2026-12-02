@@ -44,16 +44,37 @@ jobs:
           kind="$(gh api "/users/$OWNER" --jq .type)" || { echo "could not read the owner $OWNER"; exit 1; }
           if [ "$kind" = Organization ]; then base="/orgs/$OWNER/packages/container/$PACKAGE"
           else base="/users/$OWNER/packages/container/$PACKAGE"; fi
-          status() { gh api -i "$@" 2>/dev/null | head -n 1 | awk '{print $2}'; }
+          # the HTTP status of one call (a 4xx makes gh exit non-zero: the status is still read). The
+          # response is read whole first: cutting the pipe early would kill gh (SIGPIPE) under pipefail.
+          status() { local out; out="$(gh api -i "$@" 2>/dev/null || true)"; awk 'NR==1 {print $2}' <<< "$out"; }
           got="$(status "$base")"
           if [ "$got" = 404 ]; then
             echo "No package \`$PACKAGE\` (already deleted)." >> "$GITHUB_STEP_SUMMARY"; exit 0
           fi
           [ "$got" = 200 ] || { echo "Reading the package answered HTTP ${got:-none}: nothing deleted." | tee -a "$GITHUB_STEP_SUMMARY"; exit 1; }
-          tags="$(gh api --paginate "$base/versions?per_page=100" --jq '.[].metadata.container.tags | join(",")' 2>/dev/null | paste -sd' ' -)"
+          # on an HTTP error gh prints the error body even with --jq: then the tags are unknown
+          if t="$(gh api --paginate "$base/versions?per_page=100" --jq '.[].metadata.container.tags | join(",")' 2>/dev/null)"; then
+            tags="$(paste -sd' ' - <<< "$t")"
+          else
+            tags="unknown"
+          fi
           gone="$(status -X DELETE "$base")"
-          if [ "$gone" = 204 ] && [ "$(status "$base")" = 404 ]; then
+          after=""
+          if [ "$gone" = 204 ]; then  # GitHub may take a moment to stop listing it
+            for _ in 1 2 3; do
+              after="$(status "$base")"
+              [ "$after" = 404 ] && break
+              sleep 2
+            done
+          fi
+          if [ "$gone" = 204 ] && [ "$after" = 404 ]; then
             echo "Deleted package \`ghcr.io/$OWNER/$PACKAGE\` (tags: ${tags:-none})." >> "$GITHUB_STEP_SUMMARY"
+          elif [ "$gone" = 204 ]; then
+            {
+              echo "GitHub answered the delete of \`ghcr.io/$OWNER/$PACKAGE\` (HTTP 204), but the package still reads HTTP ${after:-none}."
+              echo "Check Packages > $PACKAGE in a minute: it may be gone already."
+            } >> "$GITHUB_STEP_SUMMARY"
+            exit 1
           else
             {
               echo "GitHub did not delete \`ghcr.io/$OWNER/$PACKAGE\` with this workflow's token (HTTP ${gone:-none})."
