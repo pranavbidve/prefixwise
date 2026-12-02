@@ -110,11 +110,11 @@ all, keep the best state, and say in `summary.md` what still fails.
 
 ## Step 6: Write model.patch and summary.md
 
-Every change to the repository, new files included, against the base commit (any commits you made are
-in it too):
+First delete any scratch files you left inside `/testbed` (scripts, outputs). Then write every change to the
+repository, new files included, against the base commit (any commits you made are in it too):
 
 ```bash
-cd /testbed && git add -A && git diff --cached __BASE_COMMIT__ > {{results_dir}}/model.patch && git reset -q
+cd /testbed && git add -A && git diff --cached --binary __BASE_COMMIT__ > {{results_dir}}/model.patch && git reset -q
 ```
 
 `{{results_dir}}/summary.md`: what was wrong, what you changed, and the tests you ran with their result.

@@ -127,13 +127,14 @@ def test_with_a_patch_the_base_commit_plus_the_patch_is_graded_not_the_sandbox(t
     inst = tmp_path / "x__y-1.json"
     inst.write_text(json.dumps({"instance_id": "x__y-1", "repo": "pytest-dev/pytest", "base_commit": base,
                                 "FAIL_TO_PASS": ["t.py::a"], "PASS_TO_PASS": [], "eval_script": script}))
-    # the agent's patch, against the base, with a new file: as Step 6 writes it
+    # the agent's patch, against the base, with a new file and a binary one: as Step 6 writes it
     (repo / "lib.py").write_text("VALUE = 2\n")
     (repo / "new.py").write_text("X = 1\n")
+    (repo / "plot.png").write_bytes(bytes(range(256)) * 4)
     _git(repo, "add", "-A")
     patch = tmp_path / "model.patch"
-    patch.write_text(subprocess.run(["git", "-C", str(repo), "diff", "--cached", base], capture_output=True,
-                                    text=True, check=True).stdout)
+    patch.write_bytes(subprocess.run(["git", "-C", str(repo), "diff", "--cached", "--binary", base],
+                                     capture_output=True, check=True).stdout)
     # then the agent commits, leaves junk, and an ignored build output stays
     _git(repo, "commit", "-qm", "wip")
     (repo / "junk.py").write_text("junk\n")
@@ -143,11 +144,14 @@ def test_with_a_patch_the_base_commit_plus_the_patch_is_graded_not_the_sandbox(t
     r = subprocess.run(grade_py + ["--patch", str(patch)], capture_output=True, text=True, timeout=60, check=False)
     assert r.returncode == 0, r.stdout + r.stderr
     assert (repo / "build" / "out.txt").exists() and not (repo / "junk.py").exists()
+    assert (repo / "plot.png").read_bytes() == bytes(range(256)) * 4
     # no patch (or an empty one): the base commit alone
     empty = tmp_path / "empty.patch"
     empty.write_text("")
     r = subprocess.run(grade_py + ["--patch", str(empty)], capture_output=True, text=True, timeout=60, check=False)
-    assert r.returncode == 1 and r.stdout.strip().splitlines()[-1].startswith("RESOLVED_NO: FAIL_TO_PASS 0/1")
+    last = r.stdout.strip().splitlines()[-1]
+    assert r.returncode == 1 and last.startswith("RESOLVED_NO: FAIL_TO_PASS 0/1")
+    assert last.endswith("(no model.patch: the base commit was graded)")
     # a patch that does not apply: not resolved, and the reason
     bad = tmp_path / "bad.patch"
     bad.write_text("--- a/nope.py\n+++ b/nope.py\n@@ -1 +1 @@\n-a\n+b\n")
@@ -181,7 +185,7 @@ def test_the_runbook_quotes_the_issue_as_text_and_names_the_hidden_grader(iid):
     check = re.search(r"### tests-pass .*?\n```bash\n(.*?)\n```", text, re.DOTALL).group(1)
     assert check == ("cd {{checks_dir}}/swe/experiments/jetty/swebench\n"
                      f"python3 grade.py --instance instances/{iid}.json --run --patch {{{{results_dir}}}}/model.patch")
-    assert f"git add -A && git diff --cached {inst['base_commit']} > {{{{results_dir}}}}/model.patch" in text
+    assert f"git add -A && git diff --cached --binary {inst['base_commit']} > {{{{results_dir}}}}/model.patch" in text
     # nothing the agent reads holds the hidden tests
     for test in inst["FAIL_TO_PASS"]:
         assert test not in text
@@ -211,9 +215,15 @@ def test_deploy_makes_a_task_per_instance_with_its_checks_pinned_to_a_commit(tmp
     # a real deploy first checks that the commit holds the instance file the runbook was made from
     real = [a for a in argv if a != "--dry-run"] + ["--checks-ref", SHA]
     seen = []
-    monkeypatch.setattr(rb, "checks_instance", lambda ref, iid: seen.append((ref, iid)))
+    monkeypatch.setattr(rb, "checks_file", lambda ref, rel: seen.append((ref, rel)))
     code, _, err = run_main(real, _never, tmp_path, monkeypatch)
-    assert code == 2 and "missing or differs from the local one" in err and seen == [(SHA, "sympy__sympy-14248")]
+    assert code == 2 and "missing or differs from the local one" in err
+    assert seen == [(SHA, "instances/sympy__sympy-14248.json")]
+    # the instance file matches but the grader at that commit is another one: refused too
+    local = {rel: (rb.SWEBENCH / rel).read_bytes() for rel in ("instances/sympy__sympy-14248.json", "grade.py")}
+    monkeypatch.setattr(rb, "checks_file", lambda ref, rel: local[rel] if rel != "grade.py" else b"old grader")
+    code, _, err = run_main(real, _never, tmp_path, monkeypatch)
+    assert code == 2 and "swebench/grade.py at" in err
     with pytest.raises(SystemExit, match="--swebench takes no --agent"):
         run_main(argv + ["--checks-ref", SHA, "--agent", "codex"], _never, tmp_path, monkeypatch)
 
@@ -247,6 +257,14 @@ def test_run_sends_claude_code_on_swebenchs_image_and_opencode_on_ours(tmp_path,
     code, _, err = run_main(argv + ["--image", "ghcr.io/me/prefixwise-jetty-swebench:pytest-dev__pytest-7490-0.13.0-1"],
                             _never, tmp_path, monkeypatch)
     assert code == 2 and "is not the one built for sympy__sympy-14248" in err
+    # the tag names the task and a digest pins the contents: accepted, as the workflow's summary prints it
+    pinned = image + "@sha256:" + "a" * 64
+    code, out, err = run_main(argv + ["--image", pinned], _never, tmp_path, monkeypatch)
+    assert code == 0, err
+    assert _dry_run_bodies(out)["SO"]["image"] == pinned
+    code, _, err = run_main(argv + ["--image", "ghcr.io/me/prefixwise-jetty-swebench@sha256:" + "a" * 64], _never,
+                            tmp_path, monkeypatch)
+    assert code == 2 and "is not the one built for" in err  # a bare digest does not say which task
     # SWE-bench arms need --swebench, and --swebench takes only SWE-bench arms
     code, _, err = run_main(argv + ["--arms", "A,S"], _never, tmp_path, monkeypatch)
     assert code == 2 and "are not SWE-bench arms" in err

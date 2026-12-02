@@ -122,13 +122,15 @@ def apply_patch(inst: dict, patch: Path, testbed: str) -> str | None:
     base = inst.get("base_commit")
     if not re.fullmatch(r"[0-9a-f]{40}", base or ""):
         return "no base commit in the instance"
-    steps = [["git", "-C", testbed, "reset", "--hard", base], ["git", "-C", testbed, "clean", "-fd"]]
+    # safe.directory: the check may run as another user than the one who owns /testbed
+    git = ["git", "-c", f"safe.directory={testbed}", "-C", testbed]
+    steps = [git + ["reset", "--hard", base], git + ["clean", "-fd"]]
     if patch.is_file() and patch.read_text(errors="replace").strip():
-        steps.append(["git", "-C", testbed, "apply", "-v", str(patch.resolve())])
+        steps.append(git + ["apply", "-v", str(patch.resolve())])
     for cmd in steps:
         r = subprocess.run(cmd, capture_output=True, text=True, timeout=120, check=False)
         if r.returncode != 0:
-            return f"{' '.join(cmd[3:5])} failed: {(r.stderr or r.stdout).strip()[-300:]}"
+            return f"{' '.join(cmd[5:7])} failed: {(r.stderr or r.stdout).strip()[-300:]}"
     return None
 
 
@@ -181,7 +183,8 @@ def main(argv: list[str] | None = None) -> int:
     res = grade(inst, log)
     f2p, p2p = res["FAIL_TO_PASS"], res["PASS_TO_PASS"]
     print("SWEBENCH_RESULT " + json.dumps(res, separators=(",", ":"), sort_keys=True))
-    why = ("" if res["log_ok"] else " (the patch did not apply: " + log.split("\n", 2)[1] + ")"
+    no_patch = bool(a.patch) and not (Path(a.patch).is_file() and Path(a.patch).read_text(errors="replace").strip())
+    why = (" (no model.patch: the base commit was graded)" if no_patch and res["log_ok"] else "" if res["log_ok"] else " (the patch did not apply: " + log.split("\n", 2)[1] + ")"
            if log.startswith(APPLY_PATCH_FAIL) else " (no test output: the eval script did not run to the end)")
     print(f"{res['status']}: FAIL_TO_PASS {f2p['passed']}/{f2p['total']}, PASS_TO_PASS {p2p['passed']}/{p2p['total']}"
           + why)

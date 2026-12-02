@@ -185,7 +185,9 @@ are compared on. Longer sessions, more turns and real test runs are where cache 
   packages the agent installed stay. Checked against swebench 4.1.0's grader on both tasks, in SWE-bench's
   images, through this flow: the real fix RESOLVED_FULL (2/2 and 433/433; 2/2 and 78/78) even with junk
   files, a stray edit and a commit left in the tree; an empty patch RESOLVED_NO. Those logs are the tests'
-  fixtures.
+  fixtures. `model.patch` is written with `--binary`, so a binary file left in the tree cannot stop it
+  applying. On a task whose SWE-bench image made every file executable after the base commit (the pytest
+  one), the patch also carries those mode changes: noise, which the grading's reset and apply undo.
 - **S: Claude Code on SWE-bench's own image**, nothing added. Prefixwise reads Claude Code's logs, as in A.
 - **SO: opencode through the Prefixwise proxy**, on SWE-bench's image with Node 22, opencode 1.19.6,
   Prefixwise 0.13.0 (in conda's base Python, not the task's env) and the `opencode` wrapper added

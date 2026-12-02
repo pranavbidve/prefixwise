@@ -74,9 +74,10 @@ jobs:
           docker logout ghcr.io
           DIGEST="$(docker inspect --format '{{index .RepoDigests 0}}' "$IMAGE")"
           {
-            echo "Pushed \`$IMAGE\`, digest \`$DIGEST\` (pass the digest to --image to pin the contents)."
+            echo "Pushed \`$IMAGE\`, digest \`$DIGEST\`."
             echo "If this is the package's first push, it is private: open the package's settings on GitHub"
             echo "(Packages > ${IMAGE#*/*/} without its tag > Package settings > Change visibility) and make it public."
             echo "When the runs are done, delete it with the 'Jetty benchmark image: delete' workflow."
-            echo "Then: run_benchmark.py run ... --image $DIGEST"
+            # the tag names the SWE-bench task (run checks it), the digest pins the contents
+            echo "Then: run_benchmark.py run ... --image $IMAGE@${DIGEST##*@}"
           } >> "$GITHUB_STEP_SUMMARY"

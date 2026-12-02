@@ -326,7 +326,8 @@ PLANS = {
     "swebench": {"arms": "S,SO", "n": 1, "max_runs": 2},  # and opencode through the proxy (--swebench, --image)
 }
 DEFAULTS = {"arms": "A_observe,B", "n": 4, "max_runs": 8}
-IMAGE_REF = re.compile(r"[a-z0-9][a-z0-9._/-]*[a-z0-9](:[A-Za-z0-9_][A-Za-z0-9_.-]{0,127}|@sha256:[0-9a-f]{64})")
+IMAGE_REF = re.compile(r"[a-z0-9][a-z0-9._/-]*[a-z0-9](:[A-Za-z0-9_][A-Za-z0-9_.-]{0,127}(@sha256:[0-9a-f]{64})?"
+                       r"|@sha256:[0-9a-f]{64})")
 
 # The assumed ceiling for one run: this many tokens, all at the model's highest rate.
 ASSUMED_PROMPT_TOKENS = 2_000_000
@@ -563,20 +564,19 @@ def swebench_runbook(inst: dict) -> str:
     return text.replace("__PROBLEM_STATEMENT__", quoted)
 
 
-def checks_instance(ref: str, instance_id: str) -> dict | None:
-    """The instance file at `ref` in this repository on GitHub, as Jetty's check will clone it; None when it
-    is not there. Read anonymously, with no Jetty token."""
-    url = (f"https://raw.githubusercontent.com/tejachavali/prefixwise/{ref}/experiments/jetty/swebench/instances/"
-           f"{instance_id}.json")
+def checks_file(ref: str, rel: str) -> bytes | None:
+    """A file of this repository at `ref` on GitHub, as Jetty's check will clone it (rel: under
+    experiments/jetty/swebench/); None when it is not there. Read anonymously, with no Jetty token."""
+    url = f"https://raw.githubusercontent.com/tejachavali/prefixwise/{ref}/experiments/jetty/swebench/{rel}"
     req = urllib.request.Request(url, headers={"User-Agent": USER_AGENT})
     try:
         with urllib.request.urlopen(req, timeout=30) as r:
-            return json.loads(r.read())
+            return r.read()
     except urllib.error.HTTPError as exc:
         if exc.code == 404:
             return None
         raise SystemExit(f"could not read {url}: HTTP {exc.code}")
-    except (urllib.error.URLError, ValueError, OSError) as exc:
+    except (urllib.error.URLError, OSError) as exc:
         raise SystemExit(f"could not read {url}: {exc}")
 
 
@@ -1053,11 +1053,12 @@ def cmd_deploy(a, api: Api) -> int:
                 "experiments/jetty/swebench the checks run (git rev-parse origin/main)", sys.stderr)
             return 2
         # the grader reads the instance file at that commit: it must be the one this runbook was made from
-        if not api.dry_run and checks_instance(a.checks_ref, a.swebench) != load_instance(a.swebench):
-            say(f"Refusing: experiments/jetty/swebench/instances/{a.swebench}.json at {a.checks_ref} on GitHub is "
-                "missing or differs from the local one the runbook is made from. Push it, then deploy with that "
-                "commit.", sys.stderr)
-            return 2
+        # and the grader the check runs must be this one (the runbook calls it with this one's options)
+        for rel in (f"instances/{a.swebench}.json", "grade.py"):
+            if not api.dry_run and checks_file(a.checks_ref, rel) != (SWEBENCH / rel).read_bytes():
+                say(f"Refusing: experiments/jetty/swebench/{rel} at {a.checks_ref} on GitHub is missing or differs "
+                    "from the local one the runbook is made from. Push it, then deploy with that commit.", sys.stderr)
+                return 2
         # Jetty clones it to /app/checks/swe after the agent exits (code-checks: git sources)
         sources = [{"name": "swe", "type": "git", "url": CHECKS_REPO_URL, "ref": a.checks_ref}]
     wf = task_workflow(text, sources)
@@ -1118,10 +1119,10 @@ def cmd_run(a, api: Api, send_sleep=time.sleep, now=time.time) -> int:
         image = (arm.get("init_params") or {}).get("image")
         if inst and image == SWEBENCH_IMAGE_SLOT:
             arm["init_params"]["image"] = inst["image"]
-        elif inst and image and "REPLACE_ME" not in image and f"prefixwise-jetty-swebench:{swe}-" not in image:
+        elif inst and image and "REPLACE_ME" not in image and f"prefixwise-jetty-swebench:{swe}-" not in image.split("@")[0]:
             # SO's image is built for one task: another task's /testbed would grade as a silent failure
             say(f"Refusing: arm {name}'s image {image!r} is not the one built for {swe} "
-                f"(ghcr.io/<owner>/prefixwise-jetty-swebench:{swe}-<tag>).", sys.stderr)
+                f"(ghcr.io/<owner>/prefixwise-jetty-swebench:{swe}-<tag>, optionally @sha256:<digest>).", sys.stderr)
             return 2
     todo = plan(names, a.n)
     fm = frontmatter(deployed_runbook(a))
