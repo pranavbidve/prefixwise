@@ -418,3 +418,39 @@ def test_every_openai_rate_is_the_page_s(model):
     lp = r["long_prompt"]
     assert lp["above_prompt_tokens"] == 272000
     assert (lp["input"], lp["output"], lp["cache_read"], lp["cache_write"], lp["cache_write_12h"]) == (li, lo, lc, l30, l12)
+
+
+def test_claude_through_an_openai_compatible_gateway_prices_its_writes_at_the_5_minute_rate():
+    # #244: OpenRouter reports a Claude request's cache writes as one count (prompt_tokens_details.
+    # cache_write_tokens), without their TTL. Claude's row has no single write rate: the count is priced at
+    # cache_write_5m, Anthropic's default TTL, instead of leaving the request unpriced. Usage from a live
+    # Jetty run (opencode on anthropic/claude-haiku-5.5 through OpenRouter), turn 3.
+    usage = {"prompt_tokens": 54221, "completion_tokens": 158,
+             "prompt_tokens_details": {"cached_tokens": 53607, "cache_write_tokens": 612}}
+    r = T.models["claude-haiku-5-5"]
+    by_hand = (2 * r["input"] + 53607 * r["cache_read"] + 612 * r["cache_write_5m"] + 158 * r["output"]) / 1e6
+    assert T.request_cost("claude-haiku-5-5", "openai", usage) == pytest.approx(by_hand)
+    parts = T.request_cost_parts("claude-haiku-5-5", "openai", usage)
+    assert parts["cache_write"] == pytest.approx(612 * r["cache_write_5m"] / 1e6)
+    # above 100K prompt tokens, the long-prompt tier's 5-minute write rate
+    long = {"prompt_tokens": 117000, "completion_tokens": 10,
+            "prompt_tokens_details": {"cached_tokens": 116787, "cache_write_tokens": 211}}
+    lp = r["long_prompt"]
+    assert T.request_cost("claude-haiku-5-5", "openai", long) == pytest.approx(
+        (2 * lp["input"] + 116787 * lp["cache_read"] + 211 * lp["cache_write_5m"] + 10 * lp["output"]) / 1e6)
+    # the write surcharge and the paid rate behind an avoidable cost use the same rate
+    assert T.write_surcharge("claude-haiku-5-5", 54221, cache_write=612) == pytest.approx(
+        612 * (r["cache_write_5m"] - r["input"]) / 1e6)
+    assert T.avoidable_cost("claude-haiku-5-5", 612, 54221, provider="openai", usage=usage) is not None
+
+
+def test_a_single_write_rate_wins_over_the_5_minute_fallback(tmp_path):
+    path = tmp_path / "p.json"
+    usage = {"prompt_tokens": 1000, "completion_tokens": 0,
+             "prompt_tokens_details": {"cached_tokens": 600, "cache_write_tokens": 400}}
+    path.write_text(json.dumps({"models": {"m": {"input": 1.0, "cache_read": 0.1, "output": 2.0,
+                                                 "cache_write": 3.0, "cache_write_5m": 9.0}}}))
+    assert PriceTable.load(str(path)).request_cost("m", "openai", usage) == pytest.approx((400 * 3.0 + 600 * 0.1) / 1e6)
+    path.write_text(json.dumps({"models": {"m": {"input": 1.0, "cache_read": 0.1, "output": 2.0,
+                                                 "cache_write_5m": 9.0}}}))
+    assert PriceTable.load(str(path)).request_cost("m", "openai", usage) == pytest.approx((400 * 9.0 + 600 * 0.1) / 1e6)
