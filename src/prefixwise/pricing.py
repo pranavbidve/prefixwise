@@ -160,7 +160,10 @@ def breakdown(provider: str, usage: dict) -> Breakdown:
 
 def _single_write_rate(r: dict):
     """The rate for a single write count (a usage that does not split writes by TTL): the row's
-    cache_write, else its cache_write_5m (see the module docstring), else None."""
+    cache_write, else its cache_write_5m (see the module docstring), else None. An explicit
+    "cache_write": null counts as absent. After the long-prompt merge, a row whose base sets
+    cache_write and whose long_prompt sets only cache_write_5m prices long prompts' single counts
+    at the base's cache_write (as before this fallback)."""
     rate = r.get("cache_write")
     return r.get("cache_write_5m") if rate is None else rate
 

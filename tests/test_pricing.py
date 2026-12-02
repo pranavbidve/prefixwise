@@ -441,7 +441,13 @@ def test_claude_through_an_openai_compatible_gateway_prices_its_writes_at_the_5_
     # the write surcharge and the paid rate behind an avoidable cost use the same rate
     assert T.write_surcharge("claude-haiku-5-5", 54221, cache_write=612) == pytest.approx(
         612 * (r["cache_write_5m"] - r["input"]) / 1e6)
-    assert T.avoidable_cost("claude-haiku-5-5", 612, 54221, provider="openai", usage=usage) is not None
+    # avoidable cost: at the rate this request paid for what it did not read (2 uncached, 612 written at 5m)
+    paid = (2 * r["input"] + 612 * r["cache_write_5m"]) / 614
+    assert T.avoidable_cost("claude-haiku-5-5", 612, 54221, provider="openai", usage=usage) == pytest.approx(
+        round(612 * (paid - r["cache_read"]) / 1e6, 8))
+    # an expiry's cost: the written tokens at the 5-minute write rate, the rest at input, each above a read
+    assert T.missed_cost("claude-haiku-5-5", 1000, 54221, provider="openai", usage=usage) == pytest.approx(
+        round((612 * (r["cache_write_5m"] - r["cache_read"]) + 388 * (r["input"] - r["cache_read"])) / 1e6, 8))
 
 
 def test_a_single_write_rate_wins_over_the_5_minute_fallback(tmp_path):
