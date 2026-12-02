@@ -25,6 +25,7 @@ from pathlib import Path
 import pytest
 
 import prefixwise
+from prefixwise import nofollow
 from prefixwise.collector import Collector
 from prefixwise.engines import azure_host, url_host
 from prefixwise.ledger import Ledger
@@ -508,7 +509,7 @@ NAMED = "Unrecognized request argument supplied: stream_options"
 @pytest.mark.parametrize("upstream", AZURE_HOSTS)
 def test_the_proxy_key_goes_to_azure_as_api_key_alone_on_every_path(monkeypatch, upstream):
     sent = Captured()
-    monkeypatch.setattr(urllib.request, "urlopen", sent)
+    monkeypatch.setattr(nofollow, "urlopen", sent)
     proxy = PrefixwiseProxy(upstream_url=upstream, api_key=PROXY_KEY, mock=False, ledger_path=":memory:")
     client = AUTH
     gpt, claude = PATHS["/openai/v1/chat/completions"], PATHS["/anthropic/v1/messages"]
@@ -547,7 +548,7 @@ def test_the_key_in_the_environment_still_authenticates_an_azure_upstream(monkey
     """Setups that worked on main: the resource as the upstream, the Azure key in PREFIXWISE_API_KEY,
     clients sending no key."""
     sent = Captured()
-    monkeypatch.setattr(urllib.request, "urlopen", sent)
+    monkeypatch.setattr(nofollow, "urlopen", sent)
     monkeypatch.setenv("PREFIXWISE_API_KEY", PROXY_KEY)
     proxy = PrefixwiseProxy(upstream_url=upstream, mock=False, ledger_path=":memory:")
     body = PATHS["/anthropic/v1/messages"] if provider == "anthropic" else PATHS["/openai/v1/chat/completions"]
@@ -577,7 +578,7 @@ def test_a_mixed_setup_sends_the_foundry_headers_to_the_other_provider_as_on_mai
     """prefixwise run style: the OpenAI upstream on Azure, the Anthropic one Anthropic's. A Foundry client's
     request to the Anthropic one is Anthropic's, as on main: the proxy's key replaces the client's."""
     sent = Captured()
-    monkeypatch.setattr(urllib.request, "urlopen", sent)
+    monkeypatch.setattr(nofollow, "urlopen", sent)
     proxy = PrefixwiseProxy(upstreams={"openai": "https://r.openai.azure.com/openai/v1",
                                        "anthropic": "https://api.anthropic.com"}, api_key=PROXY_KEY, mock=False,
                             ledger_path=":memory:")
@@ -590,7 +591,7 @@ def test_a_mixed_setup_sends_the_foundry_headers_to_the_other_provider_as_on_mai
 
 def test_a_non_azure_upstream_still_gets_the_proxy_s_key_as_before(monkeypatch):
     sent = Captured()
-    monkeypatch.setattr(urllib.request, "urlopen", sent)
+    monkeypatch.setattr(nofollow, "urlopen", sent)
     proxy = PrefixwiseProxy(upstream_url="https://api.example.com", api_key=PROXY_KEY, mock=False,
                             ledger_path=":memory:")
     proxy.handle("openai", dict(PATHS["/openai/v1/chat/completions"]), {"api-key": CLIENT_KEY})
@@ -610,7 +611,7 @@ def test_the_engine_probe_and_readers_never_contact_azure(monkeypatch, url):
         asked.append(req.full_url if hasattr(req, "full_url") else req)
         raise OSError("no network in tests")
 
-    monkeypatch.setattr(urllib.request, "urlopen", urlopen)
+    monkeypatch.setattr(nofollow, "urlopen", urlopen)
     info = engines.probe_upstream(url, api_key=PROXY_KEY)
     assert asked == [] and info["engine"] is None
     proxy = PrefixwiseProxy(upstream_url=url, api_key=PROXY_KEY, mock=False, ledger_path=":memory:")
@@ -1209,7 +1210,7 @@ def test_the_usual_paths_to_an_azure_upstream_are_azure_s(proxied, azure, path, 
 
 def test_an_azure_route_handed_to_a_proxy_whose_upstream_is_not_azure_is_ignored(monkeypatch):
     sent = Captured()
-    monkeypatch.setattr(urllib.request, "urlopen", sent)
+    monkeypatch.setattr(nofollow, "urlopen", sent)
     proxy = PrefixwiseProxy(upstream_url="https://api.example.com", api_key=PROXY_KEY, mock=False,
                             ledger_path=":memory:", azure_deployments="*=eu")
     result, _ = proxy.handle("openai", dict(PATHS[DEPLOYMENT]), {}, azure=azure_route(DEPLOYMENT))

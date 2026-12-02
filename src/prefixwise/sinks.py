@@ -32,6 +32,7 @@ import urllib.parse
 import urllib.request
 from dataclasses import asdict
 
+from . import nofollow
 from .transport import Reject, Retry, Sender
 
 _TABLE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*(\.[A-Za-z_][A-Za-z0-9_]*)?$")
@@ -119,7 +120,7 @@ class ClickHouseBackend:
             headers["X-ClickHouse-Key"] = self.password
         try:
             req = urllib.request.Request(f"{self.url}/?{query}", data=body, headers=headers, method="POST")
-            with urllib.request.urlopen(req, timeout=self.timeout) as r:
+            with nofollow.urlopen(req, timeout=self.timeout) as r:
                 r.read()
         except urllib.error.HTTPError as exc:
             detail = exc.read()[:200].decode("utf-8", "replace")

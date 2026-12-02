@@ -13,6 +13,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import pytest
 
 import prefixwise
+from prefixwise import nofollow
 from prefixwise.pricing import PriceTable, priced_as, vertex_endpoint
 from prefixwise.proxy import PrefixwiseProxy, google_route
 from prefixwise.records import RecordError, TurnRecord
@@ -447,8 +448,6 @@ def test_a_client_s_google_headers_reach_google_and_its_anthropic_key_does_not()
                                  "https://aiplatform.googleapis.com",
                                  "https://claude.googleapis.com/v1/projects/p/locations/global/workspaces/w/invoke"])
 def test_the_engine_probe_never_contacts_google_with_the_key(monkeypatch, url):
-    import urllib.request
-
     from prefixwise import engines
     asked = []
 
@@ -456,7 +455,7 @@ def test_the_engine_probe_never_contacts_google_with_the_key(monkeypatch, url):
         asked.append(req.full_url)
         raise OSError("no network in tests")
 
-    monkeypatch.setattr(urllib.request, "urlopen", urlopen)
+    monkeypatch.setattr(nofollow, "urlopen", urlopen)
     info = engines.probe_upstream(url, api_key="sk-ant-not-for-google")
     assert asked == [] and info["engine"] is None
     engines.probe_upstream("http://127.0.0.1:9/v1", api_key="k")  # the control: a local upstream is asked
@@ -524,7 +523,6 @@ def test_an_openai_shaped_request_to_google_carries_the_client_s_token_not_the_k
 
 
 def test_engine_endpoints_never_get_the_key_on_a_google_upstream(monkeypatch):
-    import urllib.request
     proxy = PrefixwiseProxy(upstream_url="https://us-east5-aiplatform.googleapis.com/v1", api_key="sk-ant-x", mock=False)
     assert proxy._engine_auth() == {}
     sent = []
@@ -533,7 +531,7 @@ def test_engine_endpoints_never_get_the_key_on_a_google_upstream(monkeypatch):
         sent.append(dict(req.header_items()))
         raise OSError("no network in tests")
 
-    monkeypatch.setattr(urllib.request, "urlopen", urlopen)
+    monkeypatch.setattr(nofollow, "urlopen", urlopen)
     for read in (proxy._discover_vllm, proxy._check_sglang, proxy._check_sglang_cache):
         try:
             read()

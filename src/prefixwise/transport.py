@@ -36,6 +36,7 @@ from collections import OrderedDict
 
 from .collector import LANE_THREADS, MAX_SESSIONS
 from .ledger import LedgerEntry
+from .nofollow import NoRedirect
 from .pricing import PriceTable, normalize_usage
 from .prom import Metrics
 from .records import TurnRecord
@@ -64,7 +65,7 @@ class HttpBackend:
         self.url = url.rstrip("/")
         self.token = token
         self.timeout = timeout
-        self._opener = urllib.request.build_opener(_NoRedirect())  # a redirect would turn the POST into a GET
+        self._opener = urllib.request.build_opener(NoRedirect())  # a redirect would turn the POST into a GET
 
     @property
     def name(self) -> str:
@@ -257,11 +258,6 @@ class Sender:
                 return
             self._warned.add(kind)
         print(f"prefixwise: {msg}", file=sys.stderr, flush=True)
-
-
-class _NoRedirect(urllib.request.HTTPRedirectHandler):
-    def redirect_request(self, req, fp, code, msg, headers, newurl):
-        raise urllib.error.HTTPError(req.full_url, code, msg, headers, fp)
 
 
 class _Chain(OrderedDict):

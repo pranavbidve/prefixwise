@@ -65,6 +65,7 @@ import urllib.request
 import uuid
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
+from . import nofollow
 from .classifier import MIN_PROVIDER_TTL_SECONDS, _blocks_by_role, _role_unchanged, anthropic_min_prefix, openai_model
 from .details import Facts, body_facts, cache_key_digest, keeps_thinking, usage_facts
 from .diagnostics import anthropic_diagnostics
@@ -1043,7 +1044,7 @@ class PrefixwiseProxy:
         headers = self._engine_auth()
         try:
             req = urllib.request.Request(base + "/kv_event_sources", headers=headers)
-            with urllib.request.urlopen(req, timeout=5) as r:
+            with nofollow.urlopen(req, timeout=5) as r:
                 info = json.loads(r.read())
         except (OSError, ValueError) as exc:
             self.engine_notes.append(f"could not read vLLM's /kv_event_sources ({type(exc).__name__}; it needs "
@@ -1078,7 +1079,7 @@ class PrefixwiseProxy:
         headers = self._engine_auth()
         try:
             req = urllib.request.Request(base + "/server_info", headers=headers)
-            with urllib.request.urlopen(req, timeout=5) as r:
+            with nofollow.urlopen(req, timeout=5) as r:
                 info = json.loads(r.read())
         except (OSError, ValueError):
             return  # _check_sglang says why, when it runs
@@ -1109,7 +1110,7 @@ class PrefixwiseProxy:
         headers = self._engine_auth()
         try:
             req = urllib.request.Request(base + "/server_info", headers=headers)
-            with urllib.request.urlopen(req, timeout=5) as r:
+            with nofollow.urlopen(req, timeout=5) as r:
                 info = json.loads(r.read())
         except (OSError, ValueError) as exc:
             self.engine_notes.append(f"could not read SGLang /server_info ({type(exc).__name__}"
@@ -2174,11 +2175,14 @@ class PrefixwiseProxy:
         req = urllib.request.Request(self.target("anthropic" if anthropic else "openai", raw_path),
                                      method=method, data=body or None, headers=headers)
         try:
-            with urllib.request.urlopen(req, timeout=UPSTREAM_TIMEOUT) as resp:
+            with nofollow.urlopen(req, timeout=UPSTREAM_TIMEOUT) as resp:
                 self._upstream.headers = relay_headers(resp.headers)
                 return resp.status, resp.headers.get("Content-Type", "application/json"), resp.read()
         except urllib.error.HTTPError as exc:
             self._upstream.headers = relay_headers(exc.headers)
+            note = nofollow.redirect_note(exc)
+            if note:
+                return 502, "application/json", json.dumps(_error(502, note)).encode()
             return exc.code, exc.headers.get("Content-Type", "application/json"), exc.read() or b""
         except (urllib.error.URLError, TimeoutError, OSError) as exc:
             return 502, "application/json", json.dumps(_error(502, f"upstream unreachable: {exc}")).encode()
@@ -2255,6 +2259,9 @@ class PrefixwiseProxy:
 
     @staticmethod
     def _http_error(exc: urllib.error.HTTPError) -> tuple[int, dict]:
+        note = nofollow.redirect_note(exc)
+        if note:
+            return 502, _error(502, note)
         raw = exc.read() or b""
         try:
             return exc.code, json.loads(raw)
@@ -2273,7 +2280,7 @@ class PrefixwiseProxy:
                                            request_id, session_id, api, has_cache_breakpoint(body), body)
         req = self._upstream_request(provider, body, request_id, session_id, client_headers, api, route)
         try:
-            with urllib.request.urlopen(req, timeout=UPSTREAM_TIMEOUT) as resp:
+            with nofollow.urlopen(req, timeout=UPSTREAM_TIMEOUT) as resp:
                 self._upstream.headers = relay_headers(resp.headers)
                 return resp.status, json.loads(resp.read() or b"{}")
         except urllib.error.HTTPError as exc:
@@ -2319,7 +2326,7 @@ class PrefixwiseProxy:
                                          ctx["upstream_session_id"] or ctx["session_id"],
                                          ctx["headers"], api, ctx.get("route"))
             try:
-                resp = urllib.request.urlopen(req, timeout=UPSTREAM_TIMEOUT)
+                resp = nofollow.urlopen(req, timeout=UPSTREAM_TIMEOUT)
                 ctx["upstream_headers"] = relay_headers(resp.headers)
                 self.response_started(ctx)
                 if attempt == 2:

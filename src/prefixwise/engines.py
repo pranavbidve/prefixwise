@@ -595,6 +595,8 @@ def probe_upstream(upstream_url: str, timeout: float = 1.5, api_key: str | None 
     import urllib.parse
     import urllib.request
 
+    from . import nofollow
+
     base = upstream_url.rstrip("/").removesuffix("/v1")
     out: dict = {"engine": None, "version": None, "publishes_events": None, "cache_report": None, "notes": []}
     if host_in(base, CLOUD_HOSTS):
@@ -605,7 +607,7 @@ def probe_upstream(upstream_url: str, timeout: float = 1.5, api_key: str | None 
         """(status, parsed JSON or None); None, None when unreachable."""
         try:
             req = urllib.request.Request(base + path, headers=headers)
-            with urllib.request.urlopen(req, timeout=timeout) as r:
+            with nofollow.urlopen(req, timeout=timeout) as r:
                 raw = r.read()
             try:
                 return r.status, _json.loads(raw)
