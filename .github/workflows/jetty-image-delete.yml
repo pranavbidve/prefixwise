@@ -1,0 +1,63 @@
+name: "Jetty benchmark image: delete"
+
+# Manual only. Deletes a benchmark image package that jetty-image.yml pushed to GHCR, every tag in it
+# (for prefixwise-jetty-swebench: every task's image), once its Jetty runs are done. Green only when
+# GitHub confirms the package is gone. Uses the workflow's own token: a package this repository's
+# workflow published grants the repository admin access to it. If GitHub refuses, the summary says so, and
+# the package is deleted by hand: Packages > <name> > Package settings > Delete this package.
+
+on:
+  workflow_dispatch:
+    inputs:
+      package:
+        description: "The package to delete"
+        required: true
+        type: choice
+        options:
+          - prefixwise-jetty-swebench
+          - prefixwise-jetty
+      confirm:
+        description: "Type the package name again to confirm"
+        required: true
+
+permissions:
+  contents: read
+  packages: write
+
+jobs:
+  delete:
+    if: github.ref == format('refs/heads/{0}', github.event.repository.default_branch)
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: Delete
+        env:
+          PACKAGE: ${{ inputs.package }}
+          CONFIRM: ${{ inputs.confirm }}
+          OWNER: ${{ github.repository_owner }}
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -uo pipefail
+          [ "$PACKAGE" = "$CONFIRM" ] || { echo "confirm does not match the package name: nothing deleted"; exit 1; }
+          case "$PACKAGE" in prefixwise-jetty|prefixwise-jetty-swebench) ;; *) echo "not a benchmark package"; exit 1 ;; esac
+          # the owner's kind decides the API path (a user's packages or an organization's)
+          kind="$(gh api "/users/$OWNER" --jq .type)" || { echo "could not read the owner $OWNER"; exit 1; }
+          if [ "$kind" = Organization ]; then base="/orgs/$OWNER/packages/container/$PACKAGE"
+          else base="/users/$OWNER/packages/container/$PACKAGE"; fi
+          status() { gh api -i "$@" 2>/dev/null | head -n 1 | awk '{print $2}'; }
+          got="$(status "$base")"
+          if [ "$got" = 404 ]; then
+            echo "No package \`$PACKAGE\` (already deleted)." >> "$GITHUB_STEP_SUMMARY"; exit 0
+          fi
+          [ "$got" = 200 ] || { echo "Reading the package answered HTTP ${got:-none}: nothing deleted." | tee -a "$GITHUB_STEP_SUMMARY"; exit 1; }
+          tags="$(gh api --paginate "$base/versions?per_page=100" --jq '.[].metadata.container.tags | join(",")' 2>/dev/null | paste -sd' ' -)"
+          gone="$(status -X DELETE "$base")"
+          if [ "$gone" = 204 ] && [ "$(status "$base")" = 404 ]; then
+            echo "Deleted package \`ghcr.io/$OWNER/$PACKAGE\` (tags: ${tags:-none})." >> "$GITHUB_STEP_SUMMARY"
+          else
+            {
+              echo "GitHub did not delete \`ghcr.io/$OWNER/$PACKAGE\` with this workflow's token (HTTP ${gone:-none})."
+              echo "Delete it by hand: Packages > $PACKAGE > Package settings > Delete this package."
+            } >> "$GITHUB_STEP_SUMMARY"
+            exit 1
+          fi
