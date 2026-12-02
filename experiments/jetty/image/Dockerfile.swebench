@@ -1,0 +1,32 @@
+# opencode on a SWE-bench Verified task, through the Prefixwise proxy (arm SO; experiments/jetty/README.md).
+#
+# Built on SWE-bench's own public image for the task (BASE, pinned by digest in
+# experiments/jetty/swebench/instances/<instance_id>.json): Ubuntu 22.04, the repo at /testbed at the
+# task's base commit, its conda env `testbed`, and conda's base Python 3.11 first on PATH. On top of it:
+#   - Node 22 (nodejs.org's release) and opencode 1.19.6, the version opencode-wrapper.sh was checked against
+#   - prefixwise==0.13.0 in conda's base Python (the task's `testbed` env is not touched)
+#   - /opt/prefixwise/bin/opencode (opencode-wrapper.sh) first on PATH, with opencode_route.py and
+#     pw_collect.py beside it
+# Arm S (Claude Code) runs on SWE-bench's image itself, with nothing added.
+#
+#   docker build -f experiments/jetty/image/Dockerfile.swebench --build-arg BASE=<instance image> \
+#       -t ghcr.io/<owner>/prefixwise-jetty-swebench:<instance>-0.13.0-1 experiments/jetty/image
+
+ARG BASE
+FROM ${BASE}
+
+# Node from nodejs.org's own release, pinned (the base has curl and xz)
+ARG NODE_VERSION=22.12.0
+RUN curl -fsSL "https://nodejs.org/dist/v${NODE_VERSION}/node-v${NODE_VERSION}-linux-x64.tar.xz" \
+      | tar -xJ -C /usr/local --strip-components=1 --exclude CHANGELOG.md --exclude LICENSE --exclude README.md && \
+    node --version
+ARG OPENCODE_VERSION=1.19.6
+RUN npm install -g "opencode-ai@${OPENCODE_VERSION}" && npm cache clean --force
+RUN /opt/miniconda3/bin/python3 -m pip install --no-cache-dir "prefixwise==0.13.0"
+
+COPY pw_collect.py opencode_route.py /opt/prefixwise/
+COPY opencode-wrapper.sh /opt/prefixwise/bin/opencode
+RUN chmod 0755 /opt/prefixwise/bin/opencode /opt/prefixwise/pw_collect.py /opt/prefixwise/opencode_route.py
+ENV PATH="/opt/prefixwise/bin:${PATH}"
+
+WORKDIR /testbed

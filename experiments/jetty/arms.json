@@ -81,6 +81,29 @@
       }
     }
   },
+  "S": {
+    "label": "Claude Code on a SWE-bench Verified task (--swebench), on SWE-bench's own public image for it, nothing added (no proxy); Prefixwise reads Claude Code's logs",
+    "swebench": true,
+    "init_params": {
+      "snapshot": "",
+      "image": "{swebench_image}"
+    }
+  },
+  "SO": {
+    "label": "opencode on a SWE-bench Verified task (--swebench) through the Prefixwise proxy, fixes off: SWE-bench's image with opencode and its wrapper added (image/Dockerfile.swebench, given with --image)",
+    "swebench": true,
+    "role": "observe",
+    "init_params": {
+      "snapshot": "",
+      "image": "ghcr.io/REPLACE_ME/prefixwise-jetty-swebench:INSTANCE-0.13.0-1",
+      "agent": "opencode",
+      "model": "anthropic/claude-haiku-5.5",
+      "model_provider": "openrouter",
+      "agent_env": {
+        "PREFIXWISE_MODE": "observe"
+      }
+    }
+  },
   "B_hosted": {
     "label": "fixes on, no image: agent_env points Claude Code at a prefixwise serve --optimize you host (see README)",
     "fixes_on": true,

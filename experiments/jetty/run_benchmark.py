@@ -79,6 +79,15 @@ PRICES = HERE.parents[1] / "src" / "prefixwise" / "prices.json"  # Prefixwise's 
 TOKEN_ENV = "JETTY_API_TOKEN"
 DEFAULT_TASK = "prefixwise-cache-bench"
 ZIP_NAME = "ledgerlite-task.zip"
+# SWE-bench Verified tasks (README, "SWE-bench Verified"): one Jetty task per instance, from the template,
+# graded by swebench/grade.py, which Jetty clones from this repository at --checks-ref after the agent exits.
+SWEBENCH = HERE / "swebench"
+SWEBENCH_TEMPLATE = SWEBENCH / "RUNBOOK.template.md"
+SWEBENCH_ZIP_NAME = "prefixwise-tools.zip"
+CHECKS_REPO_URL = "https://github.com/tejachavali/prefixwise"
+SWEBENCH_IMAGE_SLOT = "{swebench_image}"  # an arm's image: SWE-bench's own image for the instance
+_INSTANCE_ID = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,99}__[A-Za-z0-9_.-]{1,100}")
+_GIT_SHA = re.compile(r"[0-9a-f]{40}")
 
 # =====================================================================================
 # JETTY API. Everything this script assumes about Jetty is in this block.
@@ -313,6 +322,8 @@ PLANS = {
     "agents-smoke": {"arms": "C,O", "n": 2, "max_runs": 4},  # Codex and opencode, default snapshot, no image
     "opencode-smoke": {"arms": "O_observe", "n": 1, "max_runs": 1},  # opencode through the proxy (--image)
     "opencode": {"arms": "O_observe,O_fixes", "n": 2, "max_runs": 4},  # fixes off against on (--image)
+    "swebench-smoke": {"arms": "S", "n": 1, "max_runs": 1},  # Claude Code on SWE-bench's image (--swebench)
+    "swebench": {"arms": "S,SO", "n": 1, "max_runs": 2},  # and opencode through the proxy (--swebench, --image)
 }
 DEFAULTS = {"arms": "A_observe,B", "n": 4, "max_runs": 8}
 IMAGE_REF = re.compile(r"[a-z0-9][a-z0-9._/-]*[a-z0-9](:[A-Za-z0-9_][A-Za-z0-9_.-]{0,127}|@sha256:[0-9a-f]{64})")
@@ -524,7 +535,34 @@ def frontmatter(text: str) -> dict:
     return out
 
 
-def task_workflow(runbook_text: str) -> dict:
+def load_instance(instance_id: str) -> dict:
+    """A frozen SWE-bench Verified task, swebench/instances/<instance_id>.json (make_instances.py)."""
+    if not _INSTANCE_ID.fullmatch(instance_id or ""):
+        raise SystemExit(f"not a SWE-bench instance id: {instance_id!r}")
+    path = SWEBENCH / "instances" / f"{instance_id}.json"
+    if not path.is_file():
+        have = sorted(p.stem for p in (SWEBENCH / "instances").glob("*.json"))
+        raise SystemExit(f"no {path.relative_to(HERE)} (have: {', '.join(have) or 'none'}; make_instances.py adds one)")
+    return json.loads(path.read_text())
+
+
+def swebench_runbook(inst: dict) -> str:
+    """The runbook for one SWE-bench instance: the template, with the issue quoted as an indented block (its own
+    headings and code fences stay text, never runbook structure)."""
+    issue = inst["problem_statement"].replace("\r\n", "\n").replace("\r", "\n").strip("\n")
+    quoted = "\n".join(("    " + line) if line.strip() else "" for line in issue.split("\n"))
+    text = SWEBENCH_TEMPLATE.read_text()
+    for slot, value in (("__INSTANCE_ID__", inst["instance_id"]), ("__REPO__", inst["repo"])):
+        text = text.replace(slot, value)
+    return text.replace("__PROBLEM_STATEMENT__", quoted)
+
+
+def swebench_task(instance_id: str) -> str:
+    """The Jetty task for an instance: prefixwise-swe-<instance id, lower case, - for anything else>."""
+    return "prefixwise-swe-" + re.sub(r"[^a-z0-9-]+", "-", instance_id.lower()).strip("-")
+
+
+def task_workflow(runbook_text: str, sources: list[dict] | None = None) -> dict:
     """The runbook task's workflow: one `runbook` step reading its settings through init_params
     (docs: machine-instructions "Creating tasks"; sandboxes "Make it the task's default").
     runbook_evals_version 2 is what makes Jetty run the Code Checks and compute a verdict
@@ -534,7 +572,7 @@ def task_workflow(runbook_text: str) -> dict:
         "instruction": runbook_text, "agent": fm.get("agent", "claude-code"), "model": fm.get("model"),
         "model_provider": fm.get("model_provider"), "snapshot": fm.get("snapshot", "python312-uv"),
         "vars": {}, "file_paths": [], "strict_evaluation": bool(fm.get("strict_evaluation", False)),
-        "code_checks": {"sources": [], "timeout_sec": fm.get("code_checks_timeout_sec", 300)},
+        "code_checks": {"sources": sources or [], "timeout_sec": fm.get("code_checks_timeout_sec", 300)},
         "runbook_evals_version": 2,
     }
     run = {
@@ -569,11 +607,12 @@ def variant_runbook(text: str, agent: str) -> str:
     return out
 
 
-def build_zip() -> bytes:
-    """The run's attachment: ledgerlite/ and pw_collect.py. Byte-identical on every build."""
+def build_zip(with_project: bool = True) -> bytes:
+    """The run's attachment: ledgerlite/ and pw_collect.py (a SWE-bench task: pw_collect.py only; its project
+    is in the image). Byte-identical on every build."""
     buf = io.BytesIO()
     files = sorted(p for p in PROJECT.rglob("*") if p.is_file() and "__pycache__" not in p.parts
-                   and p.suffix not in (".pyc", ".pyo"))
+                   and p.suffix not in (".pyc", ".pyo")) if with_project else []
     with zipfile.ZipFile(buf, "w", zipfile.ZIP_DEFLATED) as z:
         for p in files + [COLLECTOR]:
             name = ("ledgerlite/" + p.relative_to(PROJECT).as_posix()) if p != COLLECTOR else "tools/pw_collect.py"
@@ -958,14 +997,24 @@ def out_dir(base: Path) -> Path:
 
 
 def deployed_runbook(a) -> str:
-    """The runbook a task is deployed from: RUNBOOK.md, or its variant for --agent."""
+    """The runbook a task is deployed from: RUNBOOK.md, or its variant for --agent, or a SWE-bench
+    instance's (--swebench)."""
+    if getattr(a, "swebench", None):
+        if getattr(a, "agent", None):
+            raise SystemExit("--swebench takes no --agent: a run's agent override picks the agent")
+        return swebench_runbook(load_instance(a.swebench))
     text = RUNBOOK.read_text()
     agent = getattr(a, "agent", None)
     return variant_runbook(text, agent) if agent and agent != frontmatter(text).get("agent") else text
 
 
 def per_agent_task(a) -> None:
-    """--agent codex, with the default task name: the task is prefixwise-cache-bench-codex."""
+    """--agent codex, with the default task name: the task is prefixwise-cache-bench-codex; --swebench X:
+    prefixwise-swe-<x>."""
+    if getattr(a, "swebench", None):
+        if a.task == DEFAULT_TASK:
+            a.task = swebench_task(a.swebench)
+        return
     agent = getattr(a, "agent", None)
     if agent and agent != frontmatter(RUNBOOK.read_text()).get("agent") and a.task == DEFAULT_TASK:
         a.task = f"{DEFAULT_TASK}-{agent}"
@@ -974,9 +1023,18 @@ def per_agent_task(a) -> None:
 def cmd_deploy(a, api: Api) -> int:
     per_agent_task(a)
     text = deployed_runbook(a)
-    wf = task_workflow(text)
+    sources = None
+    if getattr(a, "swebench", None):
+        if not _GIT_SHA.fullmatch(getattr(a, "checks_ref", None) or ""):
+            say("--swebench needs --checks-ref: the full commit of this repository, on GitHub, whose "
+                "experiments/jetty/swebench the checks run (git rev-parse origin/main)", sys.stderr)
+            return 2
+        # Jetty clones it to /app/checks/swe after the agent exits (code-checks: git sources)
+        sources = [{"name": "swe", "type": "git", "url": CHECKS_REPO_URL, "ref": a.checks_ref}]
+    wf = task_workflow(text, sources)
     description = (f"Prefixwise benchmark: an agent ({wf['init_params']['agent']} by default) fixes the failing "
-                   "tests in a small Python project")
+                   "tests in a small Python project") if not sources else (
+                   f"Prefixwise benchmark: SWE-bench Verified {a.swebench}, graded by its hidden tests")
     # is_chat_flow as the create-runbook skill sends it (to confirm with Jetty whether it matters here)
     flags = {"has_file_uploads": True, "is_chat_flow": True}
     try:
@@ -989,8 +1047,10 @@ def cmd_deploy(a, api: Api) -> int:
         api.call("task_post", workspace=a.workspace,
                  json_body={"name": a.task, "description": description, "workflow": wf, "is_private": True, **flags})
     if not api.dry_run:
-        say(f"Task {a.workspace}/{a.task} is deployed from {RUNBOOK.name}"
-            + (f", with {wf['init_params']['agent']} in its frontmatter." if text != RUNBOOK.read_text() else "."))
+        say(f"Task {a.workspace}/{a.task} is deployed from "
+            + (f"{SWEBENCH_TEMPLATE.name} for {a.swebench}, its checks from {CHECKS_REPO_URL} at {a.checks_ref}."
+               if sources else RUNBOOK.name
+               + (f", with {wf['init_params']['agent']} in its frontmatter." if text != RUNBOOK.read_text() else ".")))
     return 0
 
 
@@ -1007,18 +1067,29 @@ def resolve(a) -> None:
 
 def cmd_run(a, api: Api, send_sleep=time.sleep, now=time.time) -> int:
     resolve(a)
+    per_agent_task(a)
     names = [n.strip() for n in a.arms.split(",") if n.strip()]
     arms = load_arms(Path(a.arms_file), names)
+    swe = getattr(a, "swebench", None)
+    mismatched = [n for n in names if bool(arms[n].get("swebench")) != bool(swe)]
+    if mismatched:
+        say(f"Refusing: arm(s) {', '.join(mismatched)} " + ("are not SWE-bench arms (S, SO)" if swe else
+            "run a SWE-bench task: pass --swebench <instance id>"), sys.stderr)
+        return 2
+    inst = load_instance(swe) if swe else None
     if a.image:
         if not IMAGE_REF.fullmatch(a.image) or a.image.endswith(":latest"):
             say(f"Refusing --image {a.image!r}: give a pinned reference, e.g. "
                 "ghcr.io/<owner>/prefixwise-jetty:0.13.0-1 (a version tag, not latest).", sys.stderr)
             return 2
         for arm in arms.values():
-            if "image" in (arm.get("init_params") or {}):
+            if "REPLACE_ME" in str((arm.get("init_params") or {}).get("image", "")):
                 arm["init_params"]["image"] = a.image
+    for arm in arms.values():
+        if inst and (arm.get("init_params") or {}).get("image") == SWEBENCH_IMAGE_SLOT:
+            arm["init_params"]["image"] = inst["image"]
     todo = plan(names, a.n)
-    fm = frontmatter(RUNBOOK.read_text())
+    fm = frontmatter(deployed_runbook(a))
     model = a.model or fm.get("model")
     provider = a.model_provider or fm.get("model_provider")
     runtimes = {n: arm_runtime(arms[n], a.model, a.model_provider, fm) for n in names}
@@ -1066,11 +1137,12 @@ def cmd_run(a, api: Api, send_sleep=time.sleep, now=time.time) -> int:
             say(f"Refusing, nothing sent: {what}.", sys.stderr)
             return 2
         say(f"(dry run) a real run would refuse: {what}.")
-    blob = build_zip()
+    blob = build_zip(with_project=not swe)
+    zip_name = SWEBENCH_ZIP_NAME if swe else ZIP_NAME
     digest = hashlib.sha256(blob).hexdigest()
     if api.dry_run:
         say("\nDry run: nothing is sent. The requests, in order (the token is never shown):")
-        api.call("upload", upload=(ZIP_NAME, blob))
+        api.call("upload", upload=(zip_name, blob))
         for arm, index in todo:
             body = {"init_params": run_init_params(arms[arm], ["<storage path from the upload>"],
                                                    a.model, a.model_provider)}
@@ -1093,7 +1165,7 @@ def cmd_run(a, api: Api, send_sleep=time.sleep, now=time.time) -> int:
     runner.save_manifest({"zip_sha256": digest, "model": model, "model_provider": provider,
                           "arm_runtime": runtimes, "ceiling_usd": ceilings})
     try:
-        uploaded = api.call("upload", upload=(ZIP_NAME, blob))
+        uploaded = api.call("upload", upload=(zip_name, blob))
     except ApiError as exc:
         say(f"upload failed: {exc}", sys.stderr)
         return 1
@@ -1236,7 +1308,9 @@ def cmd_preflight(a, api: Api) -> int:
         same = isinstance(init.get("instruction"), str) and init["instruction"] == runbook
         keys = ("agent", "model", "model_provider", "snapshot", "runbook_evals_version")
         say("- task: " + ", ".join(f"{k}={init.get(k)}" for k in keys)
-            + f"; instruction matches RUNBOOK.md{' (--agent variant)' if runbook != RUNBOOK.read_text() else ''}: "
+            + "; instruction matches " + (f"the {a.swebench} runbook" if getattr(a, "swebench", None) else
+                                          f"RUNBOOK.md{' (--agent variant)' if runbook != RUNBOOK.read_text() else ''}")
+            + ": "
             + ("yes" if same else "no (run `deploy`)"))
         schema, err = _get(api, "init_schema", workspace=a.workspace, task=a.task)
         if err:
@@ -1298,12 +1372,17 @@ def parser() -> argparse.ArgumentParser:
 
     agent_help = ("deploy a separate task for one agent (the default task name gets -<agent>): RUNBOOK.md with "
                   "that agent and its model in the frontmatter. Not needed when a run's agent override takes")
+    swe_help = ("a SWE-bench Verified task from swebench/instances/ (its own task, prefixwise-swe-<id>, unless --task "
+                "names one)")
     d = sub.add_parser("deploy", help="create or update the task from RUNBOOK.md")
     common(d)
     d.add_argument("--agent", choices=sorted(AGENT_DEFAULTS), help=agent_help)
+    d.add_argument("--swebench", metavar="INSTANCE_ID", help=swe_help)
+    d.add_argument("--checks-ref", help="with --swebench: the commit of this repository on GitHub the checks run from")
     pf = sub.add_parser("preflight", help="read-only checks (GETs only): the trial, the model catalog, the task")
     common(pf)
     pf.add_argument("--agent", choices=sorted(AGENT_DEFAULTS), help="check the --agent task deploy made")
+    pf.add_argument("--swebench", metavar="INSTANCE_ID", help="check the SWE-bench task deploy made")
     pf.add_argument("--provider", choices=sorted(PROVIDERS))
     pf.add_argument("--model")
     pf.add_argument("--model-provider")
@@ -1311,11 +1390,12 @@ def parser() -> argparse.ArgumentParser:
     common(r)
     r.add_argument("--plan", choices=sorted(PLANS),
                    help="a ready plan (README): free-smoke, observe-smoke, free, free-baseline, agents-smoke, "
-                        "opencode-smoke, opencode")
+                        "opencode-smoke, opencode, swebench-smoke, swebench")
     r.add_argument("--image", help="the benchmark image for the arms that use one, e.g. "
                                    "ghcr.io/<owner>/prefixwise-jetty:0.13.0-1 (public, pinned)")
     r.add_argument("--arms", help=f"arms from arms.json, comma-separated (default {DEFAULTS['arms']})")
     r.add_argument("--arms-file", default=str(ARMS))
+    r.add_argument("--swebench", metavar="INSTANCE_ID", help=swe_help + "; for arms S and SO")
     r.add_argument("-n", type=_positive(int), help=f"runs per arm (default {DEFAULTS['n']})")
     r.add_argument("--concurrency", type=_positive(int), default=2, help="runs at a time (default 2)")
     r.add_argument("--max-runs", type=_positive(int), help=f"runs started, at most (default {DEFAULTS['max_runs']})")

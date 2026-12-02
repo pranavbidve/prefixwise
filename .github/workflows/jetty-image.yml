@@ -1,9 +1,12 @@
 name: Jetty benchmark image
 
 # Manual only, and only from the default branch. Builds experiments/jetty/image and pushes it to
-# ghcr.io/<repository owner>/prefixwise-jetty:<tag> with the workflow's own token.
+# ghcr.io/<repository owner>/prefixwise-jetty:<tag> with the workflow's own token. With
+# swebench_instance, it builds image/Dockerfile.swebench on SWE-bench's own image for that task
+# (pinned in experiments/jetty/swebench/instances/<id>.json) and pushes
+# ghcr.io/<owner>/prefixwise-jetty-swebench:<instance>-<tag> (arm SO).
 # A new GHCR package is private: make it public (package settings) before Jetty can pull it.
-# See experiments/jetty/README.md, "The image".
+# jetty-image-delete.yml deletes these packages again. See experiments/jetty/README.md, "The image".
 
 on:
   workflow_dispatch:
@@ -12,6 +15,10 @@ on:
         description: "Image tag, e.g. 0.13.0-1 (a version, not latest)"
         required: true
         default: "0.13.0-1"
+      swebench_instance:
+        description: "Optional: a SWE-bench instance in experiments/jetty/swebench/instances, e.g. sympy__sympy-14248"
+        required: false
+        default: ""
 
 permissions:
   contents: read
@@ -22,7 +29,7 @@ jobs:
     # the image Jetty pulls is built from reviewed code only
     if: github.ref == format('refs/heads/{0}', github.event.repository.default_branch)
     runs-on: ubuntu-latest
-    timeout-minutes: 30
+    timeout-minutes: 45
     steps:
       - uses: actions/checkout@v4
         with:
@@ -30,15 +37,31 @@ jobs:
       - name: Build
         env:  # inputs reach the script as variables, never pasted into it
           TAG: ${{ inputs.tag }}
+          INSTANCE: ${{ inputs.swebench_instance }}
           OWNER: ${{ github.repository_owner }}
         run: |
           set -euo pipefail
           if [[ ! "$TAG" =~ ^[A-Za-z0-9_][A-Za-z0-9_.-]{0,127}$ || "$TAG" == latest ]]; then
             echo "bad tag: give a version such as 0.13.0-1"; exit 1
           fi
-          IMAGE="ghcr.io/${OWNER,,}/prefixwise-jetty:$TAG"
-          # built before any registry credential is on the runner
-          docker build -t "$IMAGE" experiments/jetty/image
+          if [ -z "$INSTANCE" ]; then
+            IMAGE="ghcr.io/${OWNER,,}/prefixwise-jetty:$TAG"
+            # built before any registry credential is on the runner
+            docker build -t "$IMAGE" experiments/jetty/image
+          else
+            if [[ ! "$INSTANCE" =~ ^[A-Za-z0-9][A-Za-z0-9_.-]{0,99}__[A-Za-z0-9_.-]{1,100}$ ]]; then
+              echo "bad instance id"; exit 1
+            fi
+            SPEC="experiments/jetty/swebench/instances/$INSTANCE.json"
+            test -f "$SPEC" || { echo "no $SPEC"; exit 1; }
+            BASE="$(python3 -c 'import json, sys; print(json.load(open(sys.argv[1]))["image"])' "$SPEC")"
+            [[ "$BASE" =~ ^docker\.io/swebench/sweb\.eval\.x86_64\.[A-Za-z0-9_.-]+@sha256:[0-9a-f]{64}$ ]] \
+              || { echo "unexpected base image: $BASE"; exit 1; }
+            IMAGE="ghcr.io/${OWNER,,}/prefixwise-jetty-swebench:$INSTANCE-$TAG"
+            [ "${#INSTANCE}" -le 110 ] || { echo "instance id too long for a tag"; exit 1; }
+            docker build -f experiments/jetty/image/Dockerfile.swebench --build-arg "BASE=$BASE" -t "$IMAGE" \
+              experiments/jetty/image
+          fi
           echo "IMAGE=$IMAGE" >> "$GITHUB_ENV"
       - name: Push
         env:
@@ -53,6 +76,7 @@ jobs:
           {
             echo "Pushed \`$IMAGE\`, digest \`$DIGEST\` (pass the digest to --image to pin the contents)."
             echo "If this is the package's first push, it is private: open the package's settings on GitHub"
-            echo "(Packages > prefixwise-jetty > Package settings > Change visibility) and make it public."
+            echo "(Packages > ${IMAGE#*/*/} without its tag > Package settings > Change visibility) and make it public."
+            echo "When the runs are done, delete it with the 'Jetty benchmark image: delete' workflow."
             echo "Then: run_benchmark.py run ... --image $DIGEST"
           } >> "$GITHUB_STEP_SUMMARY"

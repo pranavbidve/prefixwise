@@ -155,6 +155,55 @@ or O_fixes run only if the wrapper ran in the arm's mode and the proxy recorded 
 to hold them against, the proxy's count is the run's count. The proxy's own cost is read from O against
 O_observe (the same agent), not from arm A.
 
+## SWE-bench Verified (arms S and SO). Not yet run
+
+`ledgerlite` is a small task of our own: every agent finished it in a few minutes with nothing to fix in its
+cache use. Arms S and SO run tasks from [SWE-bench Verified](https://www.swebench.com) instead: real GitHub
+issues in real Python projects, each graded by the project's own hidden tests, the benchmark coding agents
+are compared on. Longer sessions, more turns and real test runs are where cache misses show up, if they do.
+
+- **The tasks** (`swebench/instances/<id>.json`, written by `swebench/make_instances.py` from the dataset's
+  test split): the issue text (all the agent is given), the base commit, the tests that decide
+  (`FAIL_TO_PASS`, `PASS_TO_PASS`), the eval script SWE-bench's own harness writes for the task (swebench
+  4.1.0), and SWE-bench's public image for the task on Docker Hub, pinned by digest. Two so far:
+  `sympy__sympy-14248` (rated "1-4 hours") and `pytest-dev__pytest-7490` (rated "15 min - 1 hour", a 23 KB
+  issue). Each image is about 1 GB to pull and 4 GB unpacked, inside Jetty's fixed 10 GB disk.
+- **The runbook** (`swebench/RUNBOOK.template.md`): one Jetty task per instance, `prefixwise-swe-<id>`
+  (`deploy --swebench <id> --checks-ref <commit>`). The issue is quoted as an indented block, so its own
+  headings and code fences stay text. The agent works in `/testbed` in the task's conda env `testbed`, with
+  30 minutes.
+- **The grading** (`swebench/grade.py`, the `tests-pass` check): Jetty clones this repository at
+  `--checks-ref` to `/app/checks/swe` after the agent exits (code-checks: git sources), so the agent never
+  sees the hidden tests; the check runs the task's eval script in the sandbox as the agent left it and grades
+  the log with SWE-bench's own parsing and rules (copied; standard library only). Checked against
+  swebench 4.1.0's grader on both tasks, in SWE-bench's images: with the real fix, RESOLVED_FULL (2/2 and
+  433/433; 2/2 and 78/78); with nothing changed, RESOLVED_NO. Those logs are the tests' fixtures.
+- **S: Claude Code on SWE-bench's own image**, nothing added. Prefixwise reads Claude Code's logs, as in A.
+- **SO: opencode through the Prefixwise proxy**, on SWE-bench's image with Node 22, opencode 1.19.6,
+  Prefixwise 0.13.0 (in conda's base Python, not the task's env) and the `opencode` wrapper added
+  (`image/Dockerfile.swebench`; checked locally on the pytest task: opencode's requests went through the
+  wrapper and the proxy, and the summary is the proxy's, credited to opencode).
+
+To run them (5 of the free plan's runs):
+
+```bash
+# the checks run from a commit of this repository on GitHub that has swebench/
+python3 -I experiments/jetty/run_benchmark.py deploy --workspace <ws> --swebench sympy__sympy-14248 --checks-ref <commit>
+python3 -I experiments/jetty/run_benchmark.py deploy --workspace <ws> --swebench pytest-dev__pytest-7490 --checks-ref <commit>
+# 1. one Claude Code run first: does Jetty start the agent in SWE-bench's image, does the grading work?
+python3 -I experiments/jetty/run_benchmark.py run --workspace <ws> --plan swebench-smoke --swebench sympy__sympy-14248
+# 2. SO's image, per task: the "Jetty benchmark image" workflow with swebench_instance=<id>; make the
+#    package public; then S and SO on each task
+python3 -I experiments/jetty/run_benchmark.py run --workspace <ws> --plan swebench --swebench <id> \
+    --image ghcr.io/<owner>/prefixwise-jetty-swebench:<id>-0.13.0-1
+# 3. when the runs are done: the "Jetty benchmark image: delete" workflow deletes the package
+```
+
+**To confirm** on the first S run: that Jetty installs and starts Claude Code in SWE-bench's image (Ubuntu
+22.04 with curl, git and conda's Python first on `PATH`, but no Node), that the check's profile-less shell
+finds `python3`, and that the eval script finishes inside the 900-second check limit (about 10 seconds
+locally for both tasks, plus `pip install -e .` for sympy).
+
 ## Is arm B possible on Jetty?
 
 What the docs say:
@@ -277,6 +326,9 @@ and says so.
 | `image/claude-wrapper.sh` | The `claude` wrapper in the image |
 | `image/opencode-wrapper.sh` | The `opencode` wrapper in the image: opencode through the Prefixwise proxy |
 | `image/opencode_route.py` | Where opencode sends a provider's requests, and the config that points it at the proxy |
+| `image/Dockerfile.swebench` | Arm SO's image: SWE-bench's image for a task, with opencode and its wrapper added |
+| `swebench/` | SWE-bench Verified tasks: the frozen instances, the runbook template, the grader, the tool that freezes them |
+| `../../.github/workflows/jetty-image-delete.yml` | Deletes a benchmark image package from GHCR when its runs are done |
 | `image/pw_collect.py` | Finds Prefixwise and the agent's logs (Claude Code's or Codex's), imports, writes the reports; never fails its caller |
 | `arms.json` | Each arm's `init_params` (with its agent and model, for C and O), and its role |
 | `run_benchmark.py` | Read-only preflight, deploys the task, starts N runs per arm, polls, downloads results. Standard library only |

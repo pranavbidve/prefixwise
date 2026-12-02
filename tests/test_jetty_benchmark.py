@@ -542,7 +542,7 @@ def test_the_image_workflow_is_manual_hardened_and_injection_free():
     wf = (ROOT / ".github" / "workflows" / "jetty-image.yml").read_text()
     assert "on:\n  workflow_dispatch:" in wf and "pull_request" not in wf and "push:" not in wf
     assert "if: github.ref == format('refs/heads/{0}', github.event.repository.default_branch)" in wf
-    assert "persist-credentials: false" in wf and "timeout-minutes: 30" in wf
+    assert "persist-credentials: false" in wf and "timeout-minutes: 45" in wf  # a SWE-bench base is ~4 GB
     assert "permissions:\n  contents: read\n  packages: write" in wf
     assert wf.index("docker build") < wf.index("docker login")  # no credential during the build
     assert "RepoDigests" in wf and "GITHUB_STEP_SUMMARY" in wf
