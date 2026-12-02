@@ -3,9 +3,10 @@
 **Status: one run.** Arm A has run once (2026-12-01: Claude Code on `anthropic/claude-haiku-5.5`
 through `openrouter`, the default snapshot). It passed in 73 s; Prefixwise counted 10 requests with
 an 89.1% cache-read share, and priced them at $0.0256875 against Jetty's estimate of $0.02568748.
-One run is a smoke test, not a result. Nothing else has run: not arms A_observe and B, not the
-image (never built), and **not the agent arms C and O** ("Other agents", below). The kit is tested
-offline (`tests/test_jetty_benchmark.py`, `tests/test_jetty_agents.py`): the task, the checks, the
+One run is a smoke test, not a result. Arms C and O then ran twice each (Codex and opencode, "Other
+agents", below); every run passed. Arms A_observe, B, O_observe and O_fixes have not run, and the
+image has never been built. The kit is tested offline (`tests/test_jetty_benchmark.py`,
+`tests/test_jetty_agents.py`, `tests/test_jetty_opencode.py`): the task, the checks, the
 wrapper, the report collector on synthetic Claude Code and Codex logs, the runner against a fake
 Jetty and local HTTP servers, and the analysis on fixture results. Every Jetty detail below comes
 from Jetty's docs (pages under `https://jetty.io/docs/`, read 2026-12-01) and says which page, or
@@ -46,7 +47,7 @@ list changes order between requests. So B may well cost what A_observe costs, an
 be zero. That would be a real result: Claude Code on Jetty has little for these two fixes to save.
 Arm A's avoidable cost, and its top causes, say what else could be saved and by whom.
 
-## Other agents: Codex (arm C) and opencode (arm O). Not yet run
+## Other agents: Codex (arm C) and opencode (arm O). Run twice each on 2026-12-01
 
 The same runbook and checks, with another agent doing the work. Both arms run on the default
 `python312-uv` snapshot, with no image and no proxy, through `openrouter`:
@@ -106,6 +107,53 @@ $2.25 for Haiku 5.5, so the plan commits to $8.86 against the default `--max-usd
 
 Changing the runbook (Step 10 now says "the agent's own session logs") means the task must be
 deployed again before these runs, and A runs from now on get that wording too.
+
+## opencode through the proxy (arms O_observe and O_fixes). Not yet run
+
+opencode writes no log Prefixwise imports, and Jetty's telemetry for it is best-effort (on both O
+runs it recorded no tokens). So arms O_observe and O_fixes measure opencode the way Prefixwise
+measures any agent live: through its proxy. They run on the benchmark image, whose `opencode` is a
+wrapper (`image/opencode-wrapper.sh`, ahead of npm's bin on `PATH`, as the `claude` wrapper is):
+
+- For `opencode run` (after any global options), it finds the session's provider (`-m`, else the
+  config's `model`) and the base URL opencode would send it to: the provider's `baseURL` in
+  opencode's config, read in opencode's own order (global file, `OPENCODE_CONFIG`, the project's
+  files, then its `.opencode/` folders, up to the git worktree's root, `OPENCODE_CONFIG_CONTENT`
+  last, with `{env:...}` and `{file:...}` replaced), else OpenRouter's own
+  `https://openrouter.ai/api/v1` (`image/opencode_route.py`).
+- It runs opencode under `prefixwise run` (`PREFIXWISE_MODE` from `agent_env`: `observe` for
+  O_observe, `optimize` for O_fixes), which forwards to that base URL, and points opencode at the
+  proxy through `OPENCODE_CONFIG_CONTENT`. opencode 1.19.6 takes a provider's base URL only from its
+  config: it ignores `OPENROUTER_BASE_URL`, and `OPENCODE_CONFIG_CONTENT` overrides a project file's
+  `baseURL` (both checked locally). OpenRouter's optional `HTTP-Referer` and `X-Title` headers are
+  passed on unchanged. A custom provider on an OpenAI-compatible package with a `baseURL` (a gateway
+  of Jetty's own, say) is routed the same way. For the `anthropic` provider, opencode reads
+  `ANTHROPIC_BASE_URL`, which `prefixwise run` sets; when the config gives it a `baseURL`, the proxy
+  forwards there and the config is overridden as above. Any other provider runs plainly, and
+  `wrapper.json` says why. Inside opencode, `OPENAI_BASE_URL` (or `ANTHROPIC_BASE_URL`) is then the
+  proxy's, whose upstream is the session's gateway: a tool that calls that API itself goes there too.
+- After opencode exits, `pw_collect.py --agent opencode` writes the report on the proxy's ledger,
+  which is the run's record (`"source": "proxy"` in the summary; an empty ledger is an error). The
+  Jetty check finds the ledger and the agent in `/app/results/prefixwise` by itself. For Claude Code
+  and Codex nothing changes: their logs are the record, and no logs found is still an error,
+  whatever a proxy saw.
+
+Checked locally with opencode 1.19.6 against a stand-in for an OpenRouter-compatible gateway: the
+requests reached the gateway's `/api/v1/chat/completions` with opencode's own key and headers, and
+the proxy recorded both of opencode's calls (the session's model, and the small model it calls once
+to title the session, `google/gemini-3.8-flash` there). Prefixwise 0.13.0 does not price that title
+call: its Gemini rows price Gemini's own API, not an OpenAI-compatible request. The proxy judges
+opencode's OpenRouter requests as an OpenAI-compatible cache, as it does any OpenRouter traffic.
+
+O_fixes applies `canonical_tools` only: `auto_breakpoints` is for Anthropic's Messages API, and
+opencode reaches OpenRouter through Chat Completions.
+
+**To confirm** on the first O_observe run (`--plan opencode-smoke`, 1 run): that Jetty starts
+opencode through the image's `PATH`; where Jetty's config puts its gateway (`wrapper.json` records
+the `upstream` the wrapper found); and that the proxy saw the requests. `analyze.py` counts an O_observe
+or O_fixes run only if the wrapper ran in the arm's mode and the proxy recorded requests; with no log
+to hold them against, the proxy's count is the run's count. The proxy's own cost is read from O against
+O_observe (the same agent), not from arm A.
 
 ## Is arm B possible on Jetty?
 
@@ -225,8 +273,10 @@ and says so.
 |---|---|
 | `RUNBOOK.md` | The task, in Jetty's runbook format: frontmatter, steps, code checks, checklist, report. One runbook for every arm, so the instruction is byte-identical; arms differ only in `init_params` |
 | `task/ledgerlite/` | The project the agent fixes: a tiny personal-ledger library (5 modules, 23 tests, 14 failing as shipped, 8 bugs in 5 files). Original code, standard library only |
-| `image/Dockerfile` | The sandbox image for arms A_observe, B and A_image |
+| `image/Dockerfile` | The sandbox image for arms A_observe, B, A_image, O_observe and O_fixes |
 | `image/claude-wrapper.sh` | The `claude` wrapper in the image |
+| `image/opencode-wrapper.sh` | The `opencode` wrapper in the image: opencode through the Prefixwise proxy |
+| `image/opencode_route.py` | Where opencode sends a provider's requests, and the config that points it at the proxy |
 | `image/pw_collect.py` | Finds Prefixwise and the agent's logs (Claude Code's or Codex's), imports, writes the reports; never fails its caller |
 | `arms.json` | Each arm's `init_params` (with its agent and model, for C and O), and its role |
 | `run_benchmark.py` | Read-only preflight, deploys the task, starts N runs per arm, polls, downloads results. Standard library only |
@@ -352,10 +402,14 @@ python3 -I experiments/jetty/run_benchmark.py run --workspace <ws> --plan free -
 # 6. The table, for each results folder.
 python3 -I experiments/jetty/analyze.py experiments/jetty/runs/<date> --write
 
-# Other agents (not yet run): redeploy once (the runbook changed), see the 4 requests, then run them.
+# Other agents: redeploy once (the runbook changed), see the 4 requests, then run them.
 python3 -I experiments/jetty/run_benchmark.py deploy --workspace <ws>
 python3 -I experiments/jetty/run_benchmark.py run --workspace <ws> --plan agents-smoke --dry-run
 python3 -I experiments/jetty/run_benchmark.py run --workspace <ws> --plan agents-smoke
+
+# opencode through the proxy, once the image is built and public: 1 x O_observe, then 2 + 2.
+python3 -I experiments/jetty/run_benchmark.py run --workspace <ws> --plan opencode-smoke --image <ref>
+python3 -I experiments/jetty/run_benchmark.py run --workspace <ws> --plan opencode --image <ref>
 
 # The first A run's report files, which the old filter did not download (see below):
 python3 -I experiments/jetty/run_benchmark.py fetch --run-dir experiments/jetty/runs/2026-12-01 --refetch

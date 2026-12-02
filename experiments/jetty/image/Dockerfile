@@ -5,6 +5,8 @@
 # bash, curl and git, Node 22, the Claude Code CLI, python3 for Jetty's checks. On top of it:
 #   - prefixwise==0.13.0 and pytest (Jetty's checks may only rely on what the image has)
 #   - /opt/prefixwise/bin/claude, a wrapper ahead of npm's bin on PATH (claude-wrapper.sh)
+#   - the opencode CLI, and /opt/prefixwise/bin/opencode, its wrapper (opencode-wrapper.sh, with
+#     opencode_route.py), which runs opencode through the Prefixwise proxy (arms O_observe, O_fixes)
 #   - /opt/prefixwise/pw_collect.py, which writes the Prefixwise report after the CLI exits
 #
 # Build and push it somewhere Jetty can pull without logging in (it takes no registry login):
@@ -30,6 +32,9 @@ RUN curl -fsSL https://deb.nodesource.com/setup_22.x | sh - && \
 # version (ask Jetty which) to skip the reinstall. Empty: the latest at build time.
 ARG CLAUDE_CODE_VERSION=
 RUN npm install -g "@anthropic-ai/claude-code${CLAUDE_CODE_VERSION:+@${CLAUDE_CODE_VERSION}}"
+# opencode, pinned to the version its wrapper was checked against (Jetty may still install its own).
+ARG OPENCODE_VERSION=1.19.6
+RUN npm install -g "opencode-ai${OPENCODE_VERSION:+@${OPENCODE_VERSION}}"
 
 # Prefixwise (no runtime dependencies) and pytest for the tests-pass check.
 RUN pip install --no-cache-dir "prefixwise==0.13.0" "pytest==8.3.4"
@@ -39,7 +44,10 @@ RUN pip install --no-cache-dir "prefixwise==0.13.0" "pytest==8.3.4"
 # not in the docs: to confirm with Jetty.
 COPY pw_collect.py /opt/prefixwise/pw_collect.py
 COPY claude-wrapper.sh /opt/prefixwise/bin/claude
-RUN chmod 0755 /opt/prefixwise/bin/claude /opt/prefixwise/pw_collect.py
+COPY opencode-wrapper.sh /opt/prefixwise/bin/opencode
+COPY opencode_route.py /opt/prefixwise/opencode_route.py
+RUN chmod 0755 /opt/prefixwise/bin/claude /opt/prefixwise/bin/opencode /opt/prefixwise/pw_collect.py \
+      /opt/prefixwise/opencode_route.py
 ENV PATH="/opt/prefixwise/bin:${PATH}"
 
 WORKDIR /app
