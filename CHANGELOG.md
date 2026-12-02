@@ -3,7 +3,7 @@
 ## Unreleased
 
 - **Prefixwise no longer follows redirects, so credentials stay with the address you configured.** Python's default HTTP opener follows a redirect and copies every header to the new address except the body's length and type, so an upstream that answered a redirect had the client's `Authorization`, `x-api-key` or `api-key` (or the proxy's `PREFIXWISE_API_KEY`) sent on to whatever host it named. That now never happens for:
-  - **the proxy's upstream calls** (analysed, streamed and passed-through requests). A redirect is answered with a 502 whose message names the address it pointed to: set the upstream URL to that address. It is recorded as a failed request.
+  - **the proxy's upstream calls** (analysed, streamed and passed-through requests). A redirect is answered with a 502 whose message names the address it pointed to: set the upstream URL to that address. An analysed request is recorded as a failed one; a passed-through one (`/v1/models`, `count_tokens`) is not recorded, as before.
   - **the engine checks at startup** (`/server_info`, `/version`, `/kv_event_sources`), which treat a redirect as no answer;
   - **the ClickHouse sink**, which drops a batch it is redirected on, as it does other errors that would never succeed.
   - The collector transport already refused redirects; it now shares the same handler (`prefixwise/nofollow.py`).
