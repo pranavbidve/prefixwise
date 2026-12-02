@@ -54,6 +54,7 @@ class Server:
 
     def close(self):
         self.server.shutdown()
+        self.server.server_close()
 
 
 @pytest.fixture
@@ -75,9 +76,9 @@ def call(url, body=None, headers=None, method="POST"):
                                  headers={"Content-Type": "application/json", **(headers or {})})
     try:
         with urllib.request.urlopen(req, timeout=10) as r:
-            return r.status, r.read()
+            return r.status, r.read(), r.headers
     except urllib.error.HTTPError as e:
-        return e.code, e.read()
+        return e.code, e.read(), e.headers
 
 
 def test_python_s_default_opener_would_send_the_key_on():
@@ -109,30 +110,47 @@ def test_nofollow_raises_on_every_redirect(code, elsewhere):
         redirect.close()
 
 
-def test_redirect_note_is_none_for_other_errors():
-    err = urllib.error.HTTPError("http://x", 404, "nf", None, None)
-    assert nofollow.redirect_note(err) is None
+@pytest.mark.parametrize("code", [300, 304, 305, 404])
+def test_a_status_urllib_does_not_follow_is_not_called_a_redirect(code):
+    redirect = Server(code, "http://127.0.0.1:1")
+    try:
+        with pytest.raises(urllib.error.HTTPError) as info:
+            nofollow.urlopen(urllib.request.Request(redirect.url + "/x"), timeout=10)
+        assert info.value.code == code
+        assert nofollow.redirect_note(info.value) is None
+    finally:
+        redirect.close()
 
 
-@pytest.mark.parametrize("path, body, headers", [
-    ("/v1/messages", MSG, {"x-api-key": "client-secret", "anthropic-version": "2023-06-01"}),
-    ("/v1/chat/completions", CHAT, {"Authorization": "Bearer client-secret"}),
-    ("/v1/chat/completions", {**CHAT, "stream": True}, {"Authorization": "Bearer client-secret"}),
-    ("/v1/messages/count_tokens", MSG, {"x-api-key": "client-secret", "anthropic-version": "2023-06-01"}),
+ANTHROPIC = {"x-api-key": "client-secret", "anthropic-version": "2023-06-01"}
+OPENAI = {"Authorization": "Bearer client-secret"}
+
+
+# 302: what Python's default opener follows on a POST (as a GET, headers and all); 307: what it does not.
+# GET /v1/models (passed through): every redirect code was followed there.
+@pytest.mark.parametrize("code", [302, 307])
+@pytest.mark.parametrize("method, path, body, headers", [
+    ("POST", "/v1/messages", MSG, ANTHROPIC),
+    ("POST", "/v1/chat/completions", CHAT, OPENAI),
+    ("POST", "/v1/chat/completions", {**CHAT, "stream": True}, OPENAI),
+    ("POST", "/v1/messages/count_tokens", MSG, ANTHROPIC),
+    ("GET", "/v1/models", None, OPENAI),
 ])
-def test_the_proxy_does_not_follow_an_upstream_redirect(path, body, headers, elsewhere):
-    redirect = Server(307, elsewhere.url)
+def test_the_proxy_does_not_follow_an_upstream_redirect(code, method, path, body, headers, elsewhere):
+    redirect = Server(code, elsewhere.url)
     proxy = PrefixwiseProxy(upstream_url=redirect.url, api_key="proxy-secret")
     server, base = start(proxy)
     try:
-        status, raw = call(base + path, body, headers)
+        status, raw, got = call(base + path, body, headers, method)
         assert status == 502
+        assert got.get("x-should-retry") == "false"  # a retry would be redirected again
         message = json.loads(raw)["error"]["message"]
         assert "redirect" in message and elsewhere.url in message
         assert len(redirect.seen) == 1  # the upstream was asked once
         assert elsewhere.seen == []      # and nothing, key or body, went on
     finally:
         server.shutdown()
+        server.server_close()
         redirect.close()
 
 

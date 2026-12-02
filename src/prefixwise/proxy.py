@@ -334,6 +334,14 @@ RELAY_HEADERS = ("retry-after", "retry-after-ms", "x-should-retry", "x-request-i
 RELAY_PREFIXES = ("x-ratelimit-", "anthropic-ratelimit-", "x-codex-")
 
 
+def relay_error_headers(exc) -> dict[str, str]:
+    """The headers relayed with an upstream error. A refused redirect is answered with a 502 that retrying
+    cannot fix, so the redirect's own retry headers are dropped and the client is told not to retry."""
+    if nofollow.redirect_note(exc):
+        return {"x-should-retry": "false"}
+    return relay_headers(exc.headers)
+
+
 def relay_headers(headers) -> dict[str, str]:
     if not headers:
         return {}
@@ -2179,7 +2187,7 @@ class PrefixwiseProxy:
                 self._upstream.headers = relay_headers(resp.headers)
                 return resp.status, resp.headers.get("Content-Type", "application/json"), resp.read()
         except urllib.error.HTTPError as exc:
-            self._upstream.headers = relay_headers(exc.headers)
+            self._upstream.headers = relay_error_headers(exc)
             note = nofollow.redirect_note(exc)
             if note:
                 return 502, "application/json", json.dumps(_error(502, note)).encode()
@@ -2284,7 +2292,7 @@ class PrefixwiseProxy:
                 self._upstream.headers = relay_headers(resp.headers)
                 return resp.status, json.loads(resp.read() or b"{}")
         except urllib.error.HTTPError as exc:
-            self._upstream.headers = relay_headers(exc.headers)
+            self._upstream.headers = relay_error_headers(exc)
             return self._http_error(exc)
         except (urllib.error.URLError, TimeoutError, OSError) as exc:
             return 502, _error(502, f"upstream unreachable: {exc}")
@@ -2333,7 +2341,7 @@ class PrefixwiseProxy:
                     self._markers_were_refused(ctx)
                 break
             except urllib.error.HTTPError as exc:
-                ctx["upstream_headers"] = relay_headers(exc.headers)
+                ctx["upstream_headers"] = relay_error_headers(exc)
                 status, payload = self._http_error(exc)
                 if attempt == 1 and self._undo_rejected(ctx, status, payload):
                     if "stream_options" not in (ctx.get("injected") or {}):

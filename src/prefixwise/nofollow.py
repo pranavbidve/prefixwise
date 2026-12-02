@@ -1,35 +1,51 @@
 """HTTP requests that never follow a redirect.
 
-Python's default opener follows 301/302/303/307/308 and copies every header to the new address except
-Content-Length and Content-Type, so an `Authorization`, `x-api-key` or `api-key` would go to whatever host
-the redirect names (and a POST would turn into a GET). Every request Prefixwise sends with credentials (to
-the upstream, an engine, the collector or a ClickHouse sink) goes through `urlopen` here instead: a
-redirect is an `HTTPError` with its 3xx status, and the request goes nowhere else.
+Python's default opener follows 301, 302, 303, 307 and 308 on a GET, and 301, 302 and 303 on a POST (sent
+on as a GET without its body), and copies every header to the new address except Content-Length and
+Content-Type. So an `Authorization`, `x-api-key` or `api-key` would go to whatever host the redirect names.
+The requests Prefixwise sends with credentials (to the upstream, an engine, the collector or a ClickHouse
+sink) go through `urlopen` here instead: a redirect raises `Redirected`, and the request goes nowhere else.
 """
 
 from __future__ import annotations
 
+import threading
 import urllib.error
 import urllib.request
 
 
+class Redirected(urllib.error.HTTPError):
+    """A redirect that was not followed (one of the codes urllib would have followed)."""
+
+
 class NoRedirect(urllib.request.HTTPRedirectHandler):
     def redirect_request(self, req, fp, code, msg, headers, newurl):
-        raise urllib.error.HTTPError(req.full_url, code, msg, headers, fp)
+        raise Redirected(req.full_url, code, msg, headers, fp)
 
 
-# Otherwise the default handlers, so HTTP(S)_PROXY and NO_PROXY apply as they do with urllib.request.urlopen
-_OPENER = urllib.request.build_opener(NoRedirect())
+_opener = None
+_lock = threading.Lock()
+
+
+def _get_opener():
+    # Built on first use, as urllib.request.urlopen's own opener is, so the environment (HTTP(S)_PROXY,
+    # SSL_CERT_FILE) is read at the same moment. Otherwise the default handlers, as there.
+    global _opener
+    if _opener is None:
+        with _lock:
+            if _opener is None:
+                _opener = urllib.request.build_opener(NoRedirect())
+    return _opener
 
 
 def urlopen(req, timeout: float):
-    """urllib.request.urlopen(req, timeout=timeout), but a redirect raises HTTPError (its 3xx status)."""
-    return _OPENER.open(req, timeout=timeout)
+    """urllib.request.urlopen(req, timeout=timeout), but a redirect raises Redirected (its 3xx status)."""
+    return _get_opener().open(req, timeout=timeout)
 
 
 def redirect_note(exc: urllib.error.HTTPError) -> str | None:
-    """For a redirect, what to tell the caller; None for any other status."""
-    if not 300 <= exc.code < 400:
+    """For a redirect that was refused, what to tell the caller; None for any other error (a 304 included)."""
+    if not isinstance(exc, Redirected):
         return None
     where = exc.headers.get("Location") if exc.headers else None
     to = f" to {where}" if where else ""

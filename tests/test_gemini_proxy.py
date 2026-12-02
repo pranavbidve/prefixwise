@@ -225,7 +225,7 @@ def google(monkeypatch):
     its real name, so the host check it makes is the real one). `targets`: the URLs the proxy called."""
     g = Google()
     g.targets = []
-    real = urllib.request.urlopen
+    real = nofollow.urlopen
 
     def routed(req, *a, **kw):
         if isinstance(req, urllib.request.Request) and gemini_host(req.full_url):
