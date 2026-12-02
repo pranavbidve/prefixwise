@@ -35,6 +35,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 import pytest
 
+from prefixwise import nofollow
 from prefixwise.engines import gemini_host
 from prefixwise.fixes import AVAILABLE_FIXES
 from prefixwise.pricing import PriceTable, priced_as
@@ -224,7 +225,7 @@ def google(monkeypatch):
     its real name, so the host check it makes is the real one). `targets`: the URLs the proxy called."""
     g = Google()
     g.targets = []
-    real = urllib.request.urlopen
+    real = nofollow.urlopen
 
     def routed(req, *a, **kw):
         if isinstance(req, urllib.request.Request) and gemini_host(req.full_url):
@@ -232,7 +233,7 @@ def google(monkeypatch):
             parts = urllib.parse.urlsplit(req.full_url)
             req.full_url = g.url + parts.path + (f"?{parts.query}" if parts.query else "")
         return real(req, *a, **kw)
-    monkeypatch.setattr(urllib.request, "urlopen", routed)
+    monkeypatch.setattr(nofollow, "urlopen", routed)
     yield g
     g.server.shutdown()
 
