@@ -58,7 +58,7 @@ jobs:
             [[ "$BASE" =~ ^docker\.io/swebench/sweb\.eval\.x86_64\.[A-Za-z0-9_.-]+@sha256:[0-9a-f]{64}$ ]] \
               || { echo "unexpected base image: $BASE"; exit 1; }
             IMAGE="ghcr.io/${OWNER,,}/prefixwise-jetty-swebench:$INSTANCE-$TAG"
-            [ "${#INSTANCE}" -le 110 ] || { echo "instance id too long for a tag"; exit 1; }
+            [ $(( ${#INSTANCE} + 1 + ${#TAG} )) -le 128 ] || { echo "instance id and tag are too long for a tag"; exit 1; }
             docker build -f experiments/jetty/image/Dockerfile.swebench --build-arg "BASE=$BASE" -t "$IMAGE" \
               experiments/jetty/image
           fi

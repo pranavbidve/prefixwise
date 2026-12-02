@@ -26,7 +26,10 @@ RUN /opt/miniconda3/bin/python3 -m pip install --no-cache-dir "prefixwise==0.13.
 
 COPY pw_collect.py opencode_route.py /opt/prefixwise/
 COPY opencode-wrapper.sh /opt/prefixwise/bin/opencode
-RUN chmod 0755 /opt/prefixwise/bin/opencode /opt/prefixwise/pw_collect.py /opt/prefixwise/opencode_route.py
-ENV PATH="/opt/prefixwise/bin:${PATH}"
+RUN chmod 0755 /opt/prefixwise/bin/opencode /opt/prefixwise/pw_collect.py /opt/prefixwise/opencode_route.py && \
+    ln -s /opt/miniconda3/bin/prefixwise /opt/prefixwise/bin/prefixwise
+# SWE-bench's /root/.bashrc activates the task's env `testbed` (its own Python, no Prefixwise): the wrapper
+# keeps to conda's base Python and finds prefixwise beside itself whatever env a shell has active.
+ENV PATH="/opt/prefixwise/bin:${PATH}" PREFIXWISE_PYTHON=/opt/miniconda3/bin/python3
 
 WORKDIR /testbed

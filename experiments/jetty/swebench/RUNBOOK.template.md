@@ -19,8 +19,9 @@ code_checks:
 
 The repository `__REPO__` is checked out at `/testbed`, at the commit just before this issue was fixed.
 Change the repository's source code so that the issue below is resolved. Hidden tests decide the result
-after you finish: the tests that the real fix made pass, and the repository's other tests in the same
-files, which must keep passing. The output is your change, as a patch, and a short summary.
+after you finish, on your patch applied to a clean checkout of the base commit: the tests that the real fix
+made pass, and the repository's other tests in the same files, which must keep passing. Only what is in
+`model.patch` counts. The output is your change, as a patch, and a short summary.
 
 ---
 
@@ -31,7 +32,7 @@ The task is NOT complete until every file exists and is non-empty. No exceptions
 
 | File | Description |
 |------|-------------|
-| `{{results_dir}}/model.patch` | Your change: `git -C /testbed diff` at the end |
+| `{{results_dir}}/model.patch` | Your whole change against the base commit, new files included (Step 6) |
 | `{{results_dir}}/summary.md` | What was wrong, what you changed, and which tests you ran |
 | `{{results_dir}}/validation_report.json` | Evaluation report v2 |
 | `{{results_dir}}/prefixwise/` | Written by the last step's command; do not edit it |
@@ -109,8 +110,11 @@ all, keep the best state, and say in `summary.md` what still fails.
 
 ## Step 6: Write model.patch and summary.md
 
+Every change to the repository, new files included, against the base commit (any commits you made are
+in it too):
+
 ```bash
-git -C /testbed diff > {{results_dir}}/model.patch
+cd /testbed && git add -A && git diff --cached __BASE_COMMIT__ > {{results_dir}}/model.patch && git reset -q
 ```
 
 `{{results_dir}}/summary.md`: what was wrong, what you changed, and the tests you ran with their result.
@@ -119,11 +123,11 @@ git -C /testbed diff > {{results_dir}}/model.patch
 
 ## Step 7: Code Checks
 
-### tests-pass — SWE-bench's hidden tests pass on the repository as you left it
+### tests-pass — SWE-bench's hidden tests pass with model.patch applied to the base commit
 
 ```bash
 cd {{checks_dir}}/swe/experiments/jetty/swebench
-python3 grade.py --instance instances/__INSTANCE_ID__.json --run
+python3 grade.py --instance instances/__INSTANCE_ID__.json --run --patch {{results_dir}}/model.patch
 ```
 
 ### outputs-exist — model.patch and summary.md are written

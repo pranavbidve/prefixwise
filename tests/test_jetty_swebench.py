@@ -50,13 +50,18 @@ def test_each_task_is_frozen_with_what_a_run_needs(iid):
 @pytest.mark.parametrize("iid,f2p,p2p", [("sympy__sympy-14248", 2, 433), ("pytest-dev__pytest-7490", 2, 78)])
 def test_the_grader_agrees_with_swebench_on_real_logs(iid, f2p, p2p):
     inst = grade.load_instance(iid)
-    gold = grade.grade(inst, _log(iid, "gold"))
+    gold_log = _log(iid, "gold")
+    gold = grade.grade(inst, gold_log)
     assert gold["status"] == "RESOLVED_FULL" and gold["log_ok"]
-    assert gold["FAIL_TO_PASS"] == {"passed": f2p, "total": f2p, "failed": []}
-    assert gold["PASS_TO_PASS"] == {"passed": p2p, "total": p2p, "failed": []}
+    assert gold["FAIL_TO_PASS"] == {"passed": f2p, "failed": 0, "total": f2p, "failing": []}
+    assert gold["PASS_TO_PASS"] == {"passed": p2p, "failed": 0, "total": p2p, "failing": []}
     none = grade.grade(inst, _log(iid, "none"))
     assert none["status"] == "RESOLVED_NO" and none["FAIL_TO_PASS"]["passed"] == 0
-    assert none["PASS_TO_PASS"]["passed"] == p2p and none["FAIL_TO_PASS"]["failed"] == inst["FAIL_TO_PASS"]
+    assert none["PASS_TO_PASS"]["passed"] == p2p and none["FAIL_TO_PASS"]["failing"] == inst["FAIL_TO_PASS"]
+    # the logs are as `grade.py --run` writes them, stdout and stderr interleaved: the test results sit
+    # between SWE-bench's markers (its Docker path), not only somewhere in the whole log (its fallback)
+    between = gold_log.split(grade.START_TEST_OUTPUT)[1].split(grade.END_TEST_OUTPUT)[0]
+    assert len(grade.PARSERS[inst["repo"]](between)) >= f2p + p2p
 
 
 def test_the_grader_follows_swebenchs_rules():
@@ -68,6 +73,10 @@ def test_the_grader_follows_swebenchs_rules():
         "RESOLVED_PARTIAL"
     assert grade.grade(inst, wrap("PASSED t.py::a\nPASSED t.py::b\nERROR t.py::c"))["status"] == "RESOLVED_NO"
     assert grade.grade(inst, wrap("PASSED t.py::a\nPASSED t.py::b"))["status"] == "RESOLVED_NO"  # c missing: failed
+    # a test that neither passed nor failed (SKIPPED) counts for neither, as in SWE-bench's report
+    skipped = grade.grade(inst, wrap("PASSED t.py::a\nPASSED t.py::b\nSKIPPED t.py::c"))
+    assert skipped["status"] == "RESOLVED_FULL" and skipped["PASS_TO_PASS"] == {"passed": 0, "failed": 0, "total": 1,
+                                                                                "failing": []}
     # a harness error marker, or no test-output markers: no verdict, so not resolved
     bad = grade.grade(inst, ">>>>> Patch Apply Failed\n" + wrap("PASSED t.py::a\nPASSED t.py::b\nPASSED t.py::c"))
     assert bad == {**bad, "status": "RESOLVED_NO", "log_ok": False}
@@ -96,7 +105,63 @@ def test_run_mode_runs_the_eval_script_and_exits_by_the_verdict(tmp_path):
     assert r.returncode == 1 and "(no test output: the eval script did not run to the end)" in r.stdout
 
 
+def _git(repo, *args):
+    subprocess.run(["git", "-C", str(repo), "-c", "user.name=t", "-c", "user.email=t@t", *args], check=True,
+                   capture_output=True, text=True)
+
+
+def test_with_a_patch_the_base_commit_plus_the_patch_is_graded_not_the_sandbox(tmp_path):
+    repo = tmp_path / "testbed"
+    repo.mkdir()
+    _git(repo, "init", "-q")
+    (repo / "lib.py").write_text("VALUE = 1\n")
+    (repo / ".gitignore").write_text("build/\n")
+    _git(repo, "add", "-A")
+    _git(repo, "commit", "-qm", "base")
+    base = subprocess.run(["git", "-C", str(repo), "rev-parse", "HEAD"], capture_output=True, text=True,
+                          check=True).stdout.strip()
+    # the eval script: PASSED when lib.py says 2 and new.py exists, whatever else is in the tree
+    script = (f"cd {repo}; echo \": '>>>>> Start Test Output'\"; "
+              "if grep -q 'VALUE = 2' lib.py && test -f new.py && ! test -f junk.py; then echo 'PASSED t.py::a';"
+              " else echo 'FAILED t.py::a'; fi; echo \": '>>>>> End Test Output'\"")
+    inst = tmp_path / "x__y-1.json"
+    inst.write_text(json.dumps({"instance_id": "x__y-1", "repo": "pytest-dev/pytest", "base_commit": base,
+                                "FAIL_TO_PASS": ["t.py::a"], "PASS_TO_PASS": [], "eval_script": script}))
+    # the agent's patch, against the base, with a new file: as Step 6 writes it
+    (repo / "lib.py").write_text("VALUE = 2\n")
+    (repo / "new.py").write_text("X = 1\n")
+    _git(repo, "add", "-A")
+    patch = tmp_path / "model.patch"
+    patch.write_text(subprocess.run(["git", "-C", str(repo), "diff", "--cached", base], capture_output=True,
+                                    text=True, check=True).stdout)
+    # then the agent commits, leaves junk, and an ignored build output stays
+    _git(repo, "commit", "-qm", "wip")
+    (repo / "junk.py").write_text("junk\n")
+    (repo / "build").mkdir()
+    (repo / "build" / "out.txt").write_text("kept\n")
+    grade_py = [sys.executable, str(SWE / "grade.py"), "--instance", str(inst), "--run", "--testbed", str(repo)]
+    r = subprocess.run(grade_py + ["--patch", str(patch)], capture_output=True, text=True, timeout=60, check=False)
+    assert r.returncode == 0, r.stdout + r.stderr
+    assert (repo / "build" / "out.txt").exists() and not (repo / "junk.py").exists()
+    # no patch (or an empty one): the base commit alone
+    empty = tmp_path / "empty.patch"
+    empty.write_text("")
+    r = subprocess.run(grade_py + ["--patch", str(empty)], capture_output=True, text=True, timeout=60, check=False)
+    assert r.returncode == 1 and r.stdout.strip().splitlines()[-1].startswith("RESOLVED_NO: FAIL_TO_PASS 0/1")
+    # a patch that does not apply: not resolved, and the reason
+    bad = tmp_path / "bad.patch"
+    bad.write_text("--- a/nope.py\n+++ b/nope.py\n@@ -1 +1 @@\n-a\n+b\n")
+    r = subprocess.run(grade_py + ["--patch", str(bad)], capture_output=True, text=True, timeout=60, check=False)
+    assert r.returncode == 1 and "(the patch did not apply:" in r.stdout
+
+
 # -- the runbook and the runner ----------------------------------------------------------------------------
+
+def test_an_issue_jetty_would_template_is_refused():
+    inst = {**rb.load_instance("sympy__sympy-14248"), "problem_statement": "use {{ var }} in a template"}
+    with pytest.raises(SystemExit, match="template substitution"):
+        rb.swebench_runbook(inst)
+
 
 @pytest.mark.parametrize("iid", INSTANCES)
 def test_the_runbook_quotes_the_issue_as_text_and_names_the_hidden_grader(iid):
@@ -115,7 +180,8 @@ def test_the_runbook_quotes_the_issue_as_text_and_names_the_hidden_grader(iid):
                             "## Dependencies", "## The issue"] and headings[-1].startswith("## Step 10")
     check = re.search(r"### tests-pass .*?\n```bash\n(.*?)\n```", text, re.DOTALL).group(1)
     assert check == ("cd {{checks_dir}}/swe/experiments/jetty/swebench\n"
-                     f"python3 grade.py --instance instances/{iid}.json --run")
+                     f"python3 grade.py --instance instances/{iid}.json --run --patch {{{{results_dir}}}}/model.patch")
+    assert f"git add -A && git diff --cached {inst['base_commit']} > {{{{results_dir}}}}/model.patch" in text
     # nothing the agent reads holds the hidden tests
     for test in inst["FAIL_TO_PASS"]:
         assert test not in text
@@ -134,6 +200,7 @@ def test_deploy_makes_a_task_per_instance_with_its_checks_pinned_to_a_commit(tmp
     assert code == 2  # a branch moves: only a full commit
     code, out, err = run_main(argv + ["--checks-ref", SHA], _never, tmp_path, monkeypatch)
     assert code == 0, err
+    assert "Refusing" not in err  # a dry run does not read GitHub
     assert "PUT https://flows-api.jetty.io/api/v1/tasks/ws/prefixwise-swe-sympy-sympy-14248\n" in out
     wf = _put_body(out)["workflow"]
     assert wf["init_params"]["code_checks"] == {"sources": [{"name": "swe", "type": "git", "url":
@@ -141,6 +208,12 @@ def test_deploy_makes_a_task_per_instance_with_its_checks_pinned_to_a_commit(tmp
                                                 "timeout_sec": 900}
     assert wf["init_params"]["instruction"] == rb.swebench_runbook(rb.load_instance("sympy__sympy-14248"))
     assert wf["step_configs"]["run"]["timeout_sec"] == 1800
+    # a real deploy first checks that the commit holds the instance file the runbook was made from
+    real = [a for a in argv if a != "--dry-run"] + ["--checks-ref", SHA]
+    seen = []
+    monkeypatch.setattr(rb, "checks_instance", lambda ref, iid: seen.append((ref, iid)))
+    code, _, err = run_main(real, _never, tmp_path, monkeypatch)
+    assert code == 2 and "missing or differs from the local one" in err and seen == [(SHA, "sympy__sympy-14248")]
     with pytest.raises(SystemExit, match="--swebench takes no --agent"):
         run_main(argv + ["--checks-ref", SHA, "--agent", "codex"], _never, tmp_path, monkeypatch)
 
@@ -170,6 +243,10 @@ def test_run_sends_claude_code_on_swebenchs_image_and_opencode_on_ours(tmp_path,
     assert code == 0 and "a real run would refuse" in out
     code, out, _ = run_main(argv + ["--arms", "S", "--max-runs", "1"], _never, tmp_path, monkeypatch)
     assert code == 0 and "would refuse" not in out
+    # SO's image is built for one task: another task's image is refused
+    code, _, err = run_main(argv + ["--image", "ghcr.io/me/prefixwise-jetty-swebench:pytest-dev__pytest-7490-0.13.0-1"],
+                            _never, tmp_path, monkeypatch)
+    assert code == 2 and "is not the one built for sympy__sympy-14248" in err
     # SWE-bench arms need --swebench, and --swebench takes only SWE-bench arms
     code, _, err = run_main(argv + ["--arms", "A,S"], _never, tmp_path, monkeypatch)
     assert code == 2 and "are not SWE-bench arms" in err

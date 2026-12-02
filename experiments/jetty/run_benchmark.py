@@ -552,9 +552,32 @@ def swebench_runbook(inst: dict) -> str:
     issue = inst["problem_statement"].replace("\r\n", "\n").replace("\r", "\n").strip("\n")
     quoted = "\n".join(("    " + line) if line.strip() else "" for line in issue.split("\n"))
     text = SWEBENCH_TEMPLATE.read_text()
-    for slot, value in (("__INSTANCE_ID__", inst["instance_id"]), ("__REPO__", inst["repo"])):
+    if "{{" in issue or "{%" in issue:  # Jetty substitutes {{name}} in the instruction
+        raise SystemExit(f"{inst['instance_id']}: the issue holds '{{{{' or '{{%', which Jetty's template "
+                         "substitution could change: pick another instance")
+    if not re.fullmatch(r"[0-9a-f]{40}", inst.get("base_commit") or ""):
+        raise SystemExit(f"{inst['instance_id']}: no base commit")
+    for slot, value in (("__INSTANCE_ID__", inst["instance_id"]), ("__REPO__", inst["repo"]),
+                        ("__BASE_COMMIT__", inst["base_commit"])):
         text = text.replace(slot, value)
     return text.replace("__PROBLEM_STATEMENT__", quoted)
+
+
+def checks_instance(ref: str, instance_id: str) -> dict | None:
+    """The instance file at `ref` in this repository on GitHub, as Jetty's check will clone it; None when it
+    is not there. Read anonymously, with no Jetty token."""
+    url = (f"https://raw.githubusercontent.com/tejachavali/prefixwise/{ref}/experiments/jetty/swebench/instances/"
+           f"{instance_id}.json")
+    req = urllib.request.Request(url, headers={"User-Agent": USER_AGENT})
+    try:
+        with urllib.request.urlopen(req, timeout=30) as r:
+            return json.loads(r.read())
+    except urllib.error.HTTPError as exc:
+        if exc.code == 404:
+            return None
+        raise SystemExit(f"could not read {url}: HTTP {exc.code}")
+    except (urllib.error.URLError, ValueError, OSError) as exc:
+        raise SystemExit(f"could not read {url}: {exc}")
 
 
 def swebench_task(instance_id: str) -> str:
@@ -1029,6 +1052,12 @@ def cmd_deploy(a, api: Api) -> int:
             say("--swebench needs --checks-ref: the full commit of this repository, on GitHub, whose "
                 "experiments/jetty/swebench the checks run (git rev-parse origin/main)", sys.stderr)
             return 2
+        # the grader reads the instance file at that commit: it must be the one this runbook was made from
+        if not api.dry_run and checks_instance(a.checks_ref, a.swebench) != load_instance(a.swebench):
+            say(f"Refusing: experiments/jetty/swebench/instances/{a.swebench}.json at {a.checks_ref} on GitHub is "
+                "missing or differs from the local one the runbook is made from. Push it, then deploy with that "
+                "commit.", sys.stderr)
+            return 2
         # Jetty clones it to /app/checks/swe after the agent exits (code-checks: git sources)
         sources = [{"name": "swe", "type": "git", "url": CHECKS_REPO_URL, "ref": a.checks_ref}]
     wf = task_workflow(text, sources)
@@ -1083,11 +1112,17 @@ def cmd_run(a, api: Api, send_sleep=time.sleep, now=time.time) -> int:
                 "ghcr.io/<owner>/prefixwise-jetty:0.13.0-1 (a version tag, not latest).", sys.stderr)
             return 2
         for arm in arms.values():
-            if "REPLACE_ME" in str((arm.get("init_params") or {}).get("image", "")):
+            if (arm.get("init_params") or {}).get("image") not in (None, SWEBENCH_IMAGE_SLOT):
                 arm["init_params"]["image"] = a.image
-    for arm in arms.values():
-        if inst and (arm.get("init_params") or {}).get("image") == SWEBENCH_IMAGE_SLOT:
+    for name, arm in arms.items():
+        image = (arm.get("init_params") or {}).get("image")
+        if inst and image == SWEBENCH_IMAGE_SLOT:
             arm["init_params"]["image"] = inst["image"]
+        elif inst and image and "REPLACE_ME" not in image and f"prefixwise-jetty-swebench:{swe}-" not in image:
+            # SO's image is built for one task: another task's /testbed would grade as a silent failure
+            say(f"Refusing: arm {name}'s image {image!r} is not the one built for {swe} "
+                f"(ghcr.io/<owner>/prefixwise-jetty-swebench:{swe}-<tag>).", sys.stderr)
+            return 2
     todo = plan(names, a.n)
     fm = frontmatter(deployed_runbook(a))
     model = a.model or fm.get("model")

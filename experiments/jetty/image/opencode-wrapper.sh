@@ -41,6 +41,9 @@ here="$(dirname "$self")"
 out="${PREFIXWISE_OUT:-/app/results/prefixwise}"
 collector="${PREFIXWISE_COLLECT:-/opt/prefixwise/pw_collect.py}"
 route="${PREFIXWISE_OPENCODE_ROUTE:-/opt/prefixwise/opencode_route.py}"
+# The Python for the wrapper's helpers: PREFIXWISE_PYTHON (the SWE-bench image sets conda's base Python, so a
+# shell that activated the task's own env does not change it), else python3.
+py="${PREFIXWISE_PYTHON:-python3}"
 [ -f "$route" ] || route="$here/../opencode_route.py"
 
 # The real CLI: PREFIXWISE_REAL_OPENCODE, else the first `opencode` on PATH that is not this file.
@@ -89,10 +92,10 @@ if [ "$mode" != off ] && ! command -v prefixwise >/dev/null 2>&1; then
   mode=off
 fi
 if [ "$mode" != off ]; then
-  provider="$(python3 -I "$route" provider "$@" 2>/dev/null)"
+  provider="$("$py" -I "$route" provider "$@" 2>/dev/null)"
   if [ -n "$provider" ]; then
-    kind="$(python3 -I "$route" kind --provider "$provider" 2>/dev/null)"
-    upstream="$(python3 -I "$route" upstream --provider "$provider" 2>/dev/null)"
+    kind="$("$py" -I "$route" kind --provider "$provider" 2>/dev/null)"
+    upstream="$("$py" -I "$route" upstream --provider "$provider" 2>/dev/null)"
   fi
   if [ -z "$kind" ]; then
     note="provider '${provider:-unknown}' is not one the wrapper routes (anthropic, or an OpenAI-compatible provider with a base URL): ran without the proxy"
@@ -110,7 +113,7 @@ started="$(date +%s)"
 version="$("$real" --version 2>/dev/null | head -n 1)"
 
 record() {  # wrapper.json, JSON-escaped by Python (read by analyze.py as the evidence of what ran)
-  python3 -I -c 'import json, sys
+  "$py" -I -c 'import json, sys
 a = sys.argv[1:]
 d = dict(zip(a[1::2], a[2::2]))
 d["started"] = int(d["started"])
@@ -122,7 +125,7 @@ open(a[0], "w").write(json.dumps(d) + "\n")' "$out/wrapper.json" wrapper prefixw
 record
 
 # Model ids through an OpenRouter-compatible gateway (anthropic/claude-haiku-5.5) need price aliases.
-if [ "$mode" != off ] && python3 -I "$collector" --write-price-aliases "$out/price-aliases.json" >/dev/null 2>&1 \
+if [ "$mode" != off ] && "$py" -I "$collector" --write-price-aliases "$out/price-aliases.json" >/dev/null 2>&1 \
     && [ -s "$out/price-aliases.json" ]; then
   export PREFIXWISE_PRICES="$out/price-aliases.json"
 fi
@@ -142,7 +145,7 @@ restore() {
 # The launcher `prefixwise run` starts: it points opencode's config at the proxy URL `prefixwise run`
 # gives it (in $3, plus $4: Anthropic's SDK takes the /v1 in its base URL), marks that the CLI started,
 # and runs it. Exit 97: the config could not be written, so the CLI did not start.
-cfg_launch='cfg="$(python3 -I "$2" config --provider "$3" --base-url "${!4}$5")" || exit 97; export OPENCODE_CONFIG_CONTENT="$cfg"; touch "$1" 2>/dev/null; shift 5; exec "$@"'
+cfg_launch='cfg="$("${PREFIXWISE_PYTHON:-python3}" -I "$2" config --provider "$3" --base-url "${!4}$5")" || exit 97; export OPENCODE_CONFIG_CONTENT="$cfg"; touch "$1" 2>/dev/null; shift 5; exec "$@"'
 launch=(bash -c 'touch "$1" 2>/dev/null; shift; exec "$@"' launcher "$marker" "$real" "$@")
 if [ "$mode" != off ] && [ "$kind" = openai ]; then
   # `prefixwise run` forwards to OPENAI_BASE_URL as given (the path appended), and hands the child its
@@ -190,6 +193,6 @@ record "$code"
 
 proxy_args=()
 [ "$mode" != off ] && proxy_args=(--proxy-ledger "$out/proxy.db")
-python3 -I "$collector" --out "$out" --writer wrapper --mode "$mode" --agent opencode --deadline 240 \
+"$py" -I "$collector" --out "$out" --writer wrapper --mode "$mode" --agent opencode --deadline 240 \
   "${proxy_args[@]}" >&2 2>&1 || true
 exit "$code"

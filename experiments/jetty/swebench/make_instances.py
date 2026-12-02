@@ -61,6 +61,8 @@ def main() -> int:
     OUT.mkdir(parents=True, exist_ok=True)
     for iid in a.instance_ids:
         r = rows[iid]
+        if "{{" in r["problem_statement"] or "{%" in r["problem_statement"]:
+            raise SystemExit(f"{iid}: the issue holds '{{{{' or '{{%': Jetty's template substitution could change it")
         spec = make_test_spec(r)
         name = image_name(iid)
         doc = {

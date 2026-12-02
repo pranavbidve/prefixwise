@@ -169,20 +169,31 @@ are compared on. Longer sessions, more turns and real test runs are where cache 
   `sympy__sympy-14248` (rated "1-4 hours") and `pytest-dev__pytest-7490` (rated "15 min - 1 hour", a 23 KB
   issue). Each image is about 1 GB to pull and 4 GB unpacked, inside Jetty's fixed 10 GB disk.
 - **The runbook** (`swebench/RUNBOOK.template.md`): one Jetty task per instance, `prefixwise-swe-<id>`
-  (`deploy --swebench <id> --checks-ref <commit>`). The issue is quoted as an indented block, so its own
-  headings and code fences stay text. The agent works in `/testbed` in the task's conda env `testbed`, with
-  30 minutes.
+  (`deploy --swebench <id> --checks-ref <commit>`; a real deploy first checks that this commit on GitHub has
+  the same instance file the runbook is made from). The issue is quoted as an indented block, so its own
+  headings and code fences stay text; an issue holding `{{` or `{%` is refused (Jetty's substitution could
+  change it). The agent works in `/testbed` in the task's conda env `testbed`, with 30 minutes, and writes
+  its whole change against the base commit, new files and commits included, to `model.patch`.
 - **The grading** (`swebench/grade.py`, the `tests-pass` check): Jetty clones this repository at
-  `--checks-ref` to `/app/checks/swe` after the agent exits (code-checks: git sources), so the agent never
-  sees the hidden tests; the check runs the task's eval script in the sandbox as the agent left it and grades
-  the log with SWE-bench's own parsing and rules (copied; standard library only). Checked against
-  swebench 4.1.0's grader on both tasks, in SWE-bench's images: with the real fix, RESOLVED_FULL (2/2 and
-  433/433; 2/2 and 78/78); with nothing changed, RESOLVED_NO. Those logs are the tests' fixtures.
+  `--checks-ref` to `/app/checks/swe` after the agent exits (code-checks: git sources), so nothing in the
+  sandbox holds the hidden tests while the agent works (they are public, though: in SWE-bench, upstream,
+  and this repository; an agent with network access could look them up). The check puts `/testbed` back to
+  the base commit (`git reset --hard`, `git clean -fd`, keeping ignored build outputs), applies
+  `model.patch`, runs the task's eval script with stdout and stderr interleaved, and grades the log with
+  SWE-bench's own parsing and rules (copied; standard library only). So what is graded is the agent's
+  patch, as SWE-bench grades it, not whatever else the agent left; unlike SWE-bench's fresh container,
+  packages the agent installed stay. Checked against swebench 4.1.0's grader on both tasks, in SWE-bench's
+  images, through this flow: the real fix RESOLVED_FULL (2/2 and 433/433; 2/2 and 78/78) even with junk
+  files, a stray edit and a commit left in the tree; an empty patch RESOLVED_NO. Those logs are the tests'
+  fixtures.
 - **S: Claude Code on SWE-bench's own image**, nothing added. Prefixwise reads Claude Code's logs, as in A.
 - **SO: opencode through the Prefixwise proxy**, on SWE-bench's image with Node 22, opencode 1.19.6,
   Prefixwise 0.13.0 (in conda's base Python, not the task's env) and the `opencode` wrapper added
   (`image/Dockerfile.swebench`; checked locally on the pytest task: opencode's requests went through the
-  wrapper and the proxy, and the summary is the proxy's, credited to opencode).
+  wrapper and the proxy, and the summary is the proxy's, credited to opencode). The wrapper keeps to conda's
+  base Python (`PREFIXWISE_PYTHON`) and finds `prefixwise` beside itself, so a shell with the task's env
+  active (SWE-bench's `.bashrc` activates it) does not take the proxy away. The image is built for one task:
+  `run` refuses SO with another task's image.
 
 To run them (5 of the free plan's runs):
 
@@ -196,7 +207,8 @@ python3 -I experiments/jetty/run_benchmark.py run --workspace <ws> --plan sweben
 #    package public; then S and SO on each task
 python3 -I experiments/jetty/run_benchmark.py run --workspace <ws> --plan swebench --swebench <id> \
     --image ghcr.io/<owner>/prefixwise-jetty-swebench:<id>-0.13.0-1
-# 3. when the runs are done: the "Jetty benchmark image: delete" workflow deletes the package
+# 3. when the runs are done: the "Jetty benchmark image: delete" workflow deletes the package (every
+#    task's image in it), and is green only when GitHub confirms it is gone
 ```
 
 **To confirm** on the first S run: that Jetty installs and starts Claude Code in SWE-bench's image (Ubuntu
