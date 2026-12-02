@@ -19,6 +19,9 @@ class Redirected(urllib.error.HTTPError):
 
 
 class NoRedirect(urllib.request.HTTPRedirectHandler):
+    # Python 3.10 does not handle 308 (3.11 does): refuse it there too, so every version says the same
+    http_error_308 = urllib.request.HTTPRedirectHandler.http_error_302
+
     def redirect_request(self, req, fp, code, msg, headers, newurl):
         raise Redirected(req.full_url, code, msg, headers, fp)
 
