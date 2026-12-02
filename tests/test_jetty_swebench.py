@@ -300,14 +300,18 @@ def _delete_step() -> str:
     return next(st["run"] for st in wf["jobs"]["delete"]["steps"] if st.get("name") == "Delete")
 
 
-@pytest.mark.parametrize("states,code,summary", [
-    # (what GET answers before the delete, what DELETE answers, what GET answers after): exit code, summary
-    (("200", "204", "404"), 0, "Deleted package `ghcr.io/me/prefixwise-jetty-swebench` (tags: a-1 b-1)."),
-    (("404", None, None), 0, "No package `prefixwise-jetty-swebench` (already deleted)."),
-    (("403", None, None), 1, "Reading the package answered HTTP 403: nothing deleted."),
-    (("200", "403", "200"), 1, "GitHub did not delete `ghcr.io/me/prefixwise-jetty-swebench`"),
+@pytest.mark.parametrize("states,versions_ok,code,summary", [
+    # (what GET answers before the delete, what DELETE answers, what GET answers after; "none": no answer at
+    # all, as on a network error), whether the versions listing works: exit code, summary
+    (("200", "204", "404"), True, 0, "Deleted package `ghcr.io/me/prefixwise-jetty-swebench` (tags: a-1 b-1)."),
+    (("200", "204", "404"), False, 0, "Deleted package `ghcr.io/me/prefixwise-jetty-swebench` (tags: unknown)."),
+    (("404", None, None), True, 0, "No package `prefixwise-jetty-swebench` (already deleted)."),
+    (("403", None, None), True, 1, "Reading the package answered HTTP 403: nothing deleted."),
+    (("none", None, None), True, 1, "Reading the package answered HTTP none: nothing deleted."),
+    (("200", "403", "200"), True, 1, "GitHub did not delete `ghcr.io/me/prefixwise-jetty-swebench`"),
+    (("200", "204", "200"), True, 1, "(HTTP 204), but the package still reads HTTP 200."),
 ])
-def test_the_delete_workflow_reports_only_what_github_confirms(tmp_path, states, code, summary):
+def test_the_delete_workflow_reports_only_what_github_confirms(tmp_path, states, versions_ok, code, summary):
     pytest.importorskip("yaml")
     calls = tmp_path / "calls"
     # a stand-in for gh: GET and DELETE answer with HTTP status lines (with -i), as many lines as a real
@@ -319,10 +323,11 @@ def test_the_delete_workflow_reports_only_what_github_confirms(tmp_path, states,
 echo "$*" >> {calls}
 case "$*" in
   "api /users/me --jq .type") echo User; exit 0 ;;
-  *"versions?per_page=100"*) echo a-1; echo b-1; exit 0 ;;
+  *"versions?per_page=100"*) {"echo a-1; echo b-1; exit 0" if versions_ok else "echo '{{\\\"message\\\":\\\"x\\\"}}'; exit 1"} ;;
 esac
 if [[ "$*" == *"-X DELETE"* ]]; then s={deleted or "500"}; touch {tmp_path}/gone
 elif [ -e {tmp_path}/gone ]; then s={after or "500"}; else s={before}; fi
+[ "$s" = none ] && exit 1
 echo "HTTP/2.0 $s Whatever"; for i in $(seq 1 3000); do echo "header-$i: x"; done
 [ "$s" -lt 400 ]
 """)
@@ -335,3 +340,4 @@ echo "HTTP/2.0 $s Whatever"; for i in $(seq 1 3000); do echo "header-$i: x"; don
     assert r.returncode == code, r.stdout + r.stderr
     assert summary in out.read_text()
     assert ("-X DELETE" in calls.read_text()) == (before == "200")
+    assert ("Deleted package" in out.read_text()) == (code == 0 and before == "200")
