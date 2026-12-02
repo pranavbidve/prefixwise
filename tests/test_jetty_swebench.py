@@ -317,13 +317,15 @@ def test_the_delete_workflow_reports_only_what_github_confirms(tmp_path, states,
     # a stand-in for gh: GET and DELETE answer with HTTP status lines (with -i), as many lines as a real
     # response, and a non-zero exit for a 4xx, as gh does
     before, deleted, after = states
+    # the versions listing: two tags, or an HTTP error, whose body gh prints even with --jq
+    listing = "echo a-1; echo b-1; exit 0" if versions_ok else "echo '{\"message\": \"x\"}'; exit 1"
     gh = tmp_path / "bin" / "gh"
     gh.parent.mkdir()
     gh.write_text(f"""#!/usr/bin/env bash
 echo "$*" >> {calls}
 case "$*" in
   "api /users/me --jq .type") echo User; exit 0 ;;
-  *"versions?per_page=100"*) {"echo a-1; echo b-1; exit 0" if versions_ok else "echo '{{\\\"message\\\":\\\"x\\\"}}'; exit 1"} ;;
+  *"versions?per_page=100"*) {listing} ;;
 esac
 if [[ "$*" == *"-X DELETE"* ]]; then s={deleted or "500"}; touch {tmp_path}/gone
 elif [ -e {tmp_path}/gone ]; then s={after or "500"}; else s={before}; fi
