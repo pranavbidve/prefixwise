@@ -67,7 +67,7 @@ skip=""
 for a in "$@"; do
   if [ -n "$skip" ]; then skip=""; continue; fi
   case "$a" in
-    --log-level|--port|--hostname) skip=1 ;;
+    --log-level|--port|--hostname|-m|--model) skip=1 ;;
     -*) ;;
     *) sub="$a"; break ;;
   esac
@@ -96,6 +96,11 @@ if [ "$mode" != off ]; then
   fi
   if [ -z "$kind" ]; then
     note="provider '${provider:-unknown}' is not one the wrapper routes (anthropic, or an OpenAI-compatible provider with a base URL): ran without the proxy"
+    mode=off
+  elif [ "$kind" = anthropic ] && [ -n "$upstream" ] && trimmed="${upstream%/}" && [ "$trimmed" = "${trimmed%/v1}" ]; then
+    # Anthropic's SDK posts to <baseURL>/messages, the proxy to <upstream>/v1/messages: only a baseURL
+    # ending in /v1 keeps the path the same, so any other runs plainly rather than break the agent.
+    note="the anthropic baseURL in opencode's config does not end in /v1: ran without the proxy"
     mode=off
   fi
 fi

@@ -18,9 +18,10 @@ before it is read, as opencode does.
                                provider's own default (OpenRouter: https://openrouter.ai/api/v1),
                                else nothing (exit 1)
     kind --provider ID         the API the wrapper can put the proxy in front of: "anthropic" (the
-                               anthropic provider, or a provider on @ai-sdk/anthropic), "openai" (an
-                               OpenAI-compatible provider with a base URL: openrouter, or a custom
-                               one on an OpenAI-compatible package), else nothing (exit 1)
+                               anthropic provider, or a provider on @ai-sdk/anthropic), "openai" (a
+                               provider with a base URL on an OpenAI-compatible package, or the
+                               built-in openrouter or openai with no package named), else nothing
+                               (exit 1)
     config --provider ID --base-url URL
                                OPENCODE_CONFIG_CONTENT as it is now, with ID's baseURL set to URL
 
@@ -37,6 +38,8 @@ import sys
 from pathlib import Path
 
 DEFAULT_BASE = {"openrouter": "https://openrouter.ai/api/v1"}
+# Built-in providers that speak OpenAI's Chat Completions when no npm package is named in the config
+OPENAI_BUILTIN = ("openrouter", "openai")
 
 
 def strip_jsonc(text: str) -> str:
@@ -199,7 +202,8 @@ def kind(provider: str, cwd: Path | None = None) -> str | None:
     npm = str(_provider_entry(provider, cwd).get("npm") or "")
     if provider == "anthropic" or "anthropic" in npm:
         return "anthropic"
-    if upstream(provider, cwd) and (not npm or "openai" in npm or "openrouter" in npm):
+    compatible = ("openai" in npm or "openrouter" in npm) if npm else provider in OPENAI_BUILTIN
+    if upstream(provider, cwd) and compatible:
         return "openai"
     return None
 

@@ -101,6 +101,10 @@ def test_which_providers_the_proxy_can_sit_in_front_of(route, tmp_path):
     assert route.kind("anthropic", tmp_path) == "anthropic" and route.kind("mygw", tmp_path) == "anthropic"
     assert route.kind("vertex", tmp_path) is None  # another API: not routed
     assert route.kind("openai", tmp_path) is None  # no base URL known
+    _cfg(tmp_path / "opencode.json", text=json.dumps({"provider": {"google": {"options": {"baseURL": "https://g/v1beta"}},
+                                                                    "openai": {"options": {"baseURL": "https://o/v1"}}}}))
+    assert route.kind("google", tmp_path) is None  # a built-in that is not OpenAI's API, with no package named
+    assert route.kind("openai", tmp_path) == "openai"
 
 
 def test_jsonc_comments_and_trailing_commas_but_not_inside_strings(route):
@@ -195,6 +199,8 @@ def test_a_session_is_found_after_global_options(oc):
     r = _wrap(oc, "--log-level", "DEBUG", "--print-logs", "run", "-m", HAIKU, "x", PREFIXWISE_MODE="observe")
     assert r.returncode == 3 and len(_calls(oc, "prefixwise")) == 1
     assert json.loads((oc["out"] / "wrapper.json").read_text())["mode"] == "observe"
+    r = _wrap(oc, "-m", HAIKU, "run", "y", PREFIXWISE_MODE="observe")  # a model before `run` is no subcommand
+    assert r.returncode == 3 and len(_calls(oc, "prefixwise")) == 2
 
 
 def test_observe_routes_openrouter_through_the_proxy_to_jettys_gateway(oc):
@@ -258,6 +264,15 @@ def test_an_anthropic_gateway_in_the_config_is_kept_behind_the_proxy(oc):
     assert _calls(oc, "prefixwise")[0].endswith("| anthropic=https://anthropic-gw.example")  # the upstream, no /v1
     config = _calls(oc, "opencode")[0].split(" | ")[1].removeprefix("config=")
     assert json.loads(config) == {"provider": {"anthropic": {"options": {"baseURL": "http://127.0.0.1:9/v1"}}}}
+
+
+def test_an_anthropic_gateway_without_v1_runs_plainly_rather_than_break_the_path(oc):
+    _cfg(oc["app"] / "opencode.json", text=json.dumps({"provider": {"anthropic": {
+        "options": {"baseURL": "https://gw.example/anthropic"}}}}))
+    r = _wrap(oc, "run", "-m", "anthropic/claude-haiku-5-5", "x", PREFIXWISE_MODE="observe")
+    assert r.returncode == 3 and "does not end in /v1" in r.stderr
+    assert not _calls(oc, "prefixwise") and _calls(oc, "env") == ["env anthropic=none pass=none"]
+    assert json.loads((oc["out"] / "wrapper.json").read_text())["mode"] == "off"
 
 
 def test_a_provider_it_cannot_route_runs_plainly_and_says_so(oc):
