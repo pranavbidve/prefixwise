@@ -11,7 +11,12 @@ Rates are USD per 1M tokens. Per model:
   input, output, cache_read           required to price a request
   cache_write_5m, cache_write_1h      Anthropic cache writes (5-minute / 1-hour TTL)
   cache_write                         one write rate (providers that report a single
-                                      write count; OpenAI's 30-minute write)
+                                      write count; OpenAI's 30-minute write). A row without
+                                      one prices a single write count at cache_write_5m: Claude
+                                      behind an OpenAI-compatible gateway (OpenRouter) reports
+                                      its writes as one count, without their TTL, and 5 minutes
+                                      is Anthropic's default (1-hour writes cost more: 2x input
+                                      against 1.25x, so such a request would be underpriced)
   cache_write_12h                     OpenAI's 12-hour cache write, for the writes its usage
                                       reports as 12-hour (absent: the cache_write rate)
   Any write rate may be the string "input": writes billed at the input rate, as an
@@ -151,6 +156,16 @@ def breakdown(provider: str, usage: dict) -> Breakdown:
     w12h = _ttl_12h(details, write)
     return Breakdown(uncached_input=max(0, prompt - cached - write), cache_read=cached,
                      cache_write=write - w12h, cache_write_12h=w12h, output=out)
+
+
+def _single_write_rate(r: dict):
+    """The rate for a single write count (a usage that does not split writes by TTL): the row's
+    cache_write, else its cache_write_5m (see the module docstring), else None. An explicit
+    "cache_write": null counts as absent. After the long-prompt merge, a row whose base sets
+    cache_write and whose long_prompt sets only cache_write_5m prices long prompts' single counts
+    at the base's cache_write (as before this fallback)."""
+    rate = r.get("cache_write")
+    return r.get("cache_write_5m") if rate is None else rate
 
 
 def _prices_provider(rates: dict, provider: str | None) -> bool:
@@ -456,7 +471,7 @@ class PriceTable:
                  ("output", b.output, r.get("output")),
                  ("cache_write", b.cache_write_5m, r.get("cache_write_5m", r.get("cache_write"))),
                  ("cache_write", b.cache_write_1h, r.get("cache_write_1h")),
-                 ("cache_write", b.cache_write, r.get("cache_write")),
+                 ("cache_write", b.cache_write, _single_write_rate(r)),
                  ("cache_write", b.cache_write_12h, _rate_12h(r))]
         out = {"cache_read": 0.0, "input": 0.0, "cache_write": 0.0, "output": 0.0}
         for part, tokens, rate in parts:
@@ -522,7 +537,7 @@ class PriceTable:
                 (b.cache_write_1h, r.get("cache_write_1h")),
                 (b.cache_write_5m, r.get("cache_write_5m", r.get("cache_write"))),
                 (b.cache_write_12h, _rate_12h(r)),
-                (b.cache_write, r.get("cache_write")))):
+                (b.cache_write, _single_write_rate(r)))):
             if not n or not left:
                 continue
             rate = fresh if rate == "input" else rate
@@ -563,7 +578,7 @@ class PriceTable:
             return None
         total = 0.0
         for n, rate in ((write_5m, r.get("cache_write_5m", r.get("cache_write"))),
-                        (write_1h, r.get("cache_write_1h")), (cache_write, r.get("cache_write"))):
+                        (write_1h, r.get("cache_write_1h")), (cache_write, _single_write_rate(r))):
             if not n:
                 continue
             if rate == "input":
@@ -579,7 +594,7 @@ class PriceTable:
         cache (uncached input and cache writes, at their own rates); None if it read them all or
         a rate is unknown."""
         parts = [(b.uncached_input, r.get("input")), (b.cache_write_5m, r.get("cache_write_5m", r.get("cache_write"))),
-                 (b.cache_write_1h, r.get("cache_write_1h")), (b.cache_write, r.get("cache_write")),
+                 (b.cache_write_1h, r.get("cache_write_1h")), (b.cache_write, _single_write_rate(r)),
                  (b.cache_write_12h, _rate_12h(r))]
         tokens = cost = 0
         for n, rate in parts:
