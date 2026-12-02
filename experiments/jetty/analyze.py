@@ -164,7 +164,13 @@ def arm_runtime(manifest: dict, arm: str) -> dict:
 
 
 def telemetry_only(cfg: dict, agent: str | None) -> bool:
-    return bool(cfg.get("telemetry_only")) or (agent is not None and agent not in READABLE_AGENTS)
+    """No Prefixwise numbers for this run: the arm says so, or the agent writes no log Prefixwise reads
+    and the arm does not put the image's proxy in front of it (opencode through the wrapper is measured
+    by the proxy: O_observe)."""
+    if cfg.get("telemetry_only"):
+        return True
+    proxied = (cfg.get("role") == "observe" or bool(cfg.get("fixes_on"))) and not cfg.get("hosted_proxy")
+    return agent is not None and agent not in READABLE_AGENTS and not proxied
 
 
 def jetty_tokens(rec: dict) -> dict | None:
@@ -323,6 +329,8 @@ def arm_stats(runs: list[dict]) -> dict:
             ran[label] = ran.get(label, 0) + 1
     return {
         "telemetry_only": any(r["telemetry_only"] for r in runs),
+        # opencode through the image's wrapper: Prefixwise's numbers are the proxy's, not a log's
+        "from_proxy": any((r["pw"] or {}).get("source") == "proxy" for r in runs),
         "agent": runs[0]["want"].get("agent") if runs else None,
         "want": runs[0]["want"] if runs else {},
         "ran": ran,
@@ -420,6 +428,7 @@ def render(root: Path, runs: list[dict], baseline: str | None, treatment: str | 
 
     row("agent, model (provider)", agent_cell)
     row("measured by", lambda s: "Jetty's telemetry only" if s["telemetry_only"] else
+        "Prefixwise, from the proxy in front of the agent; Jetty's telemetry beside it" if s.get("from_proxy") else
         "Prefixwise, from the agent's own log; Jetty's telemetry beside it")
     row("runs: finished / running / failed to finish / missing",
         lambda s: " / ".join(str(s["states"][k]) for k in ("finished", "running", "failed to finish", "missing")))

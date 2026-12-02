@@ -311,6 +311,8 @@ PLANS = {
     "free": {"arms": "A_observe,B", "n": 4, "max_runs": 8},  # needs the image (--image)
     "free-baseline": {"arms": "A", "n": 5, "max_runs": 5},  # if Jetty bypasses the wrapper
     "agents-smoke": {"arms": "C,O", "n": 2, "max_runs": 4},  # Codex and opencode, default snapshot, no image
+    "opencode-smoke": {"arms": "O_observe", "n": 1, "max_runs": 1},  # opencode through the proxy (--image)
+    "opencode": {"arms": "O_observe,O_fixes", "n": 2, "max_runs": 4},  # fixes off against on (--image)
 }
 DEFAULTS = {"arms": "A_observe,B", "n": 4, "max_runs": 8}
 IMAGE_REF = re.compile(r"[a-z0-9][a-z0-9._/-]*[a-z0-9](:[A-Za-z0-9_][A-Za-z0-9_.-]{0,127}|@sha256:[0-9a-f]{64})")
@@ -1308,7 +1310,8 @@ def parser() -> argparse.ArgumentParser:
     r = sub.add_parser("run", help="start N runs per arm, wait for them, save their results")
     common(r)
     r.add_argument("--plan", choices=sorted(PLANS),
-                   help="a ready plan (README): free-smoke, observe-smoke, free, free-baseline, agents-smoke")
+                   help="a ready plan (README): free-smoke, observe-smoke, free, free-baseline, agents-smoke, "
+                        "opencode-smoke, opencode")
     r.add_argument("--image", help="the benchmark image for the arms that use one, e.g. "
                                    "ghcr.io/<owner>/prefixwise-jetty:0.13.0-1 (public, pinned)")
     r.add_argument("--arms", help=f"arms from arms.json, comma-separated (default {DEFAULTS['arms']})")

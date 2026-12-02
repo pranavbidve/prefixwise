@@ -53,6 +53,34 @@
       }
     }
   },
+  "O_observe": {
+    "label": "opencode through the Prefixwise proxy, fixes off: the benchmark image, whose opencode wrapper runs the CLI under prefixwise run; the proxy's ledger is the record (opencode writes no log Prefixwise reads)",
+    "role": "observe",
+    "init_params": {
+      "snapshot": "",
+      "image": "ghcr.io/REPLACE_ME/prefixwise-jetty:0.13.0-1",
+      "agent": "opencode",
+      "model": "anthropic/claude-haiku-5.5",
+      "model_provider": "openrouter",
+      "agent_env": {
+        "PREFIXWISE_MODE": "observe"
+      }
+    }
+  },
+  "O_fixes": {
+    "label": "opencode through the proxy, fixes on (--optimize: canonical_tools; auto_breakpoints is for Anthropic's Messages API, not opencode's OpenRouter requests)",
+    "fixes_on": true,
+    "init_params": {
+      "snapshot": "",
+      "image": "ghcr.io/REPLACE_ME/prefixwise-jetty:0.13.0-1",
+      "agent": "opencode",
+      "model": "anthropic/claude-haiku-5.5",
+      "model_provider": "openrouter",
+      "agent_env": {
+        "PREFIXWISE_MODE": "optimize"
+      }
+    }
+  },
   "B_hosted": {
     "label": "fixes on, no image: agent_env points Claude Code at a prefixwise serve --optimize you host (see README)",
     "fixes_on": true,

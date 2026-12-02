@@ -20,10 +20,14 @@ reports on the proxy's ledger. The logs it looks for:
                projects folder under /logs/agent; imported with `prefixwise import claude-code`
   Codex        $CODEX_HOME, ~/.codex, /root/.codex and /logs/agent, wherever they hold Codex's
                rollout-*.jsonl files; imported with `prefixwise import codex`
-  opencode     Prefixwise has no importer for it: no logs are found, and the summary says so
+  opencode     Prefixwise has no importer for it. Through the image's `opencode` wrapper its requests
+               go through the Prefixwise proxy instead, and the proxy's ledger is the run's record
 
 Whichever exist are imported into one ledger named after the agent (claude-code.db, codex.db), and
-the summary names the agent the logs came from ("agent").
+the summary names the agent the logs came from ("agent"). With no logs and a proxy ledger (opencode
+through the wrapper), the proxy's numbers are the summary's own, the agent is --agent's ("opencode"),
+and "source" says "proxy". The proxy ledger is --proxy-ledger, else <--out>/proxy.db when it exists
+(so the Jetty check finds the one the wrapper wrote).
 
 Model ids through an OpenRouter-compatible gateway are written with a dot
 (`anthropic/claude-haiku-5.5`), which Prefixwise 0.13.0's price table does not match (it has
@@ -58,6 +62,8 @@ FIX_CAUSES = ("tool_reserialize", "breakpoint_misplaced")
 _DOTTED = re.compile(r"^(claude-[a-z]+-\d+)-(\d{1,2})$")
 # The vendor prefix OpenRouter puts on a model id, by the price row's provider
 VENDOR_PREFIX = {"openai": "openai", "anthropic": "anthropic"}
+# The agents whose own logs Prefixwise imports; with --agent naming another, no logs are looked for
+LOG_AGENTS = ("claude-code", "codex")
 
 
 class Deadline:
@@ -268,15 +274,19 @@ def _report(pw: list[str], env: dict, ledger: Path, out: Path, prefix: str, erro
 
 
 def collect(out: Path, writer: str, mode: str | None, given: list[str], only_given: bool,
-            proxy_ledger: str | None, deadline: Deadline, given_codex: list[str] | None = None) -> dict:
+            proxy_ledger: str | None, deadline: Deadline, given_codex: list[str] | None = None,
+            agent: str | None = None) -> dict:
     out.mkdir(parents=True, exist_ok=True)
     errors: list[str] = []
     meta: dict = {"writer": writer, "mode": mode, "written_at": time.time(), "prefixwise_wanted": VERSION,
                   "complete": writer != "agent-step", "errors": errors}
     summary: dict = {"writer": writer, "mode": mode, "agent": None}
     try:
-        found_logs = [("claude-code", r) for r in log_roots(given, only_given)]
-        found_logs += [("codex", r) for r in codex_roots(given_codex or [], only_given)]
+        # an agent whose logs Prefixwise cannot read (opencode): its record is the proxy's, never
+        # another agent's logs that happen to be on the machine
+        logs_wanted = agent is None or agent in LOG_AGENTS
+        found_logs = [("claude-code", r) for r in log_roots(given, only_given)] if logs_wanted else []
+        found_logs += [("codex", r) for r in codex_roots(given_codex or [], only_given)] if logs_wanted else []
         roots = [r for _, r in found_logs]
         kinds = sorted({k for k, _ in found_logs})
         meta["log_roots"] = [str(r) for r in roots]
@@ -310,14 +320,22 @@ def collect(out: Path, writer: str, mode: str | None, given: list[str], only_giv
                     errors.append(f"import of {root} ({kind}) exited {r.returncode}: {r.stderr.strip()[-300:]}")
                 imports.append({"agent": kind, "root": str(root), "stats": stats})
             (out / "import.json").write_text(json.dumps(imports, indent=2))
-            if not roots:
+            has_proxy = bool(proxy_ledger) and Path(proxy_ledger).exists()
+            if not roots and has_proxy:  # opencode through the wrapper: the proxy's ledger is the record
+                summary["agent"] = agent or "unknown"
+                summary["source"] = "proxy"
+            elif not roots:
                 errors.append("no Claude Code or Codex logs found (Prefixwise cannot read other agents' logs, "
                               "opencode's say; looked in $CLAUDE_CONFIG_DIR/projects, ~/.claude/projects, "
                               "/root/.claude/projects, $CODEX_HOME, ~/.codex, /root/.codex and /logs/agent)")
+            if roots:
+                summary["source"] = "logs"
             if ledger.exists():
                 summary.update(summarize(_report(pw, env, ledger, out, "", errors, deadline)) or {})
-            if proxy_ledger and Path(proxy_ledger).exists():
+            if has_proxy:
                 summary["proxy"] = summarize(_report(pw, env, Path(proxy_ledger), out, "proxy-", errors, deadline))
+                if not roots:
+                    summary.update(summary["proxy"] or {})
     except (OSError, subprocess.SubprocessError) as exc:  # a timeout, a missing command: say so, never fail
         errors.append(f"{type(exc).__name__}: {exc}"[:300])
     summary["errors"] = len(errors)
@@ -338,13 +356,22 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("--codex-logs", action="append", default=[],
                    help="also look here for Codex rollout logs (a CODEX_HOME, or any folder above them)")
     p.add_argument("--only-given", action="store_true", help="look only in --logs and --codex-logs folders")
-    p.add_argument("--proxy-ledger", help="also report on this proxy ledger (arm B)")
+    p.add_argument("--proxy-ledger", help="also report on this proxy ledger (default: <--out>/proxy.db if it exists)")
+    p.add_argument("--agent", help="the agent, named in the summary when the proxy's ledger is its record")
     p.add_argument("--summary-only", action="store_true",
                    help="write the reports to a temporary folder and print only the summary line")
     p.add_argument("--deadline", type=float, help="seconds for the whole run (default: 150 with --summary-only)")
     p.add_argument("--write-price-aliases", metavar="FILE", help="only write the price-alias file, then exit")
     a = p.parse_args(argv)
     deadline = Deadline(a.deadline if a.deadline else (150 if a.summary_only else None))
+    if not a.proxy_ledger and (Path(a.out) / "proxy.db").is_file():
+        a.proxy_ledger = str(Path(a.out) / "proxy.db")
+    if not a.agent:  # the Jetty check and the agent's own step: the opencode wrapper's record names it
+        try:
+            if json.loads((Path(a.out) / "wrapper.json").read_text()).get("wrapper") == "prefixwise-jetty-opencode":
+                a.agent = "opencode"
+        except (OSError, ValueError, AttributeError):
+            pass
     if a.write_price_aliases:
         errors: list[str] = []
         try:
@@ -357,10 +384,10 @@ def main(argv: list[str] | None = None) -> int:
         if a.summary_only:
             with tempfile.TemporaryDirectory() as tmp:
                 summary = collect(Path(tmp), a.writer, a.mode, a.logs, a.only_given, a.proxy_ledger, deadline,
-                                  a.codex_logs)
+                                  a.codex_logs, a.agent)
         else:
             summary = collect(Path(a.out), a.writer, a.mode, a.logs, a.only_given, a.proxy_ledger, deadline,
-                              a.codex_logs)
+                              a.codex_logs, a.agent)
     except Exception as exc:  # noqa: BLE001 -- never fail the run or the check over a report
         summary = {"writer": a.writer, "error": f"{type(exc).__name__}: {exc}"[:300]}
     print(SUMMARY_TAG + " " + json.dumps(summary, separators=(",", ":"), sort_keys=True))
