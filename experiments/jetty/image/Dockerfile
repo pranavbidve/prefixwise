@@ -32,8 +32,8 @@ RUN curl -fsSL https://deb.nodesource.com/setup_22.x | sh - && \
 # version (ask Jetty which) to skip the reinstall. Empty: the latest at build time.
 ARG CLAUDE_CODE_VERSION=
 RUN npm install -g "@anthropic-ai/claude-code${CLAUDE_CODE_VERSION:+@${CLAUDE_CODE_VERSION}}"
-# opencode, the same way (its wrapper was checked against 1.19.6).
-ARG OPENCODE_VERSION=
+# opencode, pinned to the version its wrapper was checked against (Jetty may still install its own).
+ARG OPENCODE_VERSION=1.19.6
 RUN npm install -g "opencode-ai${OPENCODE_VERSION:+@${OPENCODE_VERSION}}"
 
 # Prefixwise (no runtime dependencies) and pytest for the tests-pass check.

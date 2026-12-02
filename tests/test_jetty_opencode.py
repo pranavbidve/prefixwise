@@ -63,9 +63,44 @@ def test_the_base_url_follows_opencodes_config_precedence(route, tmp_path, monke
     _cfg(app / ".opencode" / "opencode.jsonc", text='{\n // Jetty\'s gateway\n "provider": {"openrouter": '
          '{"options": {"baseURL": "https://inner.example/api/v1",},},},\n}')
     assert route.upstream("openrouter", app) == "https://inner.example/api/v1"  # the nearest folder wins
+    _cfg(app / "opencode.json", "https://project-file.example/v1")
+    assert route.upstream("openrouter", app) == "https://inner.example/api/v1"  # .opencode/ comes after the files
     monkeypatch.setenv("OPENCODE_CONFIG_CONTENT", json.dumps({"provider": {"openrouter": {"options": {
         "baseURL": "https://inline.example/v1"}}}}))
     assert route.upstream("openrouter", app) == "https://inline.example/v1"  # inline config wins (checked on 1.19.6)
+
+
+def test_the_project_walk_stops_at_the_git_worktree(route, tmp_path):
+    _cfg(tmp_path / "opencode.json", "https://above-the-repo.example/v1")
+    src = tmp_path / "repo" / "src"
+    src.mkdir(parents=True)
+    (tmp_path / "repo" / ".git").mkdir()
+    assert route.upstream("openrouter", src) == "https://openrouter.ai/api/v1"  # not read: outside the repo
+    _cfg(tmp_path / "repo" / "opencode.json", "https://in-the-repo.example/v1")
+    assert route.upstream("openrouter", src) == "https://in-the-repo.example/v1"
+
+
+def test_env_and_file_substitution_as_opencode_does(route, tmp_path, monkeypatch):
+    monkeypatch.setenv("GATEWAY", "https://gw.example")
+    (tmp_path / "key.txt").write_text('a "quoted" key\n')
+    _cfg(tmp_path / "opencode.json", text='{"provider": {"openrouter": {"options": {"baseURL": "{env:GATEWAY}/api/v1",'
+         ' "apiKey": "{file:key.txt}"}}, "jetty": {"npm": "@ai-sdk/openai-compatible", "options": '
+         '{"baseURL": "{env:UNSET_VAR}x"}}}}')
+    assert route.upstream("openrouter", tmp_path) == "https://gw.example/api/v1"
+    assert route._provider_entry("openrouter", tmp_path)["options"]["apiKey"] == 'a "quoted" key'
+    assert route.upstream("jetty", tmp_path) == "x"
+
+
+def test_which_providers_the_proxy_can_sit_in_front_of(route, tmp_path):
+    _cfg(tmp_path / "opencode.json", text=json.dumps({"provider": {
+        "jetty": {"npm": "@ai-sdk/openai-compatible", "options": {"baseURL": "https://gw.example/v1"}},
+        "vertex": {"npm": "@ai-sdk/google-vertex", "options": {"baseURL": "https://v.example"}},
+        "mygw": {"npm": "@ai-sdk/anthropic", "options": {"baseURL": "https://a.example/v1"}}}}))
+    assert route.kind("openrouter", tmp_path) == "openai"  # OpenRouter's own URL by default
+    assert route.kind("jetty", tmp_path) == "openai"
+    assert route.kind("anthropic", tmp_path) == "anthropic" and route.kind("mygw", tmp_path) == "anthropic"
+    assert route.kind("vertex", tmp_path) is None  # another API: not routed
+    assert route.kind("openai", tmp_path) is None  # no base URL known
 
 
 def test_jsonc_comments_and_trailing_commas_but_not_inside_strings(route):
@@ -76,6 +111,8 @@ def test_jsonc_comments_and_trailing_commas_but_not_inside_strings(route):
 def test_the_sessions_provider_from_the_model_flag_or_the_config(route, tmp_path):
     assert route.provider_of(["run", "-m", "openrouter/anthropic/claude-haiku-5.5", "fix it"], tmp_path) == "openrouter"
     assert route.provider_of(["run", "--model=anthropic/claude-haiku-5-5", "x"], tmp_path) == "anthropic"
+    assert route.provider_of(["run", "-m=jetty/anthropic/claude-haiku-5.5", "x"], tmp_path) == "jetty"
+    assert route.provider_of(["run", "x", "-m"], tmp_path) is None  # a flag with nothing after it
     assert route.provider_of(["run", "x"], tmp_path) is None
     _cfg(tmp_path / "opencode.json", model="openrouter/openai/gpt-5.6-luna")
     assert route.provider_of(["run", "x"], tmp_path) == "openrouter"
@@ -109,13 +146,14 @@ def oc(tmp_path):
     _exe(bin_real / "opencode", f'''#!/usr/bin/env bash
 if [ "$1" = --version ]; then echo "1.19.6"; exit 0; fi
 echo "opencode $* | config=${{OPENCODE_CONFIG_CONTENT:-none}} | openai=${{OPENAI_BASE_URL:-none}}" >> {log}
+echo "env anthropic=${{ANTHROPIC_BASE_URL:-none}} pass=${{PREFIXWISE_PASS_HEADERS:-none}}" >> {log}
 echo agent-stdout
 exit 3
 ''')
     # a stand-in for `prefixwise run`: records how it was called and what it would forward to, then
     # runs the command after -- the way `prefixwise run` does (its own URLs in the child's environment)
     _exe(bin_pw / "prefixwise", f'''#!/usr/bin/env bash
-echo "prefixwise $* | upstream=${{OPENAI_BASE_URL:-none}} | pass=${{PREFIXWISE_PASS_HEADERS:-none}}" >> {log}
+echo "prefixwise $* | upstream=${{OPENAI_BASE_URL:-none}} | pass=${{PREFIXWISE_PASS_HEADERS:-none}} | anthropic=${{ANTHROPIC_BASE_URL:-none}}" >> {log}
 if [ -n "${{FAKE_PW_REFUSE:-}}" ]; then echo "refused" >&2; exit 2; fi
 while [ "$1" != -- ]; do shift; done; shift
 OPENAI_BASE_URL=http://127.0.0.1:9/v1 ANTHROPIC_BASE_URL=http://127.0.0.1:9 "$@"
@@ -140,11 +178,23 @@ def _wrap(w, *args, **env):
 HAIKU = "openrouter/anthropic/claude-haiku-5.5"
 
 
+def _calls(w, kind: str) -> list[str]:
+    """The log's lines from one stand-in: "opencode", "env" (the agent's environment), "prefixwise", "collect"."""
+    return [x for x in w["log"].read_text().splitlines() if x.split(" ", 1)[0] == kind]
+
+
 def test_non_session_calls_go_straight_to_the_cli(oc):
     r = _wrap(oc, "--version", PREFIXWISE_MODE="observe")
     assert r.returncode == 0 and r.stdout.strip() == "1.19.6"
     r = _wrap(oc, "models", PREFIXWISE_MODE="observe")
-    assert r.returncode == 3 and oc["log"].read_text().splitlines() == ["opencode models | config=none | openai=none"]
+    assert r.returncode == 3 and _calls(oc, "opencode") == ["opencode models | config=none | openai=none"]
+    assert not _calls(oc, "prefixwise") and not (oc["out"] / "wrapper.json").exists()
+
+
+def test_a_session_is_found_after_global_options(oc):
+    r = _wrap(oc, "--log-level", "DEBUG", "--print-logs", "run", "-m", HAIKU, "x", PREFIXWISE_MODE="observe")
+    assert r.returncode == 3 and len(_calls(oc, "prefixwise")) == 1
+    assert json.loads((oc["out"] / "wrapper.json").read_text())["mode"] == "observe"
 
 
 def test_observe_routes_openrouter_through_the_proxy_to_jettys_gateway(oc):
@@ -153,46 +203,70 @@ def test_observe_routes_openrouter_through_the_proxy_to_jettys_gateway(oc):
     r = _wrap(oc, "run", "-m", HAIKU, "fix the tests", PREFIXWISE_MODE="observe",
               PREFIXWISE_PASS_HEADERS="x-mine")
     assert r.returncode == 3 and r.stdout == "agent-stdout\n"  # the CLI's exit code; stdout is the agent's alone
-    calls = oc["log"].read_text().splitlines()
     out = oc["out"]
-    assert calls[0] == f"collect --write-price-aliases {out}/price-aliases.json"
+    assert _calls(oc, "collect")[0] == f"collect --write-price-aliases {out}/price-aliases.json"
     # the proxy forwards to the gateway opencode would have used, OpenRouter's headers passed through
-    assert calls[1].startswith(f"prefixwise run --ledger {out}/proxy.db -- bash -c ")
-    assert calls[1].endswith(f"| upstream={gateway} | pass=x-mine,http-referer,x-title")
-    # opencode itself goes to the proxy: its inline config overrides the file's baseURL
-    agent, config, _openai = calls[2].split(" | ")
+    (pw,) = _calls(oc, "prefixwise")
+    assert pw.startswith(f"prefixwise run --ledger {out}/proxy.db -- bash -c ")
+    assert pw.endswith(f"| upstream={gateway} | pass=x-mine,http-referer,x-title | anthropic=none")
+    # opencode itself goes to the proxy, once: its inline config overrides the file's baseURL
+    (agent_line,) = _calls(oc, "opencode")
+    agent, config, _openai = agent_line.split(" | ")
     assert agent == f"opencode run -m {HAIKU} fix the tests"
     assert json.loads(config.removeprefix("config=")) == {
         "provider": {"openrouter": {"options": {"baseURL": "http://127.0.0.1:9/v1"}}}}
-    assert calls[3] == (f"collect --out {out} --writer wrapper --mode observe --agent opencode --deadline 240 "
-                        f"--proxy-ledger {out}/proxy.db")
+    assert _calls(oc, "collect")[1] == (f"collect --out {out} --writer wrapper --mode observe --agent opencode "
+                                        f"--deadline 240 --proxy-ledger {out}/proxy.db")
     w = json.loads((out / "wrapper.json").read_text())
     assert w["wrapper"] == "prefixwise-jetty-opencode" and w["mode"] == "observe" and w["provider"] == "openrouter"
-    assert w["upstream"] == gateway and w["opencode_version"] == "1.19.6" and w["exit_code"] == 3
+    assert w["kind"] == "openai" and w["upstream"] == gateway and w["opencode_version"] == "1.19.6"
+    assert w["exit_code"] == 3
 
 
 def test_optimize_with_no_gateway_set_goes_to_openrouter_itself(oc):
     r = _wrap(oc, "run", "--model", HAIKU, "x", PREFIXWISE_MODE="optimize")
     assert r.returncode == 3
-    calls = oc["log"].read_text().splitlines()
-    assert calls[1].startswith(f"prefixwise run --optimize --ledger {oc['out']}/proxy.db -- ")
-    assert "| upstream=https://openrouter.ai/api/v1 |" in calls[1]
+    (pw,) = _calls(oc, "prefixwise")
+    assert pw.startswith(f"prefixwise run --optimize --ledger {oc['out']}/proxy.db -- ")
+    assert "| upstream=https://openrouter.ai/api/v1 |" in pw
+
+
+def test_a_custom_openai_compatible_gateway_is_routed_too(oc):
+    _cfg(oc["app"] / "opencode.json", text=json.dumps({"provider": {"jetty": {
+        "npm": "@ai-sdk/openai-compatible", "options": {"baseURL": "https://gw.example/v1"}}}}))
+    r = _wrap(oc, "run", "-m", "jetty/anthropic/claude-haiku-5.5", "x", PREFIXWISE_MODE="observe")
+    assert r.returncode == 3
+    assert "| upstream=https://gw.example/v1 |" in _calls(oc, "prefixwise")[0]
+    config = _calls(oc, "opencode")[0].split(" | ")[1].removeprefix("config=")
+    assert json.loads(config) == {"provider": {"jetty": {"options": {"baseURL": "http://127.0.0.1:9/v1"}}}}
 
 
 def test_the_anthropic_provider_needs_only_the_proxys_environment(oc):
     r = _wrap(oc, "run", "-m", "anthropic/claude-haiku-5-5", "x", PREFIXWISE_MODE="observe")
     assert r.returncode == 3
-    calls = oc["log"].read_text().splitlines()
-    assert "| upstream=none |" in calls[1]  # prefixwise run's own default
-    assert calls[2] == "opencode run -m anthropic/claude-haiku-5-5 x | config=none | openai=http://127.0.0.1:9/v1"
+    assert _calls(oc, "prefixwise")[0].endswith("| upstream=none | pass=none | anthropic=none")  # run's defaults
+    assert _calls(oc, "opencode") == [("opencode run -m anthropic/claude-haiku-5-5 x | config=none | "
+                                      "openai=http://127.0.0.1:9/v1")]
+    assert _calls(oc, "env") == ["env anthropic=http://127.0.0.1:9 pass=none"]
+
+
+def test_an_anthropic_gateway_in_the_config_is_kept_behind_the_proxy(oc):
+    _cfg(oc["app"] / "opencode.json", text=json.dumps({"provider": {"anthropic": {
+        "options": {"baseURL": "https://anthropic-gw.example/v1"}}}}))
+    r = _wrap(oc, "run", "-m", "anthropic/claude-haiku-5-5", "x", PREFIXWISE_MODE="observe")
+    assert r.returncode == 3
+    assert _calls(oc, "prefixwise")[0].endswith("| anthropic=https://anthropic-gw.example")  # the upstream, no /v1
+    config = _calls(oc, "opencode")[0].split(" | ")[1].removeprefix("config=")
+    assert json.loads(config) == {"provider": {"anthropic": {"options": {"baseURL": "http://127.0.0.1:9/v1"}}}}
 
 
 def test_a_provider_it_cannot_route_runs_plainly_and_says_so(oc):
     r = _wrap(oc, "run", "-m", "bedrock/claude", "x", PREFIXWISE_MODE="observe")
     assert r.returncode == 3 and "provider 'bedrock' is not one the wrapper routes" in r.stderr
-    calls = oc["log"].read_text().splitlines()
-    assert calls[0] == "opencode run -m bedrock/claude x | config=none | openai=none"
-    assert calls[1] == f"collect --out {oc['out']} --writer wrapper --mode off --agent opencode --deadline 240"
+    assert _calls(oc, "opencode") == ["opencode run -m bedrock/claude x | config=none | openai=none"]
+    assert _calls(oc, "collect") == [(f"collect --out {oc['out']} --writer wrapper --mode off --agent opencode "
+                                     "--deadline 240")]
+    assert not _calls(oc, "prefixwise")
     w = json.loads((oc["out"] / "wrapper.json").read_text())
     assert w["mode"] == "off" and w["asked"] == "observe" and "bedrock" in w["note"]
 
@@ -200,19 +274,32 @@ def test_a_provider_it_cannot_route_runs_plainly_and_says_so(oc):
 def test_off_runs_the_cli_plainly(oc):
     r = _wrap(oc, "run", "-m", HAIKU, "x")
     assert r.returncode == 3
-    assert oc["log"].read_text().splitlines() == [
-        f"opencode run -m {HAIKU} x | config=none | openai=none",
-        f"collect --out {oc['out']} --writer wrapper --mode off --agent opencode --deadline 240"]
+    assert _calls(oc, "opencode") == [f"opencode run -m {HAIKU} x | config=none | openai=none"]
+    assert _calls(oc, "env") == ["env anthropic=none pass=none"]
+    assert _calls(oc, "collect") == [(f"collect --out {oc['out']} --writer wrapper --mode off --agent opencode "
+                                     "--deadline 240")]
 
 
-def test_when_prefixwise_run_refuses_the_cli_runs_plainly_with_its_own_environment(oc):
+def test_when_prefixwise_run_refuses_the_cli_runs_once_with_its_own_environment(oc):
     r = _wrap(oc, "run", "-m", HAIKU, "x", PREFIXWISE_MODE="observe", FAKE_PW_REFUSE="1",
               OPENAI_BASE_URL="https://the-agents-own.example/v1")
     assert r.returncode == 3 and "exited 2 without starting the CLI" in r.stderr
-    calls = oc["log"].read_text().splitlines()
-    assert f"opencode run -m {HAIKU} x | config=none | openai=https://the-agents-own.example/v1" in calls
+    assert _calls(oc, "opencode") == [(f"opencode run -m {HAIKU} x | config=none | "
+                                      "openai=https://the-agents-own.example/v1")]
+    assert _calls(oc, "env") == ["env anthropic=none pass=none"]  # the pass-through headers were put back too
     w = json.loads((oc["out"] / "wrapper.json").read_text())
     assert w["mode"] == "off" and "without starting" in w["note"]
+
+
+def test_when_the_launcher_cannot_write_opencodes_config_the_cli_runs_once_plainly(oc, tmp_path):
+    broken = tmp_path / "route.py"  # answers like the real helper, but cannot write the config
+    broken.write_text(f"import runpy, sys\nif sys.argv[1:2] == ['config']: sys.exit(1)\n"
+                      f"sys.argv[0] = {str(ROUTE)!r}\nrunpy.run_path({str(ROUTE)!r}, run_name='__main__')\n")
+    r = _wrap(oc, "run", "-m", HAIKU, "x", PREFIXWISE_MODE="observe", PREFIXWISE_OPENCODE_ROUTE=str(broken))
+    assert r.returncode == 3 and "without starting the CLI" in r.stderr
+    assert _calls(oc, "opencode") == [f"opencode run -m {HAIKU} x | config=none | openai=none"]
+    assert _calls(oc, "collect")[-1] == (f"collect --out {oc['out']} --writer wrapper --mode off --agent opencode "
+                                         "--deadline 240")
 
 
 def test_without_prefixwise_the_agent_is_never_blocked(oc):
@@ -293,3 +380,74 @@ def test_the_image_installs_opencode_behind_its_wrapper():
     assert "COPY opencode-wrapper.sh /opt/prefixwise/bin/opencode" in text
     assert "COPY opencode_route.py /opt/prefixwise/opencode_route.py" in text
     assert os.access(KIT / "image" / "opencode-wrapper.sh", os.X_OK)
+
+
+def test_claude_code_with_no_logs_stays_an_error_whatever_the_proxy_saw(tmp_path):
+    out = tmp_path / "results" / "prefixwise"
+    _proxy_ledger(out / "proxy.db")
+    (out / "wrapper.json").write_text(json.dumps({"wrapper": "prefixwise-jetty", "mode": "observe"}))  # the claude one
+    r = collect("--out", str(out), "--writer", "wrapper", "--mode", "observe", "--proxy-ledger", str(out / "proxy.db"),
+                "--logs", str(tmp_path / "nothing-here"), "--only-given")
+    s = json.loads((out / "summary.json").read_text())
+    assert r.returncode == 0 and s.get("source") != "proxy" and s.get("requests") is None
+    assert s["errors"] >= 1 and s["first_error"].startswith("no Claude Code or Codex logs found")
+    assert s["proxy"]["requests"] == 3  # still reported beside, as in arm B
+
+
+def test_an_empty_proxy_ledger_is_an_error_and_a_plain_run_does_not_pick_one_up(tmp_path):
+    out = tmp_path / "results" / "prefixwise"
+    out.mkdir(parents=True)
+    import sqlite3
+    _proxy_ledger(tmp_path / "empty-src.db")  # a real ledger, emptied: what a proxy no request reached leaves
+    shutil.copy(tmp_path / "empty-src.db", out / "proxy.db")
+    con = sqlite3.connect(out / "proxy.db")
+    con.execute("delete from entries")
+    con.commit()
+    con.close()
+    r = collect("--out", str(out), "--writer", "jetty-check", "--agent", "opencode", "--summary-only")
+    line = an.summary_lines(r.stdout)[-1]
+    assert line["source"] == "proxy" and line["errors"] >= 1 and "recorded no requests" in line["first_error"]
+    # the wrapper ran opencode without the proxy (mode off): the ledger is not this run's record
+    r = collect("--out", str(out), "--writer", "wrapper", "--mode", "off", "--agent", "opencode")
+    s = json.loads((out / "summary.json").read_text())
+    assert "proxy" not in s and s.get("source") is None
+
+
+def _o_run(root, arm, i, summary, wrapper, jetty_cost=0.03):
+    from test_jetty_benchmark import _run
+    rec = _run(root, arm, i, jetty_cost=jetty_cost, files={"summary.json": summary, "wrapper.json": wrapper})
+    rec["runtime"] = {"agent": "opencode", "model": "anthropic/claude-haiku-5.5", "model_provider": "openrouter"}
+    (root / arm / f"{i:02d}-t{arm}{i}" / "run.json").write_text(json.dumps(rec))
+    return rec
+
+
+def test_analyze_measures_opencode_through_the_proxy_and_pairs_arms_by_agent(tmp_path):
+    from test_jetty_benchmark import _summary
+    root = tmp_path / "runs"
+    root.mkdir()
+    proxied = {**_summary("wrapper", 700000, 600000, 0.02, 0.0), "agent": "opencode", "source": "proxy"}
+    proxied["proxy"] = dict(proxied)
+    recs = [
+        _o_run(root, "O", 1, {"writer": "agent-step", "log_roots": 0, "errors": 1}, {}, jetty_cost=0.04),
+        _o_run(root, "O_observe", 1, proxied, {"wrapper": "prefixwise-jetty-opencode", "mode": "observe"}),
+        # the wrapper fell back to a plain run: left out of the arm
+        _o_run(root, "O_observe", 2, {"writer": "wrapper", "agent": "opencode", "errors": 0},
+               {"wrapper": "prefixwise-jetty-opencode", "mode": "off", "note": "prefixwise run exited 2"}),
+    ]
+    arms = json.loads(rb.ARMS.read_text())
+    fm = rb.frontmatter((KIT / "RUNBOOK.md").read_text())
+    names = ["A", "O", "O_observe"]
+    (root / "manifest.json").write_text(json.dumps({
+        "workspace": "w", "task": "t", "arms": names, "model": "anthropic/claude-haiku-5.5",
+        "model_provider": "openrouter", "arm_config": {a: arms[a] for a in names},
+        "arm_runtime": {a: rb.arm_runtime(arms[a], None, None, fm) for a in names}, "runs": recs}))
+    runs = an.load_runs(root)
+    ev = {(r["arm"], r["index"]): (r["evidence"], r["evidence_note"]) for r in runs}
+    assert ev[("O_observe", 1)] == (True, "wrapper in observe mode; the proxy is the only record (20 requests)")
+    assert ev[("O_observe", 2)][0] is False and "mode 'off'" in ev[("O_observe", 2)][1]
+    text, data = an.render(root, runs, None, None)
+    assert "Prefixwise, from the proxy in front of the agent; Jetty's telemetry beside it" in text
+    assert data["arms"]["O_observe"]["cache_read_share"] == pytest.approx(600000 / 700000)
+    # the proxy's own cost is opencode against opencode, never Claude Code (arm A) against opencode
+    assert data["proxy"]["baseline"] == "O" and data["proxy"]["treatment"] == "O_observe"
+    assert "## The proxy itself: O to O_observe" in text and "two different counts" in text

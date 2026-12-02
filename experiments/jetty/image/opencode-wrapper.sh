@@ -6,18 +6,22 @@
 # Whether it starts it by that name through the image's PATH is NOT in the docs: to confirm with Jetty.
 # opencode writes no log Prefixwise can import, so its requests are measured through the proxy.
 # For a session (`opencode run ...`) this wrapper:
-#   1. finds the session's provider (-m/--model, else the config's "model") and where opencode
-#      would send it (the provider's baseURL in opencode's config, else the provider's default),
-#      using opencode_route.py;
+#   1. finds the session's provider (-m/--model, else the config's "model"), the API it speaks and
+#      where opencode would send it (the provider's baseURL in opencode's config, else the
+#      provider's default), using opencode_route.py;
 #   2. runs the real CLI under `prefixwise run` when PREFIXWISE_MODE asks for it:
 #        off       the real CLI, unchanged (the default)
 #        observe   through the Prefixwise proxy, no fixes
 #        optimize  through the proxy with --optimize (canonical_tools; auto_breakpoints applies to
 #                  Anthropic's Messages API only, so not to opencode's OpenRouter requests)
-#      `prefixwise run` forwards to that base URL (OPENAI_BASE_URL, so the request path is
-#      appended exactly as opencode would append it), and opencode is pointed at the proxy with
-#      OPENCODE_CONFIG_CONTENT, which overrides the baseURL from every config file. For the
-#      anthropic provider, opencode reads ANTHROPIC_BASE_URL, which `prefixwise run` sets.
+#      An OpenAI-compatible provider (openrouter, or a custom one with a baseURL): `prefixwise run`
+#      forwards to that base URL (given as OPENAI_BASE_URL, so the request path is appended exactly
+#      as opencode would append it), and opencode is pointed at the proxy with OPENCODE_CONFIG_CONTENT,
+#      which overrides the baseURL from every config file. The anthropic provider: opencode reads
+#      ANTHROPIC_BASE_URL, which `prefixwise run` sets; when its config names a baseURL (a gateway),
+#      the proxy forwards there and the config is overridden the same way.
+#      Inside opencode, OPENAI_BASE_URL (or ANTHROPIC_BASE_URL) is the proxy's, whose upstream is
+#      the session's gateway: a tool that calls that API itself goes through it too.
 #   3. after the CLI exits, writes the report on the proxy's ledger with pw_collect.py.
 # Anything else (--version, `opencode models`) goes straight to the real CLI.
 #
@@ -57,7 +61,18 @@ if [ -z "$real" ]; then
   exit 127
 fi
 
-if [ "${1:-}" != run ] || [ -n "${PREFIXWISE_WRAPPED:-}" ]; then
+# A session: `run` is the first argument that is not an option (`opencode --log-level DEBUG run ...`).
+sub=""
+skip=""
+for a in "$@"; do
+  if [ -n "$skip" ]; then skip=""; continue; fi
+  case "$a" in
+    --log-level|--port|--hostname) skip=1 ;;
+    -*) ;;
+    *) sub="$a"; break ;;
+  esac
+done
+if [ "$sub" != run ] || [ -n "${PREFIXWISE_WRAPPED:-}" ]; then
   exec "$real" "$@"
 fi
 export PREFIXWISE_WRAPPED=1
@@ -67,6 +82,7 @@ mode="$asked"
 case "$mode" in optimize|observe|off) ;; *) mode=off ;; esac
 note=""
 provider=""
+kind=""
 upstream=""
 if [ "$mode" != off ] && ! command -v prefixwise >/dev/null 2>&1; then
   note="prefixwise not on PATH: ran without the proxy"
@@ -74,15 +90,14 @@ if [ "$mode" != off ] && ! command -v prefixwise >/dev/null 2>&1; then
 fi
 if [ "$mode" != off ]; then
   provider="$(python3 -I "$route" provider "$@" 2>/dev/null)"
-  case "$provider" in
-    anthropic) ;;
-    openrouter)
-      upstream="$(python3 -I "$route" upstream --provider openrouter 2>/dev/null)"
-      [ -n "$upstream" ] || { note="no base URL found for openrouter: ran without the proxy"; mode=off; }
-      ;;
-    *) note="provider '${provider:-unknown}' is not one the wrapper routes (openrouter, anthropic): ran without the proxy"
-       mode=off ;;
-  esac
+  if [ -n "$provider" ]; then
+    kind="$(python3 -I "$route" kind --provider "$provider" 2>/dev/null)"
+    upstream="$(python3 -I "$route" upstream --provider "$provider" 2>/dev/null)"
+  fi
+  if [ -z "$kind" ]; then
+    note="provider '${provider:-unknown}' is not one the wrapper routes (anthropic, or an OpenAI-compatible provider with a base URL): ran without the proxy"
+    mode=off
+  fi
 fi
 [ -n "$note" ] && echo "prefixwise wrapper: $note" >&2
 mkdir -p "$out" 2>/dev/null || true
@@ -96,7 +111,7 @@ d = dict(zip(a[1::2], a[2::2]))
 d["started"] = int(d["started"])
 d["exit_code"] = int(d["exit_code"]) if d.get("exit_code") else None
 open(a[0], "w").write(json.dumps(d) + "\n")' "$out/wrapper.json" wrapper prefixwise-jetty-opencode mode "$mode" \
-    asked "$asked" note "$note" real_opencode "$real" opencode_version "$version" provider "$provider" \
+    asked "$asked" note "$note" real_opencode "$real" opencode_version "$version" provider "$provider" kind "$kind" \
     upstream "$upstream" started "$started" exit_code "${1:-}" 2>/dev/null || true
 }
 record
@@ -109,18 +124,32 @@ fi
 
 marker="$out/.cli-started"
 rm -f "$marker" 2>/dev/null
-had_openai="${OPENAI_BASE_URL+set}"
-orig_openai="${OPENAI_BASE_URL-}"
-if [ "$provider" = openrouter ]; then
-  # `prefixwise run` forwards to OPENAI_BASE_URL as given (the path appended), and hands the child
-  # its own proxy URL in OPENAI_BASE_URL: the launcher puts that into opencode's config.
+saved=()  # the variables changed for the proxy, restored if the agent ends up running plainly
+for v in OPENAI_BASE_URL ANTHROPIC_BASE_URL PREFIXWISE_PASS_HEADERS; do
+  if [ -n "${!v+set}" ]; then saved+=("$v=${!v}"); else saved+=("$v"); fi
+done
+restore() {
+  local e
+  for e in "${saved[@]}"; do
+    if [ "${e#*=}" != "$e" ]; then export "${e%%=*}=${e#*=}"; else unset "$e"; fi
+  done
+}
+# The launcher `prefixwise run` starts: it points opencode's config at the proxy URL `prefixwise run`
+# gives it (in $3, plus $4: Anthropic's SDK takes the /v1 in its base URL), marks that the CLI started,
+# and runs it. Exit 97: the config could not be written, so the CLI did not start.
+cfg_launch='cfg="$(python3 -I "$2" config --provider "$3" --base-url "${!4}$5")" || exit 97; export OPENCODE_CONFIG_CONTENT="$cfg"; touch "$1" 2>/dev/null; shift 5; exec "$@"'
+launch=(bash -c 'touch "$1" 2>/dev/null; shift; exec "$@"' launcher "$marker" "$real" "$@")
+if [ "$mode" != off ] && [ "$kind" = openai ]; then
+  # `prefixwise run` forwards to OPENAI_BASE_URL as given (the path appended), and hands the child its
+  # own proxy URL in OPENAI_BASE_URL.
   export OPENAI_BASE_URL="$upstream"
   # OpenRouter's optional attribution headers, as opencode sends them, go through unchanged.
   export PREFIXWISE_PASS_HEADERS="${PREFIXWISE_PASS_HEADERS:+$PREFIXWISE_PASS_HEADERS,}http-referer,x-title"
-  launch=(bash -c 'cfg="$(python3 -I "$2" config --provider openrouter --base-url "$OPENAI_BASE_URL")" || exit 97; export OPENCODE_CONFIG_CONTENT="$cfg"; touch "$1" 2>/dev/null; shift 2; exec "$@"' \
-    launcher "$marker" "$route" "$real" "$@")
-else
-  launch=(bash -c 'touch "$1" 2>/dev/null; shift; exec "$@"' launcher "$marker" "$real" "$@")
+  launch=(bash -c "$cfg_launch" launcher "$marker" "$route" "$provider" OPENAI_BASE_URL "" "$real" "$@")
+elif [ "$mode" != off ] && [ -n "$upstream" ]; then  # anthropic, with a baseURL in its config
+  base="${upstream%/}"
+  export ANTHROPIC_BASE_URL="${base%/v1}"  # prefixwise run's Anthropic upstream has no /v1
+  launch=(bash -c "$cfg_launch" launcher "$marker" "$route" "$provider" ANTHROPIC_BASE_URL /v1 "$real" "$@")
 fi
 case "$mode" in
   optimize) cmd=(prefixwise run --optimize --ledger "$out/proxy.db" -- "${launch[@]}") ;;
@@ -148,9 +177,7 @@ if [ "$mode" != off ] && [ ! -e "$marker" ] && [ -z "$term" ]; then
   note="prefixwise run exited $code without starting the CLI: ran without the proxy"
   echo "prefixwise wrapper: $note" >&2
   mode=off
-  if [ "$provider" = openrouter ]; then  # as the agent had it
-    if [ -n "$had_openai" ]; then export OPENAI_BASE_URL="$orig_openai"; else unset OPENAI_BASE_URL; fi
-  fi
+  restore  # the agent's own environment, as it had it
   run_child "$real" "$@"
 fi
 rm -f "$marker" 2>/dev/null

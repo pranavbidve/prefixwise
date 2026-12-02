@@ -229,6 +229,8 @@ def proxy_evidence(run_dir: Path, pw: dict | None, cfg: dict, trust_hosted: bool
     logged = (pw or {}).get("requests") or 0
     if not seen:
         return False, "the proxy saw no requests"
+    if (pw or {}).get("source") == "proxy":  # no log to hold it against (opencode): the proxy is the record
+        return True, f"wrapper in {want} mode; the proxy is the only record ({seen} requests)"
     if logged and seen < 0.5 * logged:
         return False, f"the proxy saw {seen} of the {logged} requests in the log"
     return True, f"wrapper in {want} mode; the proxy saw the requests"
@@ -501,8 +503,19 @@ def render(root: Path, runs: list[dict], baseline: str | None, treatment: str | 
 
     observe = [a for a in order if cfg.get(a, {}).get("role") == "observe"]
     fixes = [a for a in order if cfg.get(a, {}).get("fixes_on")]
-    base = baseline or (observe[0] if observe else ("A" if "A" in stats else None))
+    plain = [a for a in order if a not in observe and a not in fixes and not cfg.get(a, {}).get("hosted_proxy")]
+
+    def same_agent(arm: str, among: list[str]) -> list[str]:  # never compare one agent with another
+        return [x for x in among if x != arm and stats.get(x, {}).get("agent") == stats.get(arm, {}).get("agent")]
+
     treat = treatment or (fixes[0] if fixes else None)
+    if baseline:
+        base = baseline
+    elif treat in stats:
+        pick = same_agent(treat, observe) or same_agent(treat, plain)
+        base = pick[0] if pick else None
+    else:
+        base = observe[0] if observe else ("A" if "A" in stats else None)
     comparison = None
     if base in stats and treat in stats and base != treat:
         b, t = stats[base], stats[treat]
@@ -537,16 +550,26 @@ def render(root: Path, runs: list[dict], baseline: str | None, treatment: str | 
             lines.append(f"Caution: {base} and {treat} also differ in {', '.join(diff)}, so more than the fixes "
                          "changed between them.")
     proxy_cmp = None
-    if "A" in stats and observe and observe[0] in stats:
-        a0, o = stats["A"], stats[observe[0]]
+    # the proxy's own cost: an observe arm against the same agent's arm with no proxy (A for A_observe,
+    # O for O_observe), the default-snapshot one first
+    pairs = [(p, o) for o in observe if o in stats
+             for p in sorted(same_agent(o, plain), key=lambda x: bool((cfg.get(x, {}).get("init_params") or {})
+                                                                      .get("image")))]
+    if pairs:
+        p0, o0 = pairs[0]
+        a0, o = stats[p0], stats[o0]
         extra = (o["cost_mean"] - a0["cost_mean"]) if o["cost_mean"] is not None and a0["cost_mean"] is not None \
             else None
-        proxy_cmp = {"baseline": "A", "treatment": observe[0], "extra_cost_per_run": extra}
-        lines += ["", f"## The proxy itself: A to {observe[0]}", "", "| | per run |", "|---|---|",
-                  f"| {observe[0]}'s mean cost minus A's (the image and the proxy, no fixes) | {usd(extra)} |",
-                  f"| cache-read share, A to {observe[0]} | {pct(a0['cache_read_share'])} to "
-                  f"{pct(o['cache_read_share'])} |", "",
-                  "This also includes the image (A runs on the default snapshot); an A_image arm separates the two."]
+        proxy_cmp = {"baseline": p0, "treatment": o0, "extra_cost_per_run": extra}
+        lines += ["", f"## The proxy itself: {p0} to {o0}", "", "| | per run |", "|---|---|",
+                  f"| {o0}'s mean cost minus {p0}'s (the image and the proxy, no fixes) | {usd(extra)} |",
+                  f"| cache-read share, {p0} to {o0} | {pct(a0['cache_read_share'])} to "
+                  f"{pct(o['cache_read_share'])} |", ""]
+        if not (cfg.get(p0, {}).get("init_params") or {}).get("image"):
+            lines.append(f"This also includes the image ({p0} runs on the default snapshot); an arm on the image "
+                         "with the wrapper off (A_image) separates the two.")
+        if p0 == "O" or stats[p0].get("telemetry_only"):
+            lines.append(f"{p0}'s numbers are Jetty's telemetry and {o0}'s the proxy's: two different counts.")
     per_run = cost_per_run(runs, order)
     lines += ["", "## Prefixwise's cost against Jetty's estimate, per run", "",
               "| run | agent | Prefixwise | Jetty's estimate | difference (Prefixwise minus Jetty) |",

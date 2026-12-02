@@ -24,9 +24,10 @@ reports on the proxy's ledger. The logs it looks for:
                go through the Prefixwise proxy instead, and the proxy's ledger is the run's record
 
 Whichever exist are imported into one ledger named after the agent (claude-code.db, codex.db), and
-the summary names the agent the logs came from ("agent"). With no logs and a proxy ledger (opencode
-through the wrapper), the proxy's numbers are the summary's own, the agent is --agent's ("opencode"),
-and "source" says "proxy". The proxy ledger is --proxy-ledger, else <--out>/proxy.db when it exists
+the summary names the agent the logs came from ("agent"). For an agent whose logs Prefixwise cannot
+read (--agent opencode, or the opencode wrapper's wrapper.json in --out), no logs are looked for and the
+proxy's ledger is the record: its numbers are the summary's own and "source" says "proxy" (an empty
+ledger is an error). Claude Code or Codex with no logs found stays an error, whatever the proxy saw. The proxy ledger is --proxy-ledger, else <--out>/proxy.db when it exists
 (so the Jetty check finds the one the wrapper wrote).
 
 Model ids through an OpenRouter-compatible gateway are written with a dot
@@ -321,8 +322,11 @@ def collect(out: Path, writer: str, mode: str | None, given: list[str], only_giv
                 imports.append({"agent": kind, "root": str(root), "stats": stats})
             (out / "import.json").write_text(json.dumps(imports, indent=2))
             has_proxy = bool(proxy_ledger) and Path(proxy_ledger).exists()
-            if not roots and has_proxy:  # opencode through the wrapper: the proxy's ledger is the record
-                summary["agent"] = agent or "unknown"
+            # the proxy's ledger is the record only for an agent whose logs Prefixwise cannot read (opencode
+            # through its wrapper); Claude Code or Codex with no logs found is an error, whatever the proxy saw
+            proxy_is_record = not roots and has_proxy and not logs_wanted
+            if proxy_is_record:
+                summary["agent"] = agent
                 summary["source"] = "proxy"
             elif not roots:
                 errors.append("no Claude Code or Codex logs found (Prefixwise cannot read other agents' logs, "
@@ -334,8 +338,10 @@ def collect(out: Path, writer: str, mode: str | None, given: list[str], only_giv
                 summary.update(summarize(_report(pw, env, ledger, out, "", errors, deadline)) or {})
             if has_proxy:
                 summary["proxy"] = summarize(_report(pw, env, Path(proxy_ledger), out, "proxy-", errors, deadline))
-                if not roots:
+                if proxy_is_record:
                     summary.update(summary["proxy"] or {})
+                    if not summary.get("requests"):
+                        errors.append("the proxy recorded no requests: the agent did not go through it")
     except (OSError, subprocess.SubprocessError) as exc:  # a timeout, a missing command: say so, never fail
         errors.append(f"{type(exc).__name__}: {exc}"[:300])
     summary["errors"] = len(errors)
@@ -364,7 +370,8 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("--write-price-aliases", metavar="FILE", help="only write the price-alias file, then exit")
     a = p.parse_args(argv)
     deadline = Deadline(a.deadline if a.deadline else (150 if a.summary_only else None))
-    if not a.proxy_ledger and (Path(a.out) / "proxy.db").is_file():
+    # the ledger a wrapper's proxy left in --out; not when the wrapper itself ran the agent without the proxy
+    if not a.proxy_ledger and (Path(a.out) / "proxy.db").is_file() and not (a.writer == "wrapper" and a.mode == "off"):
         a.proxy_ledger = str(Path(a.out) / "proxy.db")
     if not a.agent:  # the Jetty check and the agent's own step: the opencode wrapper's record names it
         try:

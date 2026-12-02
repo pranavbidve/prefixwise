@@ -4,17 +4,23 @@
 Used by the image's `opencode` wrapper (opencode-wrapper.sh; experiments/jetty/README.md).
 
 opencode takes a provider's base URL only from its config (`provider.<id>.options.baseURL`):
-opencode 1.19.6 ignores OPENROUTER_BASE_URL. Its config is merged from, lowest first: the global
-file ($XDG_CONFIG_HOME/opencode/{config.json,opencode.json,opencode.jsonc}), the file OPENCODE_CONFIG
-names, the project's files (opencode.json[c] and .opencode/opencode.json[c] from the working folder
-up to the filesystem root, the nearest last), then OPENCODE_CONFIG_CONTENT, which wins. Checked
-locally on 1.19.6: a project file's baseURL is overridden by OPENCODE_CONFIG_CONTENT's.
+opencode 1.19.6 ignores OPENROUTER_BASE_URL. Its config is merged from, lowest first (opencode's
+documented order): the global file ($XDG_CONFIG_HOME/opencode/{config.json,opencode.json,opencode.jsonc}),
+the file OPENCODE_CONFIG names, the project's opencode.json[c] files, then its .opencode/ folders
+(each from the git worktree's root down to the working folder, the nearest last), then
+OPENCODE_CONFIG_CONTENT, which wins. Checked locally on 1.19.6: a project file's baseURL is
+overridden by OPENCODE_CONFIG_CONTENT's. `{env:NAME}` and `{file:path}` in the text are replaced
+before it is read, as opencode does.
 
     provider ARGS...           the provider id of the session's model: from -m/--model, else the
                                config's "model", else nothing (exit 1)
     upstream --provider ID     the base URL opencode would use for ID: the config's, else the
                                provider's own default (OpenRouter: https://openrouter.ai/api/v1),
                                else nothing (exit 1)
+    kind --provider ID         the API the wrapper can put the proxy in front of: "anthropic" (the
+                               anthropic provider, or a provider on @ai-sdk/anthropic), "openai" (an
+                               OpenAI-compatible provider with a base URL: openrouter, or a custom
+                               one on an OpenAI-compatible package), else nothing (exit 1)
     config --provider ID --base-url URL
                                OPENCODE_CONFIG_CONTENT as it is now, with ID's baseURL set to URL
 
@@ -26,6 +32,7 @@ from __future__ import annotations
 import argparse
 import json
 import os
+import re
 import sys
 from pathlib import Path
 
@@ -85,23 +92,52 @@ def strip_jsonc(text: str) -> str:
     return "".join(res)
 
 
-def _load(path: Path) -> dict:
-    try:
-        data = json.loads(strip_jsonc(path.read_text(encoding="utf-8")))
-    except (OSError, ValueError, UnicodeDecodeError):
-        return {}
-    return data if isinstance(data, dict) else {}
+_SUBST = re.compile(r"\{(env|file):([^}]+)\}")
 
 
-def _content() -> dict:
-    raw = os.environ.get("OPENCODE_CONFIG_CONTENT")
-    if not raw:
-        return {}
+def substitute(text: str, base: Path | None = None) -> str:
+    """opencode's variable substitution: {env:NAME} becomes the variable's value ("" when unset), and
+    {file:path} the file's contents (relative to the config file's folder; ~ is the home folder), escaped
+    to sit inside a JSON string."""
+    def one(m: re.Match) -> str:
+        if m.group(1) == "env":
+            return os.environ.get(m.group(2).strip(), "")
+        p = Path(os.path.expanduser(m.group(2).strip()))
+        if not p.is_absolute() and base is not None:
+            p = base / p
+        try:
+            return json.dumps(p.read_text(encoding="utf-8").strip())[1:-1]
+        except (OSError, UnicodeDecodeError):
+            return ""
+    return _SUBST.sub(one, text)
+
+
+def _parse(text: str, base: Path | None = None) -> dict:
     try:
-        data = json.loads(strip_jsonc(raw))
+        data = json.loads(strip_jsonc(substitute(text, base)))
     except ValueError:
         return {}
     return data if isinstance(data, dict) else {}
+
+
+def _load(path: Path) -> dict:
+    try:
+        return _parse(path.read_text(encoding="utf-8"), path.parent)
+    except (OSError, UnicodeDecodeError):
+        return {}
+
+
+def _content(raw_only: bool = False) -> dict:
+    raw = os.environ.get("OPENCODE_CONFIG_CONTENT")
+    if not raw:
+        return {}
+    if raw_only:  # as given, for merging: its {env:...} stay for opencode to replace
+        try:
+            data = json.loads(strip_jsonc(raw))
+        except ValueError:
+            return _parse(raw, Path.cwd())
+        return data if isinstance(data, dict) else {}
+    return _parse(raw, Path.cwd())
 
 
 def config_layers(cwd: Path | None = None) -> list[dict]:
@@ -116,13 +152,17 @@ def config_layers(cwd: Path | None = None) -> list[dict]:
     if custom and Path(custom).is_file():
         layers.append(_load(Path(custom)))
     here = (cwd or Path.cwd()).resolve()
-    project = []
-    for d in [here, *here.parents]:
-        for rel in ("opencode.json", "opencode.jsonc", ".opencode/opencode.json", ".opencode/opencode.jsonc"):
-            p = d / rel
-            if p.is_file():
-                project.append(_load(p))
-    layers.extend(reversed(project))  # the nearest folder last, so it wins
+    dirs = []
+    for d in [here, *here.parents]:  # up to the git worktree's root, as opencode looks
+        dirs.append(d)
+        if (d / ".git").exists():
+            break
+    dirs.reverse()  # the root first, the working folder last, so the nearest wins
+    for names in (("opencode.json", "opencode.jsonc"), (".opencode/opencode.json", ".opencode/opencode.jsonc")):
+        for d in dirs:
+            for name in names:
+                if (d / name).is_file():
+                    layers.append(_load(d / name))
     layers.append(_content())
     return layers
 
@@ -146,12 +186,30 @@ def upstream(provider: str, cwd: Path | None = None) -> str | None:
     return found or DEFAULT_BASE.get(provider)
 
 
+def _provider_entry(provider: str, cwd: Path | None = None) -> dict:
+    entry: dict = {}
+    for layer in config_layers(cwd):
+        prov = layer.get("provider")
+        if isinstance(prov, dict) and isinstance(prov.get(provider), dict):
+            entry = {**entry, **prov[provider]}
+    return entry
+
+
+def kind(provider: str, cwd: Path | None = None) -> str | None:
+    npm = str(_provider_entry(provider, cwd).get("npm") or "")
+    if provider == "anthropic" or "anthropic" in npm:
+        return "anthropic"
+    if upstream(provider, cwd) and (not npm or "openai" in npm or "openrouter" in npm):
+        return "openai"
+    return None
+
+
 def provider_of(args: list[str], cwd: Path | None = None) -> str | None:
     model = None
     for i, a in enumerate(args):
         if a in ("-m", "--model") and i + 1 < len(args):
             model = args[i + 1]
-        elif a.startswith("--model="):
+        elif a.startswith(("--model=", "-m=")):
             model = a.split("=", 1)[1]
     if model is None:
         for layer in config_layers(cwd):
@@ -164,7 +222,7 @@ def provider_of(args: list[str], cwd: Path | None = None) -> str | None:
 
 
 def with_base_url(provider: str, url: str) -> str:
-    data = _content()
+    data = _content(raw_only=True)
     prov = data.get("provider")
     if not isinstance(prov, dict):
         prov = data["provider"] = {}
@@ -189,15 +247,17 @@ def main(argv: list[str] | None = None) -> int:
     sub = ap.add_subparsers(dest="cmd", required=True)
     u = sub.add_parser("upstream")
     u.add_argument("--provider", required=True)
+    k = sub.add_parser("kind")
+    k.add_argument("--provider", required=True)
     c = sub.add_parser("config")
     c.add_argument("--provider", required=True)
     c.add_argument("--base-url", required=True)
     a = ap.parse_args(argv)
-    if a.cmd == "upstream":
-        url = upstream(a.provider)
-        if url:
-            print(url)
-        return 0 if url else 1
+    if a.cmd in ("upstream", "kind"):
+        ans = upstream(a.provider) if a.cmd == "upstream" else kind(a.provider)
+        if ans:
+            print(ans)
+        return 0 if ans else 1
     print(with_base_url(a.provider, a.base_url))
     return 0
 
