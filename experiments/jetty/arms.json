@@ -25,7 +25,7 @@
     "label": "the image with the wrapper off: A plus the image, no proxy",
     "init_params": {
       "snapshot": "",
-      "image": "ghcr.io/REPLACE_ME/prefixwise-jetty:0.13.0-1",
+      "image": "ghcr.io/REPLACE_ME/prefixwise-jetty:0.13.1-1",
       "agent_env": {
         "PREFIXWISE_MODE": "off"
       }
@@ -35,7 +35,7 @@
     "label": "fixes off, same image and proxy as B: the baseline for B, and E4's prediction",
     "init_params": {
       "snapshot": "",
-      "image": "ghcr.io/REPLACE_ME/prefixwise-jetty:0.13.0-1",
+      "image": "ghcr.io/REPLACE_ME/prefixwise-jetty:0.13.1-1",
       "agent_env": {
         "PREFIXWISE_MODE": "observe"
       }
@@ -47,7 +47,7 @@
     "fixes_on": true,
     "init_params": {
       "snapshot": "",
-      "image": "ghcr.io/REPLACE_ME/prefixwise-jetty:0.13.0-1",
+      "image": "ghcr.io/REPLACE_ME/prefixwise-jetty:0.13.1-1",
       "agent_env": {
         "PREFIXWISE_MODE": "optimize"
       }
@@ -58,7 +58,7 @@
     "role": "observe",
     "init_params": {
       "snapshot": "",
-      "image": "ghcr.io/REPLACE_ME/prefixwise-jetty:0.13.0-1",
+      "image": "ghcr.io/REPLACE_ME/prefixwise-jetty:0.13.1-1",
       "agent": "opencode",
       "model": "anthropic/claude-haiku-5.5",
       "model_provider": "openrouter",
@@ -72,7 +72,7 @@
     "fixes_on": true,
     "init_params": {
       "snapshot": "",
-      "image": "ghcr.io/REPLACE_ME/prefixwise-jetty:0.13.0-1",
+      "image": "ghcr.io/REPLACE_ME/prefixwise-jetty:0.13.1-1",
       "agent": "opencode",
       "model": "anthropic/claude-haiku-5.5",
       "model_provider": "openrouter",
@@ -95,7 +95,7 @@
     "role": "observe",
     "init_params": {
       "snapshot": "",
-      "image": "ghcr.io/REPLACE_ME/prefixwise-jetty-swebench:INSTANCE-0.13.0-1",
+      "image": "ghcr.io/REPLACE_ME/prefixwise-jetty-swebench:INSTANCE-0.13.1-1",
       "agent": "opencode",
       "model": "anthropic/claude-haiku-5.5",
       "model_provider": "openrouter",

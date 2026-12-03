@@ -12,9 +12,9 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: "Image tag, e.g. 0.13.0-1 (a version, not latest)"
+        description: "Image tag, e.g. 0.13.1-1 (a version, not latest)"
         required: true
-        default: "0.13.0-1"
+        default: "0.13.1-1"
       swebench_instance:
         description: "Optional: a SWE-bench instance in experiments/jetty/swebench/instances, e.g. sympy__sympy-14248"
         required: false
@@ -42,7 +42,7 @@ jobs:
         run: |
           set -euo pipefail
           if [[ ! "$TAG" =~ ^[A-Za-z0-9_][A-Za-z0-9_.-]{0,127}$ || "$TAG" == latest ]]; then
-            echo "bad tag: give a version such as 0.13.0-1"; exit 1
+            echo "bad tag: give a version such as 0.13.1-1"; exit 1
           fi
           if [ -z "$INSTANCE" ]; then
             IMAGE="ghcr.io/${OWNER,,}/prefixwise-jetty:$TAG"

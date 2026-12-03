@@ -1110,7 +1110,7 @@ def cmd_run(a, api: Api, send_sleep=time.sleep, now=time.time) -> int:
     if a.image:
         if not IMAGE_REF.fullmatch(a.image) or a.image.endswith(":latest"):
             say(f"Refusing --image {a.image!r}: give a pinned reference, e.g. "
-                "ghcr.io/<owner>/prefixwise-jetty:0.13.0-1 (a version tag, not latest).", sys.stderr)
+                "ghcr.io/<owner>/prefixwise-jetty:0.13.1-1 (a version tag, not latest).", sys.stderr)
             return 2
         for arm in arms.values():
             if (arm.get("init_params") or {}).get("image") not in (None, SWEBENCH_IMAGE_SLOT):
@@ -1428,7 +1428,7 @@ def parser() -> argparse.ArgumentParser:
                    help="a ready plan (README): free-smoke, observe-smoke, free, free-baseline, agents-smoke, "
                         "opencode-smoke, opencode, swebench-smoke, swebench")
     r.add_argument("--image", help="the benchmark image for the arms that use one, e.g. "
-                                   "ghcr.io/<owner>/prefixwise-jetty:0.13.0-1 (public, pinned)")
+                                   "ghcr.io/<owner>/prefixwise-jetty:0.13.1-1 (public, pinned)")
     r.add_argument("--arms", help=f"arms from arms.json, comma-separated (default {DEFAULTS['arms']})")
     r.add_argument("--arms-file", default=str(ARMS))
     r.add_argument("--swebench", metavar="INSTANCE_ID", help=swe_help + "; for arms S and SO")

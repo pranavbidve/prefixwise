@@ -53,11 +53,11 @@ from pathlib import Path
 
 SUMMARY_TAG = "PREFIXWISE_SUMMARY"
 SUMMARY_CHECK = "prefixwise-summary"
-FIX_CAUSES = ("tool_reserialize", "breakpoint_misplaced")  # what --optimize addresses (Prefixwise 0.13.0)
+FIX_CAUSES = ("tool_reserialize", "breakpoint_misplaced")  # what --optimize addresses (Prefixwise 0.13.1)
 TERMINAL = {"completed", "failed", "cancelled"}
 FAILED = {"failed", "cancelled", "launch_failed"}
 MISSING = {"launch_unknown", "launching"}
-READABLE_AGENTS = ("claude-code", "codex")  # whose logs Prefixwise 0.13.0 imports
+READABLE_AGENTS = ("claude-code", "codex")  # whose logs Prefixwise 0.13.1 imports
 # A check's output, as Jetty keeps it (the trajectory's details.stdout_tail and message, seen on the first
 # live run; code_checks.json). Never a command or the runbook: both hold the check's fallback echo line.
 CHECK_OUTPUT_KEYS = ("stdout_tail", "stdout", "output", "message")
