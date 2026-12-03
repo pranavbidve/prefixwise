@@ -213,7 +213,8 @@ def test_collector_imports_a_claude_code_log_into_the_results_folder(tmp_path):
 
 def test_openrouter_model_ids_are_priced_through_aliases(tmp_path):
     """Through Jetty's OpenRouter-compatible gateway the model id is anthropic/claude-haiku-5.5 (dotted).
-    Prefixwise 0.13.0's table has claude-haiku-5-5 only, so without the aliases it is unpriced."""
+    Prefixwise 0.13.1's table has claude-haiku-5-5 only, so the kit (pinned to it) needs the aliases. The
+    table after #248 reads the dotted id itself, and the aliases give the same cost."""
     from prefixwise.importers import import_claude_code
     from prefixwise.ledger import Ledger
     from prefixwise.pricing import PriceTable
@@ -221,13 +222,15 @@ def test_openrouter_model_ids_are_priced_through_aliases(tmp_path):
     led = Ledger(str(tmp_path / "bare.db"))
     import_claude_code(dotted, led, prices=PriceTable.load(""))
     with led.reader() as c:
-        assert c.execute("SELECT COUNT(*) FROM entries WHERE cost IS NULL").fetchone()[0] == 12  # the gap
+        assert c.execute("SELECT COUNT(*) FROM entries WHERE cost IS NULL").fetchone()[0] == 0  # no gap (#248)
+        bare = c.execute("SELECT SUM(cost) FROM entries").fetchone()[0]
     dashed = synthetic_log(tmp_path / "direct")
     a = collect("--out", str(tmp_path / "a"), "--writer", "wrapper", "--logs", str(dotted), "--only-given")
     b = collect("--out", str(tmp_path / "b"), "--writer", "wrapper", "--logs", str(dashed), "--only-given")
     sa, sb = an.summary_lines(a.stdout)[-1], an.summary_lines(b.stdout)[-1]
     assert sa["cost_usd"] == pytest.approx(sb["cost_usd"]) and sa["cost_usd"] > 0
     assert sa["requests_priced"] == 12 and sa["unpriced_models"] == []
+    assert sa["cost_usd"] == pytest.approx(bare, abs=1e-6)  # the table alone, and through the aliases
     aliases = json.loads((tmp_path / "a" / "price-aliases.json").read_text())["models"]
     assert aliases["claude-haiku-5.5"]["input"] == 0.1
 

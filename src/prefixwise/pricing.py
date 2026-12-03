@@ -168,6 +168,10 @@ def _single_write_rate(r: dict):
     return r.get("cache_write_5m") if rate is None else rate
 
 
+# OpenRouter's id for a Claude model: its vendor prefix and a dotted version (anthropic/claude-haiku-5.5).
+_OPENROUTER_CLAUDE = re.compile(r"anthropic/(?P<name>claude-[a-z]+-\d+)\.(?P<minor>\d+)")
+
+
 def _prices_provider(rates: dict, provider: str | None) -> bool:
     """Whether a row prices usage of this provider's shape. A Gemini row prices Gemini's own usage
     (`usageMetadata`, provider "gemini") only: a Gemini call recorded in OpenAI's shape (Gemini through an
@@ -332,7 +336,8 @@ class PriceTable:
         """(table id, rates, approximate) for a model id. Exact, or a table id plus only a dated
         snapshot (-20261007; OpenAI's -2026-10-07 too, as approximate) and/or a cloud version suffix (-v1, -v1:0), optionally behind a cloud
         prefix ('us.anthropic.'); a different model that merely starts with a table id
-        (gpt-5.6-sol-pro) is NOT matched that way. Failing that, a Claude id of a known family
+        (gpt-5.6-sol-pro) is NOT matched that way. OpenRouter's Claude id (anthropic/claude-haiku-5.5) is
+        the dashed row of that version (claude-haiku-5-5), when the table has one. Failing that, a Claude id of a known family
         (claude-opus-4-9) is priced at the nearest version of that family in the table, the newest
         at or below it, else the nearest above, and `approximate` is True so the report can say so:
         a dash where the cost should be helps no one, and families keep their price across point
@@ -355,6 +360,12 @@ class PriceTable:
                               rf"(0[1-9]|[12]\d|3[01])))?(-v\d+(:\d+)?)?$", model)
                 if m and (key is None or len(k) > len(key)):
                     key, approx = k, bool(m.group("dashed") or m.groupdict().get("version"))
+        if key is None:
+            # OpenRouter names Claude with its vendor and a dotted version (anthropic/claude-haiku-5.5):
+            # Anthropic's own id for it is the dashed one (claude-haiku-5-5), when the table has it.
+            dotted = _OPENROUTER_CLAUDE.fullmatch(model)
+            if dotted and f"{dotted['name']}-{dotted['minor']}" in self.models:
+                key = f"{dotted['name']}-{dotted['minor']}"
         if key is None and family:
             key, approx = self._nearest_in_family(model), True
         if key is None:
