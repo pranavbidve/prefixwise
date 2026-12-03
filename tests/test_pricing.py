@@ -471,3 +471,36 @@ def test_a_single_write_rate_wins_over_the_5_minute_fallback(tmp_path):
     path.write_text(json.dumps({"models": {"m": {"input": 1.0, "cache_read": 0.1, "output": 2.0,
                                                  "cache_write_5m": 9.0}}}))
     assert PriceTable.load(str(path)).request_cost("m", "openai", usage) == pytest.approx((400 * 9.0 + 600 * 0.1) / 1e6)
+
+
+# -- OpenRouter's dotted Claude ids (#248) -----------------------------------------------------------
+
+
+@pytest.mark.parametrize("dotted,row", [("anthropic/claude-haiku-5.5", "claude-haiku-5-5"),
+                                        ("anthropic/claude-opus-5.5", "claude-opus-5-5"),
+                                        ("anthropic/claude-sonnet-4.5", "claude-sonnet-4-5"),
+                                        ("anthropic/claude-opus-4.1", "claude-opus-4-1")])
+def test_openrouter_dotted_claude_id_is_its_dashed_row(dotted, row):
+    assert T.resolve(dotted) == (row, T.models[row], False)
+    assert T.row_of(dotted)[0] == row
+    usage = {"prompt_tokens": 3000, "completion_tokens": 20,
+             "prompt_tokens_details": {"cached_tokens": 2000, "cache_write_tokens": 500}}
+    assert T.request_cost(dotted, "openai", usage) == pytest.approx(T.request_cost(row, "openai", usage))
+    assert T.request_cost(dotted, "openai", usage) is not None
+
+
+@pytest.mark.parametrize("model", ["google/claude-haiku-5.5", "claude-haiku-5.5", "anthropic/claude-haiku-5.5:beta",
+                                   "anthropic/claude-haiku-9.9", "openrouter/anthropic/claude-haiku-5.5"])
+def test_other_dotted_ids_are_not_read_as_claude_rows(model):
+    """Only the anthropic/ prefix with a version the table has: no family approximation either."""
+    assert T.resolve(model)[0] is None and T.row_of(model)[0] is None
+
+
+def test_an_azure_claude_answer_named_the_openrouter_way_keeps_its_zone_premium():
+    """A Foundry deployment declared as claude-haiku-5-5@us whose response names anthropic/claude-haiku-5.5:
+    priced as that row, with the US Data Zone premium (review of #267)."""
+    from prefixwise.pricing import priced_as
+    priced = priced_as("d", "anthropic/claude-haiku-5.5", azure_zone_of="us", azure_model="claude-haiku-5-5",
+                       prices=T, provider="anthropic")
+    assert T.rates_for(priced) == T.rates_for("azure/us/claude-haiku-5-5")
+    assert T.rates_for(priced)["input"] == pytest.approx(T.models["claude-haiku-5-5"]["input"] * 1.1)
