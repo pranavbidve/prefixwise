@@ -140,14 +140,39 @@ def _mark_breaks(text: str) -> str:
     return _ESCAPED_SPACE_RE.sub(r"\1\2" + _BREAK_MARK, text)
 
 
+# Image and document data in JSON text: a string that is nothing but base64 (or a data: URL of it), 1 KB or
+# longer. It is prompt content with no date or id in it, and the masks took about 0.3 s per MB finding
+# "ids" and "numbers" there (#196), so they do not see it: it stays in the masked text as it is, and a
+# changed image is a changed block, never a volatile value. A mark stands in for it meanwhile (JSON text
+# holds no raw control character). Only a whole string: base64 in the middle of a text is masked as before.
+_DATA_RE = re.compile(r'(?<=")(?:data:[\w.+-]+/[\w.+-]+(?:;[\w=.-]+)*,)?[A-Za-z0-9+/_-]{1024,}={0,2}(?=")')
+_DATA_MARK = "\x01"
+
+
+def _masking_json(text: str, mask) -> str:
+    """mask(text), with JSON text's data strings kept out of it and its line breaks marked."""
+    data = _DATA_RE.findall(text) if len(text) >= 1024 else []
+    if data:
+        text = _DATA_RE.sub(_DATA_MARK, text)
+    masked = mask(_mark_breaks(text)).replace(_BREAK_MARK, "")
+    if not data:
+        return masked
+    parts = masked.split(_DATA_MARK)
+    return "".join(p + d for p, d in zip(parts, [*data, ""]))
+
+
 def mask_volatiles_kinds(text: str, json_text: bool = False) -> tuple[str, tuple[str, ...]]:
     """(the text with volatile values replaced by placeholders, the kinds of value found, in order:
     date, time, id, path, number). The kinds are the only thing kept about the values; `path` is
     noted but not masked. json_text: the text is JSON (escaped line breaks), not the prompt itself."""
     if json_text:
-        text = _mark_breaks(text)
-        masked, kinds = mask_volatiles_kinds(text)
-        return masked.replace(_BREAK_MARK, ""), kinds
+        found: list[tuple[str, ...]] = []
+
+        def mask(plain: str) -> str:
+            masked, kinds = mask_volatiles_kinds(plain)
+            found.append(kinds)
+            return masked
+        return _masking_json(text, mask), found[0]
     kinds: list[str] = []
     for pattern, token, kind in _MASKS:
         if pattern is _DATE_RE and not _DATE_HINT_RE.search(text):
@@ -179,7 +204,7 @@ def mask_only(text: str, kinds: frozenset, json_text: bool = False) -> str:
     (the full masking turns numbers into <N> first; here they must stay apart). json_text as in
     mask_volatiles_kinds."""
     if json_text:
-        return mask_only(_mark_breaks(text), kinds).replace(_BREAK_MARK, "")
+        return _masking_json(text, lambda plain: mask_only(plain, kinds))
     for kind in ("date", "time", "id", "number"):
         if kind not in kinds:
             continue

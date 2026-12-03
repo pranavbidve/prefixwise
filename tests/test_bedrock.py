@@ -527,3 +527,67 @@ def test_the_original_body_is_closed_after_it_is_read_and_when_a_failed_body_is_
     assert closed == []
     body.close()
     assert closed == [True]
+
+
+@pytest.mark.parametrize("inner, outer", [("ReadTimeoutError", "ReadTimeoutError"),
+                                          ("ProtocolError", "ResponseStreamingError")])
+def test_a_failed_body_raises_what_each_way_of_reading_the_plain_body_raises(inner, outer):
+    """read() and iteration raise botocore's error; readlines() and a `with` block, which go to the raw
+    stream, raise urllib3's (#196)."""
+    import botocore.exceptions
+    import urllib3.exceptions
+
+    class Broken(io.BytesIO):
+        def _fail(self, *a):
+            if inner == "ReadTimeoutError":
+                exc = urllib3.exceptions.ReadTimeoutError(None, None, "timed out")
+                exc.url = "https://bedrock"
+                raise exc
+            raise urllib3.exceptions.ProtocolError("broken")
+        read = readinto = readlines = _fail
+
+    request = json.dumps({"anthropic_version": "bedrock-2023-05-31", "max_tokens": 16, "messages": [U1]})
+    c = client()
+    with Stubber(c) as stub:
+        stub.add_response("invoke_model", {"body": StreamingBody(Broken(), 1), "contentType": "application/json"})
+        prefixwise.wrap(c, recorder=Recorder(":memory:"))
+        failed = c.invoke_model(modelId=MODEL, body=request)["body"]
+
+    def with_block(body):
+        with body as f:
+            f.read()
+    ways = (lambda b: b.read(), lambda b: b.read(5), lambda b: next(b), lambda b: next(b.iter_chunks()),
+            lambda b: next(b.iter_lines()), lambda b: b.readinto(bytearray(4)), lambda b: b.readlines(), with_block)
+    for i, way in enumerate(ways):
+        raised = []
+        for body in (StreamingBody(Broken(), 1), failed):  # the plain body, and the one handed back
+            with pytest.raises(Exception) as e:
+                way(body)
+            raised.append(type(e.value))
+        expected = getattr(botocore.exceptions, outer) if i < 6 else getattr(urllib3.exceptions, inner)
+        assert raised == [expected, expected], i
+
+
+def test_invoke_model_under_a_profile_that_ran_another_model_is_not_recorded():
+    """A body in Anthropic's format whose answer names another model: not judged by Anthropic's rules."""
+    rec = Recorder(":memory:")
+    c = client()
+    request = json.dumps({"anthropic_version": "bedrock-2023-05-31", "max_tokens": 16, "messages": [U1]})
+    with Stubber(c) as stub:
+        for model in ("other-model-1", "not-claude-1", None):
+            data = json.dumps({"model": model, "usage": {"input_tokens": 5, "output_tokens": 1}}).encode()
+            stub.add_response("invoke_model", {"body": StreamingBody(io.BytesIO(data), len(data)),
+                                               "contentType": "application/json"})
+        prefixwise.wrap(c, recorder=rec)
+        for _ in range(3):
+            c.invoke_model(modelId="arn:aws:bedrock:us-east-1:123456789012:application-inference-profile/abc",
+                           body=request)
+    assert rows(rec) == []
+
+
+def test_the_lifetime_of_a_cache_point_among_the_tools_is_read():
+    from prefixwise.bedrock import _lifetimes
+    tool = {"toolSpec": {"name": "t", "inputSchema": {"json": {}}}}
+    assert _lifetimes({"toolConfig": {"tools": [tool, {"cachePoint": {"type": "default", "ttl": "1h"}}]}}) == {"1h"}
+    assert _lifetimes({"system": SYS, "toolConfig": {"tools": [
+        tool, {"cachePoint": {"type": "default", "ttl": "1h"}}]}}) == {"5m", "1h"}

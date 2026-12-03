@@ -730,8 +730,8 @@ def wrap(client, *, recorder: Recorder | None = None, agent_id: str | None = Non
     PREFIXWISE_AZURE_DEPLOYMENTS declares for its deployment (the client's azure_deployment on Chat
     Completions, else the call's model).
 
-    boto3.client("bedrock-runtime"): converse and invoke_model calls to Claude
-    (prefixwise.bedrock)."""
+    boto3.client("bedrock-runtime"): converse and invoke_model calls to Claude, and their
+    streams (prefixwise.bedrock)."""
     module = type(client).__module__.split(".")[0]
     service = getattr(getattr(getattr(client, "meta", None), "service_model", None), "service_name", None)
     if service == "bedrock-runtime":  # boto3.client("bedrock-runtime"): Claude on Amazon Bedrock
