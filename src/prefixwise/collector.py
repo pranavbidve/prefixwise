@@ -19,7 +19,7 @@ import threading
 import time
 from collections import OrderedDict
 
-from .classifier import (UNSEEN_PARENT, UNSEEN_THREAD, same_block, Classification, MissCause, RequestSnapshot, classify, first_divergence,
+from .classifier import (PROVIDER_SWITCHED, UNSEEN_PARENT, UNSEEN_THREAD, same_block, Classification, MissCause, RequestSnapshot, classify, first_divergence,
                          served_all)
 from .details import Facts, detail_for, last_block_marked, last_marker_shared, marked_tokens, shared_breakpoint
 from .diagnostics import AgreementScorer
@@ -414,6 +414,7 @@ class Collector:
         curr.block_size = rec.engine_block
         # (Gemini: by the model that answered, `modelVersion`, where the response names one)
         curr.cache_reported = cache_reported(provider, usage, model=rec.response_model or rec.model)
+        curr.answered_model = rec.response_model
         if provider == "gemini":
             curr.served_model = rec.response_model
             curr.continuation = rec.facts.continuation
@@ -506,6 +507,18 @@ class Collector:
                                         "does not name it), and its cache is its own "
                                         f"(classifier: {result.cause.value}, {result.evidence})",
                                         result.secondary + [result.cause], native_reason)
+        was = getattr(prev, "answered_model", None) if prev is not None else None
+        if (was and rec.response_model and not rec.fallback_from and prev.model == curr.model
+                and str(was).lower() != str(rec.response_model).lower() and result.cause is not MissCause.NONE
+                and not (concurrent_verdict or unknown_parent or unseen_thread)):
+            # The same model id, answered by another model than the compared turn (#259): the provider or a
+            # gateway switched it (a deprecated id re-routed, a router's pick, a harness's forced upgrade), and
+            # each model has its own cache. Not the client's doing, and not waste.
+            result = Classification(MissCause.MODEL_SWITCH, True,
+                                    f"{rec.model} was answered by {was} before and by {rec.response_model} now: "
+                                    "the provider or a gateway switched the model, not the request, and each model "
+                                    f"has its own cache (classifier: {result.cause.value}, {result.evidence})",
+                                    result.secondary + [result.cause], native_reason, detail=PROVIDER_SWITCHED)
         # The why behind the cause, where the evidence allows (prefixwise.details).
         prev_facts = parent_facts if state is not None else self.session_facts.get(session_id)
         if prev is None or stitched:

@@ -176,6 +176,8 @@ model. The prompt the cache sees is that conversation, so that is the request co
 - A thread is append-only, so a change takes a new thread: a create request with the full conversation
   and the new value, compared with the previous turn like any request.
 
+**The same model id answered by another model** (#259). When the response names the model that answered, and the compared turn's response named another one for the same requested id, the miss is a `model_switch`, expected, with the detail `provider_switched`: the provider or a gateway switched the model, not the request (a deprecated id re-routed to a newer model, a router's pick, a harness's forced upgrade), and each model has its own cache. Not on a hit, not when either response names no model, not on a fallback (below), and not on a turn left unjudged. The names are compared as written, ignoring case.
+
 **A response a fallback model wrote** (beta `server-side-fallback-2026-07-01`) carries a
 `fallback_message` entry in `usage.iterations` (on a stream, in the final `message_delta`). The turn is
 that model's: recorded under the model the entry names (else the response's `model`), counted from
