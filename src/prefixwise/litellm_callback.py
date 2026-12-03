@@ -50,7 +50,9 @@ Vertex AI or Bedrock's Anthropic format, is classified by Anthropic's rules and 
 the 5-minute / 1-hour split of cache writes LiteLLM reports; everything else as
 OpenAI-compatible, except Gemini, and Bedrock's other models (Nova, Llama, Mistral, or an inference
 profile's ARN that names no model), whose cache rules are Bedrock's own and which are not recorded.
-Claude is known by its name or Anthropic's body, never by a usage key (Bedrock always reports one). Like the proxy, only hashes of the prompt are stored, never its text.
+Claude is known by its name, Anthropic's body, on Bedrock LiteLLM's base_model, and elsewhere a cache-write
+count with a value (Claude behind another gateway under an alias); never by the key alone (Bedrock always
+reports one). Like the proxy, only hashes of the prompt are stored, never its text.
 
 Gemini (`gemini/` and `vertex_ai/` Gemini models, by chat completions or the Messages API, streamed or
 not): whenever the body LiteLLM sent is Gemini's own generateContent request (`gemini.is_gemini_body`), the
@@ -833,8 +835,13 @@ class PrefixwiseCallback(_Base):
             else:
                 # Claude by its name or Anthropic's body, as on the Messages API path. Not by a usage key:
                 # LiteLLM's Bedrock Converse usage always carries cache_creation_input_tokens, None or not (#227).
+                # Through another gateway under an alias (litellm_proxy/sonnet), only the usage says so: Claude's
+                # cache-write count, with a value. Not on Bedrock, whose Converse usage carries it for every model.
+                # On Bedrock, LiteLLM's base_model (model_info, set for an inference profile's ARN) can name it.
                 claude = (provider == "anthropic" or "claude" in model.lower()
-                          or (isinstance(sent, dict) and "anthropic_version" in sent))
+                          or (isinstance(sent, dict) and "anthropic_version" in sent)
+                          or (provider == "bedrock" and "claude" in str(params.get("base_model") or "").lower())
+                          or (provider != "bedrock" and usage.get("cache_creation_input_tokens") is not None))
                 if not claude and provider == "bedrock":
                     # Nova, Llama, Mistral...: Bedrock's cache rules for them are not Anthropic's or OpenAI's,
                     # and are not modelled, as prefixwise.wrap leaves them (the Messages API path does too).

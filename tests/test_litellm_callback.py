@@ -2054,3 +2054,30 @@ def test_another_provider_passing_the_key_as_none_is_recorded_as_openai_compatib
     c._record(_kwargs(model="hosted_vllm/Qwen/Qwen3-8B", litellm_params={"custom_llm_provider": "hosted_vllm", "metadata": {}}),
               _response(usage, "Qwen/Qwen3-8B"), None, None)
     assert [p for p, *_ in spy.calls] == ["openai"]
+
+
+def test_claude_behind_another_gateway_under_an_alias_is_still_anthropic():
+    """Review of #268: litellm_proxy/sonnet names no model, but its usage is Claude's, with a write count."""
+    usage = _converse_usage(cache_creation_input_tokens=150, cache_read_input_tokens=1000)
+    spy = _Spy()
+    c = PrefixwiseCallback(recorder=spy)
+    c._record(_kwargs(model="litellm_proxy/sonnet", litellm_params={"custom_llm_provider": "litellm_proxy", "metadata": {}}),
+              _response(usage, "sonnet"), None, None)
+    assert [p for p, *_ in spy.calls] == ["anthropic"]
+    assert spy.calls[0][2]["usage"]["cache_creation_input_tokens"] == 150
+
+
+def test_an_inference_profile_whose_base_model_is_claude_is_recorded_on_converse():
+    """LiteLLM's model_info.base_model, which its docs set for an ARN deployment, names the model."""
+    arn = "arn:aws:bedrock:us-east-1:123456789012:application-inference-profile/abc"
+    usage = _converse_usage(cache_creation_input_tokens=0, cache_read_input_tokens=100)
+    spy = _Spy()
+    c = PrefixwiseCallback(recorder=spy)
+    c._record(_kwargs(model=f"bedrock/{arn}", additional_args={"complete_input_dict": _CONVERSE},
+                      litellm_params={"custom_llm_provider": "bedrock", "metadata": {},
+                                      "base_model": "bedrock/us.anthropic.claude-haiku-5-5-v1:0"}),
+              _response(usage, arn), None, None)
+    c._record(_kwargs(model=f"bedrock/{arn}", litellm_call_id="n", additional_args={"complete_input_dict": _CONVERSE},
+                      litellm_params={"custom_llm_provider": "bedrock", "metadata": {}, "base_model": "amazon.nova-pro-v1:0"}),
+              _response(usage, arn), None, None)
+    assert [p for p, *_ in spy.calls] == ["anthropic"]  # the Nova profile stays unrecorded
