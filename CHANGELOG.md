@@ -2,14 +2,14 @@
 
 ## 0.13.1: 2026-12-03
 
-A security fix, and four smaller changes. Prefixwise no longer follows a redirect with your credentials: when the upstream, an engine or a ClickHouse sink answered with one, the API key went to whatever host it named. Also: Bedrock's streaming calls are recorded, images and documents no longer slow recording, a change that is only whitespace says so, and Claude through an OpenAI-compatible gateway is priced when it writes to the cache.
+A security fix, and smaller changes. Prefixwise no longer follows a redirect with your credentials: when the upstream, an engine or a ClickHouse sink answered with one, the API key went to whatever host it named. Also: Bedrock's streaming calls are recorded, images and documents no longer slow recording, a change that is only whitespace says so, and Claude through an OpenAI-compatible gateway is priced when it writes to the cache.
 
 **Before you upgrade** (from 0.13.0):
 - **Edges and a collector:** upgrade them together. While one turn of a conversation is fingerprinted by 0.13.0 and the next by 0.13.1, an unchanged image or document reads as changed (the masked hash of a long base64 string changes), so such a request gets a divergence at that block in place of its real cause. It ends once both turns come from 0.13.1. Records themselves travel both ways: neither version refuses the other's.
-- **Verdicts that change:** a long base64-like value (1,024 characters or more: a hex id, a run of digits, a thinking `signature`, `encrypted_content`) is no longer masked, so a change to one in the system prompt is `system_edit` (not counted as waste), where it was `volatile_system`.
+- **Verdicts that change:** a string value made entirely of base64 characters and 1,024 or more long (a hex id, a run of digits, a thinking `signature`, `encrypted_content`) is no longer masked, so a change to one in the system prompt is `system_edit` (not counted as waste), where it was `volatile_system`.
 - **An upstream that redirects:** the proxy now answers a redirect with a 502 that names where it pointed, instead of following it. If your upstream URL relied on a redirect, set it to the address the 502 names.
 - **Ledger:** no schema change: it stays at schema 10. Rows already in a ledger keep their verdicts and costs.
-- **The GitHub Action:** `prefixwise check` and `action.yml` are unchanged; `@v0.13` runs 0.13.1 once it is published.
+- **The GitHub Action:** `action.yml` and `prefixwise check`'s options are unchanged. Its verdicts change as above, and `check --bodies` now reports the `whitespace_only` detail. `@v0.13` installs 0.13.1 from PyPI once it is published.
 
 **New in 0.13.1:**
 
