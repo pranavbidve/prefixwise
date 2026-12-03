@@ -2003,3 +2003,54 @@ def test_a_re_indented_tool_result_gets_the_whitespace_only_detail(base, cb):
     with cb.recorder.ledger.reader() as c:
         got = c.execute("SELECT cause, detail FROM entries ORDER BY id").fetchall()
     assert got == [("first_write", None), ("tool_result_mutation", "whitespace_only")]
+
+
+# -- #227: Claude decided by name or body, never by a usage key ---------------------------------------
+
+
+def _converse_usage(**fields):
+    """Usage as LiteLLM builds it: Bedrock Converse always passes cache_creation_input_tokens, None or not."""
+    from litellm.types.utils import Usage
+    return Usage(prompt_tokens=120, completion_tokens=4, total_tokens=124, **fields).model_dump()
+
+
+@pytest.mark.parametrize("model", ["bedrock/amazon.nova-pro-v1:0", "bedrock/us.meta.llama3-3-70b-instruct-v1:0",
+                                   "bedrock/mistral.mistral-large-2407-v1:0",
+                                   "bedrock/arn:aws:bedrock:us-east-1:123456789012:application-inference-profile/abc"])
+def test_a_bedrock_model_other_than_claude_is_not_recorded_as_anthropic(model, capsys):
+    usage = _converse_usage(cache_creation_input_tokens=None, cache_read_input_tokens=None)
+    assert "cache_creation_input_tokens" in usage  # the key LiteLLM always passes on Bedrock Converse
+    spy = _Spy()
+    c = PrefixwiseCallback(recorder=spy)
+    for call in ("a", "b"):
+        c._record(_kwargs(model=model, litellm_call_id=call, additional_args={"complete_input_dict": _CONVERSE},
+                          litellm_params={"custom_llm_provider": "bedrock", "metadata": {}}),
+                  _response(usage, model.split("/", 1)[1]), None, None)
+    assert spy.calls == []
+    assert capsys.readouterr().err.count("a Bedrock model other than Claude") == 1  # warned once
+
+
+def test_claude_on_bedrock_is_still_anthropic_by_its_name_or_its_body():
+    usage = _converse_usage(cache_creation_input_tokens=0, cache_read_input_tokens=100)
+    spy = _Spy()
+    c = PrefixwiseCallback(recorder=spy)
+    c._record(_kwargs(model="bedrock/us.anthropic.claude-haiku-5-5-v1:0", additional_args={"complete_input_dict": _CONVERSE},
+                      litellm_params={"custom_llm_provider": "bedrock", "metadata": {}}),
+              _response(usage, "us.anthropic.claude-haiku-5-5-v1:0"), None, None)
+    # an inference profile's ARN names no model, but Anthropic's own body (Bedrock's invoke route) does
+    arn = "arn:aws:bedrock:us-east-1:123456789012:application-inference-profile/abc"
+    invoke = {"anthropic_version": "bedrock-2023-05-31", "max_tokens": 10,
+              "messages": [{"role": "user", "content": [{"type": "text", "text": "hi"}]}]}
+    c._record(_kwargs(model=f"bedrock/{arn}", additional_args={"complete_input_dict": invoke},
+                      litellm_params={"custom_llm_provider": "bedrock", "metadata": {}}), _response(usage, arn), None, None)
+    assert [p for p, *_ in spy.calls] == ["anthropic", "anthropic"]
+
+
+def test_another_provider_passing_the_key_as_none_is_recorded_as_openai_compatible():
+    """The usage key alone no longer makes a call Claude's, on any provider."""
+    usage = _converse_usage(cache_creation_input_tokens=None)
+    spy = _Spy()
+    c = PrefixwiseCallback(recorder=spy)
+    c._record(_kwargs(model="hosted_vllm/Qwen/Qwen3-8B", litellm_params={"custom_llm_provider": "hosted_vllm", "metadata": {}}),
+              _response(usage, "Qwen/Qwen3-8B"), None, None)
+    assert [p for p, *_ in spy.calls] == ["openai"]

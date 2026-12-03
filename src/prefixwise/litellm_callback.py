@@ -48,7 +48,9 @@ What is classified is the request body LiteLLM actually sent the provider (its
 injected (`cache_control_injection_points`) and every parameter. Claude, through Anthropic,
 Vertex AI or Bedrock's Anthropic format, is classified by Anthropic's rules and prices, with
 the 5-minute / 1-hour split of cache writes LiteLLM reports; everything else as
-OpenAI-compatible, except Gemini. Like the proxy, only hashes of the prompt are stored, never its text.
+OpenAI-compatible, except Gemini, and Bedrock's other models (Nova, Llama, Mistral, or an inference
+profile's ARN that names no model), whose cache rules are Bedrock's own and which are not recorded.
+Claude is known by its name or Anthropic's body, never by a usage key (Bedrock always reports one). Like the proxy, only hashes of the prompt are stored, never its text.
 
 Gemini (`gemini/` and `vertex_ai/` Gemini models, by chat completions or the Messages API, streamed or
 not): whenever the body LiteLLM sent is Gemini's own generateContent request (`gemini.is_gemini_body`), the
@@ -623,6 +625,7 @@ class PrefixwiseCallback(_Base):
         self._warned_redacted = False
         self._warned_stream_usage = False
         self._warned_gemini: set = set()  # the reasons a Gemini call went unrecorded, each warned of once
+        self._warned_other: set = set()  # the same, for other calls left unrecorded (_not_recorded)
         self._stream_bodies: OrderedDict = OrderedDict()  # call id -> the body logged before a stream
         # conversation -> OrderedDict(call id -> when it became due, or None), in send order
         self._turns: dict = {}
@@ -828,7 +831,17 @@ class PrefixwiseCallback(_Base):
                 else:
                     return
             else:
-                claude = provider == "anthropic" or "claude" in model.lower() or "cache_creation_input_tokens" in usage
+                # Claude by its name or Anthropic's body, as on the Messages API path. Not by a usage key:
+                # LiteLLM's Bedrock Converse usage always carries cache_creation_input_tokens, None or not (#227).
+                claude = (provider == "anthropic" or "claude" in model.lower()
+                          or (isinstance(sent, dict) and "anthropic_version" in sent))
+                if not claude and provider == "bedrock":
+                    # Nova, Llama, Mistral...: Bedrock's cache rules for them are not Anthropic's or OpenAI's,
+                    # and are not modelled, as prefixwise.wrap leaves them (the Messages API path does too).
+                    # So is an id that names no model (an application inference profile's ARN).
+                    self._not_recorded("bedrock", "a Bedrock model other than Claude (or an id that names no "
+                                       "model, such as an inference profile's ARN) is judged by no rules here")
+                    return
             if kwargs.get("stream") and not self._stream_usage_reported(usage, model, messages, prompt, details,
                                                                        kwargs):
                 self._no_stream_usage()
@@ -949,6 +962,12 @@ class PrefixwiseCallback(_Base):
         location = location if provider != "gemini" else None  # the Gemini API has no location
         self.recorder.record("gemini", {**sent, "model": model}, payload, api="generate_content", stream=streamed,
                              vertex_location=location, **common)
+
+    def _not_recorded(self, reason: str, why: str) -> None:
+        """Warn once per reason that such calls go unrecorded."""
+        if reason not in self._warned_other:
+            self._warned_other.add(reason)
+            print(f"prefixwise: {why}; such calls are not recorded", file=sys.stderr)
 
     def _gemini_not_recorded(self, reason: str, why: str) -> None:
         if reason not in self._warned_gemini:
