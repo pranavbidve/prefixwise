@@ -1,6 +1,6 @@
 # Prefixwise architecture
 
-How Prefixwise is built today (0.9, November 2026): the parts, how a request flows through
+How Prefixwise is built today (`main` after 0.13.0, December 2026): the parts, how a request flows through
 them, where data lives, and the rules every part keeps. For why it was designed this way, the
 original research is in [DESIGN.md](DESIGN.md) (kept as written); the detailed designs are
 [DATA.md](DATA.md) (data and metrics), [API.md](API.md), [ENGINES.md](ENGINES.md) (vLLM and
@@ -25,17 +25,24 @@ or many.
   <img alt="How a request flows through Prefixwise: four ways in (the proxy, prefixwise.wrap, LiteLLM, agent logs); an edge reads, forwards and fingerprints the request where it is and joins the engine's KV-cache events; a turn record of hashes and counts crosses to a collector, in one process or over HTTP or a Redis Stream partitioned by session, which names one cause and writes one SQLite ledger row; six ways out (Prometheus from the collector, OpenTelemetry from the edge, report, API, export, sinks)" src="figures/architecture-light.svg">
 </picture>
 
-The chart shows the four live ways in; a fifth, `prefixwise explain`, runs the same classifier offline on
-saved requests. Prefixwise is two halves with one boundary: an **edge**, where the request is, and a
+The chart shows the proxy, `prefixwise.wrap`, LiteLLM and agent logs. Three more ways in are not drawn there:
+
+- the vLLM/ASGI middleware;
+- a gateway's request log (`prefixwise import gateway`), replayed through the proxy's own pipeline;
+- `prefixwise explain`, which runs the same classifier offline on saved requests.
+
+Prefixwise is two halves with one boundary: an **edge**, where the request is, and a
 **collector**, where the ledger is. The same, with every module named, as a Mermaid diagram:
 
 ```mermaid
 flowchart LR
   subgraph IN[Ways in]
     P["Proxy<br/>prefixwise serve / run"]
-    W["prefixwise.wrap<br/>(Anthropic / OpenAI SDKs)"]
+    W["prefixwise.wrap<br/>(Anthropic / OpenAI SDKs, boto3 Bedrock)"]
+    MW["asgi.py<br/>middleware in vLLM / Starlette"]
     L["LiteLLM callback"]
     I["Log import<br/>Claude Code, Codex"]
+    G["import gateway<br/>gateway_import.py"]
     X["prefixwise explain<br/>(offline)"]
   end
   subgraph edge[Edge: proxy.py, sdk.py]
@@ -67,6 +74,8 @@ flowchart LR
   end
   P --> PR
   W -->|Recorder| PR
+  MW --> PR
+  G -->|replayed on the log's clock| PR
   L -->|Recorder| PR
   I --> LED
   X --> C
@@ -87,8 +96,8 @@ flowchart LR
 ```
 
 - **The edge** is wherever the request is. **The proxy** (`proxy.py`, stdlib only) is the reference
-  edge: an OpenAI- and Anthropic-compatible HTTP server that forwards to the real provider (or a
-  vLLM / SGLang server) and sees the exact bytes sent and received. **`prefixwise.wrap` and the
+  edge: an OpenAI- and Anthropic-compatible HTTP server (with Gemini's, Google Cloud's and Azure's own
+  paths when the upstream is theirs) that forwards to the real provider (or a vLLM / SGLang server) and sees the exact bytes sent and received. **`prefixwise.wrap` and the
   LiteLLM callback** do not forward anything: the call already happened. They hand the request and
   response to `sdk.Recorder`, which runs the proxy's own `prepare` / `finalize` in mock mode with no
   fixes, so they build the same record. An edge asks the provider for its own miss reason
@@ -116,6 +125,9 @@ flowchart LR
   proxy cannot reach. Logs have usage but no prompts, so it names only what the log shows
   changed (model, compaction, upgrade, a changed system prompt, effort, expiry) and leaves the
   rest `unknown`. It writes the same ledger rows, to its own ledger file.
+- **Gateway log import** (`gateway_import.py`) is different: a gateway's log has the request bodies, so
+  its lines are replayed through the proxy's own `prepare` / `finalize` on the log's clock and get the
+  verdicts the live proxy would have given, in a ledger file of their own.
 - **Sinks** (`sinks.py`) get a copy of every committed row (JSONL, ClickHouse), never on the ledger's
   write path.
 - **`prefixwise explain`** (`explain.py`) runs the fingerprinting and classifier on saved
@@ -147,10 +159,10 @@ sequenceDiagram
      beside Prefixwise's;
    - with `--engine` and `--kv-events`, it adds `session_id` and `vllm_xargs` so the engine
      tags its KV events with the session;
-   - with an opt-in fix (`--fix canonical_tools`), it rewrites the request in a way that cannot
-     change its meaning.
+   - with an opt-in fix (`--fix canonical_tools`, `auto_breakpoints` or `cache_key`; `--optimize` for
+     the proven ones), it sorts the tools and their schema keys, adds cache markers, or adds a `prompt_cache_key`.
 
-   Every added field is tracked (`ctx["injected"]`) and is the only change made. `prepare` also
+   Every added field is tracked (`ctx["injected"]`); those fields and an opt-in fix are the only changes it makes. `prepare` also
    computes the request's facts for sub-reasons and registers it as in flight for its prefix.
 2. **Forward.** If the upstream answers 400/422 naming a field Prefixwise added, the request is
    sent again exactly as the client sent it; after a second rejection that field is no longer
@@ -159,7 +171,7 @@ sequenceDiagram
 3. **`finalize`** runs when the response is complete (under one lock, so each turn is compared
    with the turn recorded just before it):
    - **fingerprint** the request as the provider received it into blocks in prefix order,
-     three hashes each (`raw`, `canonical`, `masked`);
+     four hashes each (`raw`, `canonical`, `masked`, `unspaced`);
    - take the **engine verdict** from the KV events, if any;
    - build a **snapshot** and **classify** it against the previous snapshot of the same lane
      (session, model);
@@ -183,24 +195,28 @@ sequenceDiagram
 | `sinks.py` | ledger sinks: a copy of every committed row to a JSONL file or ClickHouse (`INSERT ... FORMAT JSONEachRow` on the bounded sender), never on the ledger's critical path |
 | `collector.py` | the control plane: per-conversation state (lanes, bounded by `PREFIXWISE_MAX_SESSIONS`, default 10,000), classification, sub-reasons, pricing, the ledger write; `ingest(record)` and `ingest_failure(record)` take records in (serialized by one lock); `chain_parent` and `stitched_opening` answer the edge's two request-time questions |
 | `threads.py` | Anthropic message threads: each thread's conversation by response id, held in memory on the edge as compact JSON (an hour after its last use at most, LRU: `PREFIXWISE_THREAD_SECONDS`, `PREFIXWISE_THREADS`, `PREFIXWISE_THREAD_BYTES`), so a continue request is judged as the conversation it stands for; reads a server-side fallback's `fallback_message` entry |
-| `fingerprint.py` | splits a request into blocks in the provider's prefix order; `raw` (exact bytes), `canonical` (sorted keys, NFC, fixed separators) and `masked` (dates, ids, numbers masked) hashes; HMAC for all of them when a key is set |
+| `fingerprint.py` | splits a request into blocks in the provider's prefix order; `raw` (the content as sent), `canonical` (sorted keys, NFC, fixed separators), `masked` (dates, ids, numbers masked) and `unspaced` (whitespace inside strings removed) hashes; HMAC for all of them when a key is set |
 | `classifier.py` | `RequestSnapshot` → one `MissCause`, `legit` (waste or expected), evidence text, secondary causes |
-| `details.py` | sub-reasons (`ttl_shortened`, `lookback_exceeded`, `markers_ignored`, `sent_before_cache_written`, `shared_prefix_not_reused`, `thinking_stripped`, `cache_key_changed`, `host_restored`), each with strict preconditions |
+| `details.py` | sub-reasons (`ttl_shortened`, `lookback_exceeded`, `markers_ignored`, `sent_before_cache_written`, `shared_prefix_not_reused`, `thinking_stripped`, `cache_key_changed`, `host_restored`, `output_rerendered`, `session_header_dropped`, `volatile_prefix_at_start`), each with strict preconditions (`whitespace_only` comes from `classifier.py`) |
 | `diagnostics.py` | maps Anthropic's 6 and OpenAI's 9 native miss reasons onto the taxonomy; scores agreement (provider "no verdict" answers are not scored) |
 | `engines.py` | the engine join: `EngineEvents` (one vLLM cache), `SGLangEvents` (SGLang), `EngineFleet` (several caches: vLLM ranks or replicas, SGLang ranks) |
-| `fixes.py` | opt-in, meaning-preserving rewrites (`canonical_tools`) and the fix advice per cause |
+| `fixes.py` | the opt-in fixes (`canonical_tools`, `auto_breakpoints`, `cache_key`), their evidence, and the fix advice per cause |
+| `lifetime.py` | observed cache lifetimes, learned per provider and model where none is stated |
 | `pricing.py` + `prices.json` | dated price table (provider pages, with source and date); unknown rate means no dollar figure, never an invented one |
-| `ledger.py` | SQLite (schema 6): `entries` (one row per request) and `tasks` (outcomes); migrates in place |
+| `ledger.py` | SQLite (schema 10): `entries` (one row per request) and `tasks` (outcomes); migrates in place |
 | `metrics.py` | every metric defined once; the CLI, API and export all call `query` |
 | `findings.py` | the plain-English report: what the cache did, what the waste cost, the fix for each cause |
-| `api.py` | `/api/v1`: summary, breakdowns, request rows, fixes, prices, explain |
+| `api.py` | `/api/v1`: summary, breakdowns, time series, request rows, session turns, findings, fixes, prices, the metric catalog, explain, tasks, ingest |
 | `prom.py`, `otel.py` | Prometheus exposition with bounded labels; OpenTelemetry GenAI spans with `prefixwise.cache.*` |
-| `sdk.py` | `Recorder`, `wrap`, `session` |
+| `sdk.py` | `Recorder`, `wrap`, `session` (also the package's exports, with `asgi.py`'s middleware, in `__init__.py`) |
+| `bedrock.py`, `converse.py` | Claude on Amazon Bedrock from boto3 (`converse`, `invoke_model`); Bedrock's Converse format read as Anthropic's |
+| `gemini.py` | Gemini's `generateContent`: blocks, parameters, usage |
 | `asgi.py` | `PrefixwiseMiddleware`: the edge as ASGI middleware inside vLLM (`--middleware`) or any Starlette app |
 | `litellm_callback.py` | `PrefixwiseCallback`: classifies the body LiteLLM actually sent |
-| `importers.py` | Claude Code and Codex log import |
+| `importers.py`, `gateway_import.py` | Claude Code and Codex log import; a gateway's request log replayed through the pipeline |
 | `check.py`, `pytest_plugin.py` | `prefixwise check`: the CI gate (findings, allow-list, baseline, projection); the plugin that names each test as a scenario |
-| `cli.py` | `serve`, `collect`, `run`, `check`, `report`, `import`, `explain`, `export`, `task`, `fixes`, `prices`, `prune`, `request` |
+| `demo.py` | `prefixwise demo`: a scripted agent against the built-in mock |
+| `cli.py` (`__main__.py` runs it) | `demo`, `serve`, `collect`, `run`, `check`, `report`, `import`, `explain`, `export`, `task`, `fixes`, `prices`, `prune`, `request` |
 
 ## How a cause is decided
 
@@ -336,7 +352,8 @@ design and limits: [ENGINES.md](ENGINES.md).
   its bound, or change a request. Errors are reported once and the call goes through.
 - **The client's request is the client's.** Prefixwise adds only tracked diagnostic fields and
   removes them if an upstream refuses them; rewrites happen only with an explicit opt-in fix.
-  It never changes routing (it sends no session-affinity header).
+  It sends no session-affinity header. (The opt-in `cache_key` fix sends OpenAI a `prompt_cache_key`, which
+  OpenAI also routes by.)
 - **No prompt text.** Hashes (HMAC when a key is set), counts and Prefixwise's own words. One
   exception, in memory on the edge only: an Anthropic message thread's conversation (system prompt,
   tools, messages, replies; not `mcp_servers` or `container`), held as compact JSON so a continue
@@ -346,7 +363,7 @@ design and limits: [ENGINES.md](ENGINES.md).
   a log.
 - **Bounded memory.** Per-session state, block indexes and in-flight checks all have caps.
 - **Stdlib core.** The proxy, classifier and ledger need only Python 3.10+. Extras are opt-in:
-  `[engines]` (pyzmq, msgspec), `[otel]` (OpenTelemetry SDK and OTLP exporter); the SDK
+  `[engines]` (pyzmq, msgspec), `[otel]` (OpenTelemetry SDK and OTLP exporter), `[log]` (redis); the SDK
   wrappers and the LiteLLM callback use whatever SDK the application already has.
 
 ## Extending it
@@ -366,7 +383,7 @@ design and limits: [ENGINES.md](ENGINES.md).
 
 ## How it is checked
 
-- **Tests** (`tests/`, about 315): every cause and sub-reason, every no-claim case found in
+- **Tests** (`tests/`, about 4,200): every cause and sub-reason, every no-claim case found in
   review, the real OpenAI, Anthropic and LiteLLM clients against the mock server, KV events
   over real ZMQ sockets with each engine's own wire structs, OpenTelemetry against an in-memory
   exporter and an end-to-end OTLP collector. CI runs them on Python 3.10 to 3.13, plus a Docker

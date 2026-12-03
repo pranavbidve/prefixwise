@@ -1,6 +1,6 @@
 # Data first: what Prefixwise records, how metrics are defined, how they get out
 
-Design note, 2026-11-07.
+Design note, 2026-11-07, with the schema kept current (10).
 
 ## Principles
 
@@ -34,7 +34,7 @@ Design note, 2026-11-07.
 7. **Never prompt text.** Rows hold counts, causes, hashes and the caller's own labels.
    Exports never include block hashes.
 
-## Facts per request (schema 3)
+## Facts per request (schema 10; a field says the schema it came with when later than 3)
 
 Already recorded: session, agent, task, provider, model, cause, legit, prompt/cached/
 completion tokens, avoidable tokens and cost, cost and price date, native reason, fixes
@@ -59,12 +59,12 @@ Added (observed today, previously dropped):
 | `priced_model` (schema 10) | the id an Azure row was priced by, `azure/<zone>/<model>`: the model the response named, or the one declared behind the deployment, in the zone it was declared in. Its `model` is the deployment as sent, so the report's "priced at a related model's rate" note reads this. Empty on every other row, and on older rows; a sink row carries the key only when it has a value |
 | `lifetime_evidence` (schema 8) | on a provider that states no cache lifetime: 1 when this turn's unchanged prefix was still read after its idle gap, 0 when it came back short (under half, and not explained by a changed cache key); empty otherwise. What the observed cache lifetime per model is learned from (`prefixwise report`) |
 | `cost_cache_read`, `cost_input`, `cost_cache_write`, `cost_output` (schema 7) | the request's cost split by what it paid for: tokens read from the cache, new uncached input, cache writes, output. They sum to `cost`; empty when unpriced, and on rows written before schema 7. The report's "Where the bill went" line, and the share that re-reads context already cached (a floor a better hit rate does not lower) |
-| `detail` (schema 4) | the why behind the cause, where the evidence allows: `ttl_shortened`, `lookback_exceeded`, `markers_ignored`, `sent_before_cache_written`, `shared_prefix_not_reused`, `thinking_stripped`, `cache_key_changed`, `host_restored`, `output_rerendered`, `session_header_dropped` (`prefixwise.details`), and `whitespace_only` (`prefixwise.classifier`, from the blocks alone); a dimension and filter in `/api/v1` |
+| `detail` (schema 4) | the why behind the cause, where the evidence allows: `ttl_shortened`, `lookback_exceeded`, `markers_ignored`, `sent_before_cache_written`, `shared_prefix_not_reused`, `thinking_stripped`, `cache_key_changed`, `host_restored`, `output_rerendered`, `session_header_dropped`, `volatile_prefix_at_start` (`prefixwise.details`), and `whitespace_only` (`prefixwise.classifier`, from the blocks alone); a dimension and filter in `/api/v1` |
 
 ## Metrics (v1 catalog)
 
-Defined once in `prefixwise.metrics`, groupable by cause, session, agent, model, provider,
-task, day/hour:
+Defined once in `prefixwise.metrics`, groupable by cause, detail, session, agent, model, provider,
+task, api, status, error, divergence, day/hour:
 
 - requests, failed requests, error rate
 - prompt, cached, uncached, cache-write, completion tokens
@@ -82,22 +82,15 @@ task, day/hour:
 ## Interfaces
 
 - **Python:** `prefixwise.metrics.query(ledger, metrics, by=..., where=..., bucket=...)`.
-- **HTTP (`/api/v1`, same token auth as the proxy):** `summary`, `breakdown?by=`,
-  `timeseries?bucket=`, `requests` (filter + paginate), `requests/{id}`, `fixes`, `prices`,
-  `metrics` (the catalog), `POST explain`, `POST tasks`. Existing paths keep working.
+- **HTTP (`/api/v1`, same token auth as the proxy), the main endpoints:** `summary`, `breakdown?by=`,
+  `timeseries?bucket=`, `requests` (filter + paginate), `requests/{id}`, `sessions/{id}/turns`,
+  `findings`, `fixes`, `prices`, `metrics` (the catalog), `POST explain`, `POST tasks`, `POST ingest`
+  (all of them: [API.md](API.md)). Existing paths keep working.
 - **CLI:** `report`, `fixes`, `prices`, `request` become renderers of the same calls;
   `prefixwise export --format jsonl|csv` for raw rows.
-- **Prometheus / OpenTelemetry:** second step. Findings (checked 2026-11-07 against the
-  spec repositories): every GenAI convention is still *Development* (experimental), and they
-  moved to `open-telemetry/semantic-conventions-genai`, which has no release yet. The last
-  released set (core semconv v1.41.1) defines spans named `{gen_ai.operation.name}
-  {gen_ai.request.model}` with `gen_ai.provider.name` (not the deprecated `gen_ai.system`),
-  `gen_ai.conversation.id`, and usage `gen_ai.usage.input_tokens` (which **includes** cached
-  tokens), `gen_ai.usage.cache_read.input_tokens`, `gen_ai.usage.cache_creation.input_tokens`
-  (renamed `cache_write` on the unreleased main), and the histogram `gen_ai.client.token.usage`.
-  There is no convention for cost or for a cache-miss cause: those are Prefixwise's own
-  (`prefixwise.*`). Plan: emit the released v1.41.1 names; map to Prometheus by the OTel
-  compatibility rules (dots to underscores, unit suffixes, `_total` on counters).
+- **Prometheus / OpenTelemetry:** built; what each emits is in [prometheus.md](prometheus.md) and
+  [opentelemetry.md](opentelemetry.md). There is no convention for cost or for a cache-miss cause:
+  those are Prefixwise's own (`prefixwise.*`).
 
 ## What this is not
 

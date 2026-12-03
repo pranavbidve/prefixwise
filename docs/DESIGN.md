@@ -1,6 +1,6 @@
 # Design notes (original research)
 
-Written before and during the first experiments (November 2026) and kept as a record. Some plans here were later built differently; the current designs are in [DATA.md](DATA.md), [API.md](API.md) and [ENGINES.md](ENGINES.md). Results: the Results table in the [README](../README.md).
+Written before and during the first experiments (November 2026) and kept as a record. **Not a description of the current code:** some plans here were built differently and some were not built (the LangGraph, Agents SDK, PreCompact and CrewAI hooks, the TTL-selection and volatile-fields toggles, the hosted roll-up, the join on request id). For what exists today read [ARCHITECTURE.md](ARCHITECTURE.md), [ALGORITHM.md](ALGORITHM.md), [DATA.md](DATA.md), [API.md](API.md) and [ENGINES.md](ENGINES.md). Results: the Results table in the [README](../README.md).
 
 ## What is missing elsewhere
 
@@ -14,7 +14,7 @@ Every provider and engine reports how many tokens missed. None, on its own, name
 
 ## Architecture (v2, verified Nov 6, 2026)
 
-Design confidence 85/100, proven 79/100. The rise from v1 (79/100) is earned by the verified v2 corrections; 90 and 99 need the E1-E5 experiments below, with running code against real traffic. Full survey and verification: `../repo-survey-and-architecture.md` and `../v2-verification-check.md`.
+Design confidence 85/100, proven 79/100. The rise from v1 (79/100) is earned by the verified v2 corrections; 90 and 99 need the E1-E5 experiments below, with running code against real traffic. (The survey and verification notes it rests on are not in this repository.)
 
 ### 1. Capture: proxy first, hooks second
 
@@ -24,7 +24,7 @@ The proxy also auto-chains native diagnostics: Anthropic `diagnostics.previous_m
 
 ### 2. Fingerprinting: raw, canonical, and masked hashes
 
-Three hashes per block, in prefix order. Order is per provider, not universal: Anthropic is tools, system, messages; OpenAI injects tools before developer instructions.
+Three hashes per block (a fourth, `unspaced`, was added after 0.13.0: [ALGORITHM.md](ALGORITHM.md), 1), in prefix order. Order is per provider, not universal: Anthropic is tools, system, messages; OpenAI injects tools before developer instructions.
 
 - `raw`: exact bytes as sent. TOOL_RESERIALIZE is defined as canonical-equal, raw-different, so without raw it cannot be seen.
 - `canonical`: sorted keys, fixed separators, NFC unicode.

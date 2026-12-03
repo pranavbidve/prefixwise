@@ -38,12 +38,18 @@ queries below sum across them.
 | `prefixwise_upstream_latency_seconds` | histogram | provider | Upstream time (streams: to the last byte) |
 | `prefixwise_overhead_seconds` | histogram | | Time Prefixwise itself adds |
 | `prefixwise_kv_events_connected`, `prefixwise_kv_events_*_total` | gauge, counters | | With `--kv-events`: the engine's event stream, lost messages, decode errors, restarts, overflows |
+| `prefixwise_records_queued_total`, `_sent_total`, `_dropped_total`, `_rejected_total`, `prefixwise_records_pending` | gauges | | On an edge (`--collector`): records on their way to the collector |
+| `prefixwise_ingest_records_total`, `_failures_total`, `_duplicates_total`, `_rejected_total`, `_concurrent_total` | gauges | | Where the ledger is: records classified, failure rows, retried duplicates, malformed records, turns sent before the compared turn ended |
+| `prefixwise_log_records_consumed_total`, `_acked_total`, `_claimed_total`, `_replayed_total`, `prefixwise_log_errors_total`, `prefixwise_log_replaying`, `prefixwise_log_conflicts` | gauges | | With `collect --log`: the record log's consumer |
 | `prefixwise_info` | gauge | version, engine | Always 1 |
+
+The `prefixwise_records_*`, `prefixwise_ingest_*` and `prefixwise_log_*` series are gauges, whatever their names
+end in: read them as totals since the process started, or use `delta()` or `deriv()`, not `rate()`.
 
 Counters cover the process's lifetime; Prometheus keeps the history and `rate()` handles
 restarts. Labels are bounded on purpose: session, agent and task ids would create a series per
 conversation, so they stay in the ledger and `/api/v1` ([API.md](API.md)). The causes are the
-19 in the README's "What it tells you".
+19 in the guide's [What it tells you](GUIDE.md#what-it-tells-you).
 
 ## Queries
 

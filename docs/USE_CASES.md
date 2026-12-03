@@ -110,7 +110,7 @@ vllm serve Qwen/Qwen3-8B --enable-prefix-caching --enable-prompt-tokens-details
 prefixwise serve --upstream http://127.0.0.1:8000
 ```
 
-The proxy forwards `X-Request-Id` and `X-Session-ID` (and `session_id` in the body for vLLM), so requests can be joined with vLLM's KV-cache events. In the report:
+The proxy sends an `X-Request-Id` (and, on Chat Completions requests to vLLM, `session_id` in the body), and forwards the client's `x-session-id` unchanged, so requests can be joined with vLLM's KV-cache events. In the report:
 
 - Mostly `none` means prefix caching works.
 - `routing_miss` with identical prompts across several replicas means your router has no session affinity (or it routes on a header your client does not send; Prefixwise forwards the client's `x-session-id` unchanged): the same session lands on a replica that has never seen its prefix.
@@ -134,10 +134,10 @@ ChatOpenAI(base_url="http://127.0.0.1:8080/v1", default_headers={"X-Prefixwise-S
 Anthropic(base_url="http://127.0.0.1:8080", default_headers={"X-Prefixwise-Session-Id": run_id})
 ```
 
-Without a session header, Anthropic traffic is grouped by `metadata.user_id` if the client sends one. Otherwise everything is one session, and parallel conversations will look like edits of each other. Set `X-Prefixwise-Session-Id` whenever you can.
+Without it, Prefixwise uses what the client sends: a `session_id` body field, Claude Code's or Codex's own session id, an `x-session-id` header, or an end-user id (Anthropic `metadata.user_id`, OpenAI `user`). Otherwise everything is one session, and parallel conversations will look like edits of each other. Set `X-Prefixwise-Session-Id` whenever you can.
 
 ---
 
 ### What Prefixwise stores
 
-Hashes of each prompt block (raw, canonical, and with volatile values masked), token counts, the cause, and your session, task and agent labels. Never prompt text. Set `PREFIXWISE_HMAC_KEY` so the hashes are keyed and a short block cannot be recovered by guessing common strings.
+Hashes of each prompt block (raw, canonical, and with volatile values masked), token counts, the cause, and your session, task and agent labels. Never prompt text (an Anthropic message thread's conversation is held in memory, for an hour after its last use by default (`PREFIXWISE_THREAD_SECONDS`): [SECURITY.md](../SECURITY.md)). Set `PREFIXWISE_HMAC_KEY` so the hashes are keyed and a short block cannot be recovered by guessing common strings.
