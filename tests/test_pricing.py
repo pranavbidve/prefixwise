@@ -13,7 +13,7 @@ T = PriceTable.load()
 
 
 def test_builtin_table_is_dated_and_sourced():
-    assert T.as_of == "2026-11-30"
+    assert T.as_of == "2026-12-03"
     official = {"anthropic": "platform.claude.com", "openai": "developers.openai.com", "gemini": "ai.google.dev"}
     for name, r in T.models.items():
         assert official[r["provider"]] in r["source"], name  # official pages only
@@ -89,7 +89,7 @@ def test_proxy_records_cost_and_report_shows_dollars(tmp_path, capsys):
             "system": [{"type": "text", "text": "x", "cache_control": {"type": "ephemeral"}}]}
     proxy.handle("anthropic", dict(body))
     _, entry = proxy.handle("anthropic", dict(body))
-    assert entry.cost is not None and entry.cost > 0 and entry.price_as_of == "2026-11-30"
+    assert entry.cost is not None and entry.cost > 0 and entry.price_as_of == T.as_of
     proxy.handle("openai", {"model": "gpt-5.6", "session_id": "o", "messages": []})  # unpriced
     main(["report", "--ledger", path])
     out = capsys.readouterr().out
@@ -116,8 +116,19 @@ def test_openai_prices_from_official_page():
 def test_promotional_price_expires():
     from datetime import date
 
-    assert T.rates_for("gpt-5.6-sol", today=date(2026, 11, 30)) is not None
-    assert T.rates_for("gpt-5.6-sol", today=date(2026, 12, 1)) is None  # unknown after the promotion
+    # gemini-2.5-pro's row ends on 2026-11-30 (valid_until): unknown from the next day
+    assert T.rates_for("gemini-2.5-pro", today=date(2026, 11, 30)) is not None
+    assert T.rates_for("gemini-2.5-pro", today=date(2026, 12, 1)) is None
+
+
+def test_gpt_5_6_sol_is_back_at_its_launch_price():
+    """The promotion ended on 2026-11-30: from 2026-12-01 the row is the launch price, with no end date."""
+    from datetime import date
+
+    row = T.models["gpt-5.6-sol"]
+    assert "valid_until" not in row
+    assert (row["input"], row["output"], row["cache_read"]) == (5.0, 30.0, 0.5)
+    assert T.rates_for("gpt-5.6-sol", today=date(2026, 12, 3)) is row
 
 
 def test_matching_does_not_borrow_another_models_price():
@@ -404,7 +415,7 @@ OPENAI_STANDARD = {
     "gpt-6.1-terra": (1.0, 5.0, 0.05, 1.25, 2.5, 2.0, 7.5, 0.1, 2.5, 5.0),
     "gpt-6-luna": (0.1, 0.5, 0.01, 0.125, 0.25, 0.2, 0.75, 0.02, 0.25, 0.5),
     "gpt-6-sol": (2.0, 10.0, 0.2, 2.5, 5.0, 4.0, 15.0, 0.4, 5.0, 10.0),
-    "gpt-5.6-sol": (4.0, 20.0, 0.4, 5.0, 10.0, 8.0, 30.0, 0.8, 10.0, 20.0),
+    "gpt-5.6-sol": (5.0, 30.0, 0.5, 6.25, 12.5, 10.0, 45.0, 1.0, 12.5, 25.0),
     "gpt-5.6-terra": (2.0, 12.0, 0.2, 2.5, 5.0, 4.0, 18.0, 0.4, 5.0, 10.0),
     "gpt-5.6-luna": (0.2, 1.2, 0.02, 0.25, 0.5, 0.4, 1.8, 0.04, 0.5, 1.0),
 }

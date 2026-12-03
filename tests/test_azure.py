@@ -1302,7 +1302,7 @@ def test_exact_dated_and_cloud_ids_are_accepted_as_their_row(model, row):
 
 
 class _After(__import__("datetime").date):
-    """2026-12-01: GPT-5.6 Sol's promotional price (valid until 2026-11-30) has ended."""
+    """2026-12-01: the day after a promotional price that ended on 2026-11-30."""
 
     @classmethod
     def today(cls):
@@ -1312,19 +1312,22 @@ class _After(__import__("datetime").date):
 def test_an_answer_whose_row_has_no_rate_today_stays_unpriced(monkeypatch):
     """The declared model stands in only for an answer the table has no row for, not one whose price ended."""
     import prefixwise.pricing as pricing
+    # GPT-5.6 Sol as it was until 2026-11-30, with its promotion's end date (the built-in row has none now)
+    P = PriceTable(models={**T.models, "gpt-5.6-sol": {**T.models["gpt-5.6-sol"], "valid_until": "2026-11-30"}},
+                   as_of=T.as_of, sources=T.sources)
     monkeypatch.setattr(pricing, "date", _After)
-    assert T.rates_for("gpt-5.6-sol") is None and T.rates_for("gpt-5.6-terra") is not None
-    assert parse_azure_deployments("d=gpt-5.6-terra@us", prices=T) == {"d": ("us", "gpt-5.6-terra")}
-    priced = priced_as("d", "gpt-5.6-sol", azure_zone_of="us", azure_model="gpt-5.6-terra", prices=T,
+    assert P.rates_for("gpt-5.6-sol") is None and P.rates_for("gpt-5.6-terra") is not None
+    assert parse_azure_deployments("d=gpt-5.6-terra@us", prices=P) == {"d": ("us", "gpt-5.6-terra")}
+    priced = priced_as("d", "gpt-5.6-sol", azure_zone_of="us", azure_model="gpt-5.6-terra", prices=P,
                        provider="openai")
-    assert priced == "azure/us/gpt-5.6-sol" and T.request_cost(priced, "openai", CHAT_USAGE) is None
-    c = Collector(Ledger(":memory:"), T)
+    assert priced == "azure/us/gpt-5.6-sol" and P.request_cost(priced, "openai", CHAT_USAGE) is None
+    c = Collector(Ledger(":memory:"), P)
     rec = TurnRecord(provider="openai", api="chat", model="d", session_id="s", agent_id="a", request_id="r1",
                      usage=CHAT_USAGE, response_model="gpt-5.6-sol", azure_zone="us", azure_model="gpt-5.6-terra")
     assert c.ingest(rec)[1].cost is None
     # an answer the table has no row for at all is priced as the declared model, as before
     rec.request_id, rec.response_model = "r2", "my-deployment-name"
-    assert c.ingest(rec)[1].cost == pytest.approx(T.request_cost("azure/us/gpt-5.6-terra", "openai", CHAT_USAGE))
+    assert c.ingest(rec)[1].cost == pytest.approx(P.request_cost("azure/us/gpt-5.6-terra", "openai", CHAT_USAGE))
 
 
 def test_the_warned_deployments_are_capped(monkeypatch, capsys):
