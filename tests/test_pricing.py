@@ -494,3 +494,13 @@ def test_openrouter_dotted_claude_id_is_its_dashed_row(dotted, row):
 def test_other_dotted_ids_are_not_read_as_claude_rows(model):
     """Only the anthropic/ prefix with a version the table has: no family approximation either."""
     assert T.resolve(model)[0] is None and T.row_of(model)[0] is None
+
+
+def test_an_azure_claude_answer_named_the_openrouter_way_keeps_its_zone_premium():
+    """A Foundry deployment declared as claude-haiku-5-5@us whose response names anthropic/claude-haiku-5.5:
+    priced as that row, with the US Data Zone premium (review of #267)."""
+    from prefixwise.pricing import priced_as
+    priced = priced_as("d", "anthropic/claude-haiku-5.5", azure_zone_of="us", azure_model="claude-haiku-5-5",
+                       prices=T, provider="anthropic")
+    assert T.rates_for(priced) == T.rates_for("azure/us/claude-haiku-5-5")
+    assert T.rates_for(priced)["input"] == pytest.approx(T.models["claude-haiku-5-5"]["input"] * 1.1)

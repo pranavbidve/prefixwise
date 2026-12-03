@@ -169,7 +169,8 @@ def _single_write_rate(r: dict):
 
 
 # OpenRouter's id for a Claude model: its vendor prefix and a dotted version (anthropic/claude-haiku-5.5).
-_OPENROUTER_CLAUDE = re.compile(r"anthropic/(?P<name>claude-[a-z]+-\d+)\.(?P<minor>\d+)")
+# (Behind an Azure price id too, azure/<zone>/..., when a Foundry Claude response names it that way.)
+_OPENROUTER_CLAUDE = re.compile(r"(?:azure/(?:global|us|eu|apac)/)?anthropic/(?P<name>claude-[a-z]+-\d+)\.(?P<minor>\d+)")
 
 
 def _prices_provider(rates: dict, provider: str | None) -> bool:
@@ -908,7 +909,7 @@ def priced_as(asked: str | None, answered: str | None, location: str | None = No
     return f"{prefix}anthropic.{answered}"
 
 
-_CLAUDE_VERSION = re.compile(r"claude-(opus|sonnet|haiku|fable|mythos)-(\d+)(?:-(\d{1,3}))?(?![\d])")
+_CLAUDE_VERSION = re.compile(r"claude-(opus|sonnet|haiku|fable|mythos)-(\d+)(?:[-.](\d{1,3}))?(?![\d])")  # (. : OpenRouter)
 
 
 def _older_than_row(model: str, key: str | None) -> bool:
