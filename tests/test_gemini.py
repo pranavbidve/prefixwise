@@ -857,10 +857,10 @@ def _unpriced(models, at):
 
 
 def test_a_row_with_no_priced_since_gets_the_neutral_line():
-    # gpt-5.6-sol's row has no priced_since (it ends on 2026-11-30, a promotion): the ledger cannot tell
-    # whether its unpriced rows predate it, so the line is neutral, however old the rows are.
+    # gpt-5.6-sol's row has no priced_since: the ledger cannot tell whether its unpriced rows predate it,
+    # so the line is neutral, however old the rows are.
     from prefixwise.findings import findings, render
-    assert "priced_since" not in T.models["gpt-5.6-sol"] and T.models["gpt-5.6-sol"]["valid_until"] == "2026-11-30"
+    assert "priced_since" not in T.models["gpt-5.6-sol"]
     f = findings(_unpriced(["gpt-5.6-sol"], [NOV_01]), prices=T)
     assert f["unpriced_listed"] == ["gpt-5.6-sol"] and f["unpriced_before_row"] == []
     text = render(f)
