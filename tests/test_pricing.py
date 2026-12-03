@@ -116,9 +116,9 @@ def test_openai_prices_from_official_page():
 def test_promotional_price_expires():
     from datetime import date
 
-    # gemini-2.5-pro's row ends on 2026-11-30 (valid_until): unknown from the next day
-    assert T.rates_for("gemini-2.5-pro", today=date(2026, 11, 30)) is not None
-    assert T.rates_for("gemini-2.5-pro", today=date(2026, 12, 1)) is None
+    # gemini-3.8-flash's introductory price ends on 2026-12-31 (valid_until): unknown from the next day
+    assert T.rates_for("gemini-3.8-flash", today=date(2026, 12, 31)) is not None
+    assert T.rates_for("gemini-3.8-flash", today=date(2027, 1, 1)) is None
 
 
 def test_gpt_5_6_sol_is_back_at_its_launch_price():

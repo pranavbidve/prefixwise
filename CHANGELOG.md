@@ -3,7 +3,7 @@
 ## Unreleased
 
 - **GPT-5.6 Sol is priced again, at its launch price** ($5.00 input, $0.50 cache read, $6.25 30-minute and $12.50 12-hour cache writes, $30.00 output; above 272K prompt tokens $10.00, $1.00, $12.50, $25.00 and $45.00). Its promotional row ended on November 30, 2026, so from December 1 every Sol request was unpriced. The table has no start date, so a request made before December 1 is priced at this rate, 25% to 50% over what was billed. On Azure, whose retail price list still shows the promotional price (read 2026-12-03), a Sol request is priced at this rate too. Rows already in a ledger keep the cost they were stored with.
-- **Price table notes:** Claude Sonnet 4.5 retired on the Claude API on November 30, 2026, and is still priced for Amazon Bedrock and Google Cloud, which still serve it; Gemini 4 Argon is deprecated on the Gemini API and its requests go to Gemini 4 Carbon, at the same rates, from December 15. No other rate changed (each row checked against the providers' pages on 2026-12-03). The table is dated 2026-12-03.
+- **Price table notes:** Claude Sonnet 4.5 retired on the Claude API on November 30, 2026, and stays priced for Amazon Bedrock, which still bills it (and Google's regional endpoints, which Google's pricing page still lists); Gemini 4 Argon is deprecated on the Gemini API and its requests go to Gemini 4 Carbon, at the same rates, from December 15. No other rate changed (each row checked against the providers' pages on 2026-12-03). The table is dated 2026-12-03.
 
 ## 0.13.1: 2026-12-03
 
