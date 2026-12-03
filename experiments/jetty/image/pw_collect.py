@@ -11,7 +11,7 @@ Used three ways in the Jetty benchmark (experiments/jetty/README.md):
                Jetty keeps check output (code_checks.json), not files written then, so it
                prints one PREFIXWISE_SUMMARY line instead
 
-Steps: find Prefixwise 0.13.0 (on PATH, else uvx, else pip into a private folder; it has
+Steps: find Prefixwise 0.13.1 (on PATH, else uvx, else pip into a private folder; it has
 no dependencies), find the agent's logs, import them into a fresh ledger, then write
 `prefixwise report --json` and `prefixwise report --share`. With --proxy-ledger, the same two
 reports on the proxy's ledger. The logs it looks for:
@@ -31,7 +31,7 @@ ledger is an error). Claude Code or Codex with no logs found stays an error, wha
 (so the Jetty check finds the one the wrapper wrote).
 
 Model ids through an OpenRouter-compatible gateway are written with a dot
-(`anthropic/claude-haiku-5.5`), which Prefixwise 0.13.0's price table does not match (it has
+(`anthropic/claude-haiku-5.5`), which Prefixwise 0.13.1's price table does not match (it has
 `claude-haiku-5-5`). So the import runs with PREFIXWISE_PRICES pointing at a file of aliases: each
 dotted id gets its dashed row's rates, unchanged, and every OpenAI and Anthropic row is also listed
 under OpenRouter's vendor-prefixed id (`openai/gpt-5.6-luna`, `anthropic/claude-haiku-5.5`).
@@ -56,9 +56,9 @@ import tempfile
 import time
 from pathlib import Path
 
-VERSION = "0.13.0"
+VERSION = "0.13.1"
 SUMMARY_TAG = "PREFIXWISE_SUMMARY"
-# The causes the proxy's --optimize fixes address in 0.13.0 (src/prefixwise/fixes.py FIX_ADVICE)
+# The causes the proxy's --optimize fixes address in 0.13.1 (src/prefixwise/fixes.py FIX_ADVICE)
 FIX_CAUSES = ("tool_reserialize", "breakpoint_misplaced")
 _DOTTED = re.compile(r"^(claude-[a-z]+-\d+)-(\d{1,2})$")
 # The vendor prefix OpenRouter puts on a model id, by the price row's provider

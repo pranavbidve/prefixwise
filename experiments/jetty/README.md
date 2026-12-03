@@ -88,7 +88,7 @@ runbook with `agent: codex` and its model in the frontmatter (nothing else chang
 `run --task prefixwise-cache-bench-codex --arms C` uses it.
 
 **Pricing.** Codex through OpenRouter may log the model as `openai/gpt-5.6-luna`. Prefixwise
-0.13.0's table already matches that to its `gpt-5.6-luna` row (a vendor prefix is allowed), and the
+0.13.1's table already matches that to its `gpt-5.6-luna` row (a vendor prefix is allowed), and the
 price-alias file now also lists every OpenAI and Anthropic row under OpenRouter's prefixed id, so the
 match does not depend on that rule (tested: a Codex log with `openai/gpt-5.6-luna` costs what the
 same log with `gpt-5.6-luna` costs, and the cost matches GPT-5.6 Luna's list rates by hand). The
@@ -190,7 +190,7 @@ are compared on. Longer sessions, more turns and real test runs are where cache 
   one), the patch also carries those mode changes: noise, which the grading's reset and apply undo.
 - **S: Claude Code on SWE-bench's own image**, nothing added. Prefixwise reads Claude Code's logs, as in A.
 - **SO: opencode through the Prefixwise proxy**, on SWE-bench's image with Node 22, opencode 1.19.6,
-  Prefixwise 0.13.0 (in conda's base Python, not the task's env) and the `opencode` wrapper added
+  Prefixwise 0.13.1 (in conda's base Python, not the task's env) and the `opencode` wrapper added
   (`image/Dockerfile.swebench`; checked locally on the pytest task: opencode's requests went through the
   wrapper and the proxy, and the summary is the proxy's, credited to opencode). The wrapper keeps to conda's
   base Python (`PREFIXWISE_PYTHON`) and finds `prefixwise` beside itself, so a shell with the task's env
@@ -208,7 +208,7 @@ python3 -I experiments/jetty/run_benchmark.py run --workspace <ws> --plan sweben
 # 2. SO's image, per task: the "Jetty benchmark image" workflow with swebench_instance=<id>; make the
 #    package public; then S and SO on each task
 python3 -I experiments/jetty/run_benchmark.py run --workspace <ws> --plan swebench --swebench <id> \
-    --image ghcr.io/<owner>/prefixwise-jetty-swebench:<id>-0.13.0-1
+    --image ghcr.io/<owner>/prefixwise-jetty-swebench:<id>-0.13.1-1
 # 3. when the runs are done: the "Jetty benchmark image: delete" workflow deletes the package (every
 #    task's image in it), and is green only when GitHub confirms it is gone
 ```
@@ -239,7 +239,7 @@ What the docs say:
 So arm B has two routes. Neither is verified.
 
 **Route 1 (arms `A_observe` and `B`): a custom image whose `claude` is a wrapper.** `image/Dockerfile`
-follows Jetty's documented example and adds Prefixwise 0.13.0, pytest and `image/claude-wrapper.sh`,
+follows Jetty's documented example and adds Prefixwise 0.13.1, pytest and `image/claude-wrapper.sh`,
 installed as `/opt/prefixwise/bin/claude`, first on `PATH`. For a session (`-p`) the wrapper finds
 the real CLI further down `PATH`, runs it under `prefixwise run` (`agent_env` sets
 `PREFIXWISE_MODE` to `observe` or `optimize`), and after it exits runs the Prefixwise import itself.
@@ -313,7 +313,7 @@ and says so.
 
 **Does Prefixwise price traffic through an OpenRouter-compatible gateway correctly?** In part:
 
-- **Model names.** The gateway's model id is dotted (`anthropic/claude-haiku-5.5`). Prefixwise 0.13.0's
+- **Model names.** The gateway's model id is dotted (`anthropic/claude-haiku-5.5`). Prefixwise 0.13.1's
   table has `claude-haiku-5-5` and does not match the dotted form, so on its own it would leave every
   request unpriced (tested). `pw_collect.py` and the wrapper therefore run Prefixwise with a price file
   of aliases (`price-aliases.json`: each dotted id gets its dashed row, unchanged), and requests are
@@ -420,8 +420,8 @@ Jetty's advice). Either way:
 - **On a machine with Docker**, logged in to GHCR (`docker login ghcr.io`, with a token that may write
   packages):
   ```bash
-  docker build -t ghcr.io/<owner>/prefixwise-jetty:0.13.0-1 experiments/jetty/image
-  docker push ghcr.io/<owner>/prefixwise-jetty:0.13.0-1
+  docker build -t ghcr.io/<owner>/prefixwise-jetty:0.13.1-1 experiments/jetty/image
+  docker push ghcr.io/<owner>/prefixwise-jetty:0.13.1-1
   ```
 - **Or on GitHub Actions**: the manual workflow `.github/workflows/jetty-image.yml` ("Jetty benchmark
   image", Run workflow, with a tag) builds the same folder and pushes
@@ -434,7 +434,7 @@ Jetty's advice). Either way:
 **Then make the package public.** A package's first push to GHCR is private, and Jetty pulls without
 logging in ("Pullable without credentials", sandboxes): on GitHub, open the package (your profile or
 organization, Packages, `prefixwise-jetty`), Package settings, Change visibility, Public. Check it
-from a machine that is not logged in: `docker pull ghcr.io/<owner>/prefixwise-jetty:0.13.0-1`.
+from a machine that is not logged in: `docker pull ghcr.io/<owner>/prefixwise-jetty:0.13.1-1`.
 
 Give the reference to `run` with `--image` (or put it in `arms.json` in place of `REPLACE_ME`).
 Whether a free workspace may use a custom image is **to confirm**. If Jetty tells you the Claude Code
@@ -462,8 +462,8 @@ python3 -I experiments/jetty/run_benchmark.py preflight --workspace <ws>
 python3 -I experiments/jetty/run_benchmark.py run --workspace <ws> --plan free-smoke
 
 # 5. Only once the image is built and public ("The image"): 1 x A_observe, then 4 + 4.
-python3 -I experiments/jetty/run_benchmark.py run --workspace <ws> --plan observe-smoke --image ghcr.io/<owner>/prefixwise-jetty:0.13.0-1
-python3 -I experiments/jetty/run_benchmark.py run --workspace <ws> --plan free --image ghcr.io/<owner>/prefixwise-jetty:0.13.0-1
+python3 -I experiments/jetty/run_benchmark.py run --workspace <ws> --plan observe-smoke --image ghcr.io/<owner>/prefixwise-jetty:0.13.1-1
+python3 -I experiments/jetty/run_benchmark.py run --workspace <ws> --plan free --image ghcr.io/<owner>/prefixwise-jetty:0.13.1-1
 
 # 6. The table, for each results folder.
 python3 -I experiments/jetty/analyze.py experiments/jetty/runs/<date> --write
