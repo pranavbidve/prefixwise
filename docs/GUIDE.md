@@ -636,7 +636,7 @@ The flowcharts are drawn by code: when the request flow or the classifier's orde
 
 ```bash
 pip install -e ".[dev]"
-python -m pytest tests -q                              # about 3,700 tests, 7 min
+python -m pytest tests -q                              # about 4,300 tests, 8 min
 python experiments/e1_open/e1_open.py --mock           # harness smoke test
 ```
 
