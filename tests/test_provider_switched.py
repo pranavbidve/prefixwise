@@ -82,3 +82,17 @@ def test_a_switched_turn_teaches_nothing_about_the_cache_lifetime(gap):
     assert kept[2].cause != "model_switch" and kept[2].lifetime_evidence == 0  # the evidence a switch must not give
     rows = _run(_turn(0, "m-a", 0), _turn(1, "m-a", 3968), _turn(2, "m-b", 0, **late))
     assert rows[2].detail == "provider_switched" and rows[2].lifetime_evidence is None
+
+
+@pytest.mark.parametrize("asked,first,second", [("gpt-6", "gpt-6", "gpt-6-luna"),
+                                                ("gemini-2.5-flash", "gemini-2.5-flash", "gemini-2.5-flash-lite")])
+def test_another_model_whose_name_starts_with_the_id_is_still_a_switch(asked, first, second):
+    """Only a dated or versioned snapshot is the same model (re-review of #269)."""
+    rows = _run(_turn(0, first, 0, model=asked), _turn(1, first, 3968, model=asked), _turn(2, second, 0, model=asked))
+    assert rows[2].cause == "model_switch" and rows[2].detail == "provider_switched"
+
+
+@pytest.mark.parametrize("tail", ["-2026-11-01", "-20261101", "-001"])
+def test_a_dated_or_versioned_snapshot_of_the_id_is_the_same_model(tail):
+    rows = _run(_turn(0, "gpt-5.6-luna", 0), _turn(1, "gpt-5.6-luna" + tail, 0))
+    assert rows[1].detail != "provider_switched"

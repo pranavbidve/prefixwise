@@ -14,6 +14,7 @@ sees prompt text: a record is hashes, positions and counts.
 from __future__ import annotations
 
 import os
+import re
 import sys
 import threading
 import time
@@ -147,14 +148,18 @@ def _earlier_point(parent_blocks, blocks) -> tuple[int, int] | None:
 SEED_ROWS = 20_000  # recent ledger turns a collector learns cache lifetimes from at start
 
 
+_SNAPSHOT_TAIL = r"-(\d{4}-\d{2}-\d{2}|\d{8}|\d{3})"  # OpenAI's -2026-11-01, Anthropic's -20261101, Gemini's -001
+
+
 def _same_answer(a: str, b: str, asked: str) -> bool:
-    """Two answering-model names for one model (#259): equal ignoring case, or the requested id and a dated
-    snapshot of it (gpt-x and gpt-x-2026-11-01), as when one edge names the snapshot on one response and the
-    requested id on another (a stream assembled by LiteLLM, a response naming no model)."""
-    a, b, asked = a.lower(), b.lower(), asked.lower().rsplit("/", 1)[-1]
+    """Two answering-model names for one model (#259): equal ignoring case and any provider prefix, or the
+    requested id and a dated or versioned snapshot of it (gpt-x and gpt-x-2026-11-01), as when one edge names
+    the snapshot on one response and the requested id on another (a stream assembled by LiteLLM, a response
+    naming no model). Another model whose name merely starts with the id (gpt-6-luna for gpt-6) is not it."""
+    a, b, asked = (x.lower().rsplit("/", 1)[-1] for x in (a, b, asked))
     if a == b:
         return True
-    return any(x.rsplit("/", 1)[-1] == asked and y.rsplit("/", 1)[-1].startswith(asked + "-") for x, y in ((a, b), (b, a)))
+    return any(x == asked and re.fullmatch(re.escape(asked) + _SNAPSHOT_TAIL, y) for x, y in ((a, b), (b, a)))
 
 
 class Collector:
