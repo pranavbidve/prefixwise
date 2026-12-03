@@ -44,7 +44,7 @@ queries below sum across them.
 | `prefixwise_info` | gauge | version, engine | Always 1 |
 
 The `prefixwise_records_*`, `prefixwise_ingest_*` and `prefixwise_log_*` series are gauges, whatever their names
-end in: read them as totals since the process started, or use `delta()` or `deriv()`, not `rate()`.
+end in. Those ending in `_total` count since their process started and drop to zero when it restarts, so query them as you would a counter, with `rate()` or `increase()`; `delta()` would read every restart as a large fall.
 
 Counters cover the process's lifetime; Prometheus keeps the history and `rate()` handles
 restarts. Labels are bounded on purpose: session, agent and task ids would create a series per

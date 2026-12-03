@@ -110,7 +110,7 @@ vllm serve Qwen/Qwen3-8B --enable-prefix-caching --enable-prompt-tokens-details
 prefixwise serve --upstream http://127.0.0.1:8000
 ```
 
-The proxy sends an `X-Request-Id` (and, on Chat Completions requests to vLLM, `session_id` in the body), and forwards the client's `x-session-id` unchanged, so requests can be joined with vLLM's KV-cache events. In the report:
+The proxy sends an `X-Request-Id` (and, on Chat Completions and Anthropic Messages requests to vLLM, `session_id` in the body), and forwards the client's `x-session-id` unchanged, so requests can be joined with vLLM's KV-cache events. In the report:
 
 - Mostly `none` means prefix caching works.
 - `routing_miss` with identical prompts across several replicas means your router has no session affinity (or it routes on a header your client does not send; Prefixwise forwards the client's `x-session-id` unchanged): the same session lands on a replica that has never seen its prefix.
