@@ -14,12 +14,13 @@ sees prompt text: a record is hashes, positions and counts.
 from __future__ import annotations
 
 import os
+import re
 import sys
 import threading
 import time
 from collections import OrderedDict
 
-from .classifier import (UNSEEN_PARENT, UNSEEN_THREAD, same_block, Classification, MissCause, RequestSnapshot, classify, first_divergence,
+from .classifier import (PROVIDER_SWITCHED, UNSEEN_PARENT, UNSEEN_THREAD, same_block, Classification, MissCause, RequestSnapshot, classify, first_divergence,
                          served_all)
 from .details import Facts, detail_for, last_block_marked, last_marker_shared, marked_tokens, shared_breakpoint
 from .diagnostics import AgreementScorer
@@ -145,6 +146,20 @@ def _earlier_point(parent_blocks, blocks) -> tuple[int, int] | None:
 
 
 SEED_ROWS = 20_000  # recent ledger turns a collector learns cache lifetimes from at start
+
+
+_SNAPSHOT_TAIL = r"-(\d{4}-\d{2}-\d{2}|\d{8}|\d{3})"  # OpenAI's -2026-11-01, Anthropic's -20261101, Gemini's -001
+
+
+def _same_answer(a: str, b: str, asked: str) -> bool:
+    """Two answering-model names for one model (#259): equal ignoring case and any provider prefix, or the
+    requested id and a dated or versioned snapshot of it (gpt-x and gpt-x-2026-11-01), as when one edge names
+    the snapshot on one response and the requested id on another (a stream assembled by LiteLLM, a response
+    naming no model). Another model whose name merely starts with the id (gpt-6-luna for gpt-6) is not it."""
+    a, b, asked = (x.lower().rsplit("/", 1)[-1] for x in (a, b, asked))
+    if a == b:
+        return True
+    return any(x == asked and re.fullmatch(re.escape(asked) + _SNAPSHOT_TAIL, y) for x, y in ((a, b), (b, a)))
 
 
 class Collector:
@@ -414,6 +429,7 @@ class Collector:
         curr.block_size = rec.engine_block
         # (Gemini: by the model that answered, `modelVersion`, where the response names one)
         curr.cache_reported = cache_reported(provider, usage, model=rec.response_model or rec.model)
+        curr.answered_model = rec.response_model
         if provider == "gemini":
             curr.served_model = rec.response_model
             curr.continuation = rec.facts.continuation
@@ -506,6 +522,25 @@ class Collector:
                                         "does not name it), and its cache is its own "
                                         f"(classifier: {result.cause.value}, {result.evidence})",
                                         result.secondary + [result.cause], native_reason)
+        was = getattr(prev, "answered_model", None) if prev is not None else None
+        switched = bool(
+            was and rec.response_model and not rec.fallback_from and prev.model == curr.model
+            and not _same_answer(str(was), str(rec.response_model), rec.model)
+            and result.cause not in (MissCause.NONE, MissCause.FIRST_WRITE, MissCause.FORK_BOUNDARY,
+                                     MissCause.BELOW_MIN_PREFIX)
+            and not (concurrent_verdict or unknown_parent or unseen_thread or new_thread or result.own_read))
+        if switched:
+            # The same model id, answered by another model than the compared turn (#259): the provider or a
+            # gateway switched it (a deprecated id re-routed, a router's pick, a harness's forced upgrade), and
+            # each model has its own cache. Not the client's doing, and not waste. The provider compared another
+            # model's cache (score=False), and a cold read here says nothing of how long the cache holds.
+            result = Classification(MissCause.MODEL_SWITCH, True,
+                                    f"{rec.model} was answered by {was} before and by {rec.response_model} now: "
+                                    "the provider or a gateway switched the model, not the request, and each model "
+                                    f"has its own cache (classifier: {result.cause.value}, {result.evidence})",
+                                    result.secondary + [result.cause], native_reason, score=False,
+                                    detail=PROVIDER_SWITCHED)
+            lifetime_evidence = None
         # The why behind the cause, where the evidence allows (prefixwise.details).
         prev_facts = parent_facts if state is not None else self.session_facts.get(session_id)
         if prev is None or stitched:
@@ -517,7 +552,8 @@ class Collector:
         # No detail on a turn left unjudged (in flight with its previous turn, or continuing one never
         # seen) or judged by its own read: its timing is not a gap, the facts at hand are another
         # turn's, and a detail could promote it to a cause.
-        undetailed = concurrent_verdict or unknown_parent or unseen_thread or result.own_read
+        # (and none on a switch the provider made: its detail is provider_switched, and no other applies)
+        undetailed = concurrent_verdict or unknown_parent or unseen_thread or result.own_read or switched
         new_cause, detail, why = (None, None, "") if undetailed else detail_for(result.cause.value, prev_facts, facts,
                                             prompt_tokens=prompt_tokens, cached_tokens=cached,
                                             evicted_blocks=curr.evicted_blocks if rec.engine_caches == 1 and restored else None,

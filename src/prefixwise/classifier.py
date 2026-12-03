@@ -186,6 +186,9 @@ class RequestSnapshot:
     # is served by another model (gemini-2.5-pro by gemini-3.8-flash from 2026-12-01), whose minimum and
     # read rounding are the ones that apply. None elsewhere, and where the response names none.
     served_model: str | None = None
+    # Any provider: the model the response says answered, when it names one. A model id answered by
+    # another model than the compared turn's was switched by the provider or a gateway (PROVIDER_SWITCHED).
+    answered_model: str | None = None
     # Gemini: the request resumes a generation that stopped (`continuationToken`), with its contents
     # sent again by design: never a retry.
     continuation: bool = False
@@ -218,6 +221,8 @@ class Classification:
 # a formatter or a serializer re-formatted it. The cause stays what the change is, since the model sees
 # other bytes and the cache misses from there; the detail says what to fix.
 WHITESPACE_ONLY = "whitespace_only"
+# The detail of a model_switch the client did not make: the same model id answered by another model (#259).
+PROVIDER_SWITCHED = "provider_switched"
 WHITESPACE_NOTE = "only whitespace changed (a formatter or serializer re-formatting it?)"
 
 
