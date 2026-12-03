@@ -62,3 +62,23 @@ def test_no_switch_without_two_named_and_different_answering_models(first, secon
 def test_a_server_side_fallback_keeps_its_own_evidence():
     rows = _run(_turn(0, "m-a", 0), _turn(1, "m-b", 0, fallback_from="gpt-5.6-luna"))
     assert rows[1].detail != "provider_switched"
+
+
+def test_a_snapshot_of_the_requested_id_is_the_same_model():
+    """Review of #269: one edge can name the requested id on one response (a stream LiteLLM assembled, a reply
+    naming no model) and its dated snapshot on another. That is no switch, so a real miss keeps its cause."""
+    for first, second in (("gpt-5.6-luna", "gpt-5.6-luna-2026-11-01"), ("gpt-5.6-luna-2026-11-01", "gpt-5.6-luna")):
+        rows = _run(_turn(0, first, 0), _turn(1, second, 0))
+        assert rows[1].detail != "provider_switched" and rows[1].cause != "model_switch"
+
+
+@pytest.mark.parametrize("gap", [120, 400])
+def test_a_switched_turn_teaches_nothing_about_the_cache_lifetime(gap):
+    """An unchanged prompt read cold after a gap is lifetime evidence (an expiry at that gap), unless another
+    model answered: its cold read is that model's cache, not an expiry (review of #269)."""
+    same = FP.fingerprint_blocks(extract_blocks(_body(1), "openai"))
+    late = dict(blocks=same, sent_at=1011.0 + gap, done_at=1012.0 + gap)
+    kept = _run(_turn(0, "m-a", 0), _turn(1, "m-a", 3968), _turn(2, "m-a", 0, **late))
+    assert kept[2].cause != "model_switch" and kept[2].lifetime_evidence == 0  # the evidence a switch must not give
+    rows = _run(_turn(0, "m-a", 0), _turn(1, "m-a", 3968), _turn(2, "m-b", 0, **late))
+    assert rows[2].detail == "provider_switched" and rows[2].lifetime_evidence is None
