@@ -13,12 +13,39 @@ Companion guides: [VLLM.md](VLLM.md) (vLLM without an offload tier), [SGLANG.md]
 ## Setup
 
 LMCache runs as its own process (its L1 is CPU memory, LRU); vLLM connects to it with the
-connector LMCache ships. The launch script we validated with is
-`experiments/e1_open/vllm_lmcache_server.sh`; in full:
+connector LMCache ships. The launch script is `experiments/e1_open/vllm_lmcache_server.sh`,
+which picks the request transport from the installed LMCache version; in full, for LMCache
+0.5.9 or later:
 
 ```bash
 pip install "prefixwise[engines]" vllm lmcache      # Python 3.10+; the extra adds pyzmq + msgspec
 
+lmcache server --host 127.0.0.1 --port 5555 --http-port 8090 --l1-size-gb 20 --eviction-policy LRU \
+  --transport grpc &                                 # the default from 0.5.9; shown for clarity
+
+vllm serve <model> --enable-prefix-caching --enable-prompt-tokens-details \
+  --kv-transfer-config '{"kv_connector": "LMCacheMPConnector", "kv_role": "kv_both",
+                         "kv_connector_module_path": "lmcache.integration.vllm.lmcache_mp_connector",
+                         "kv_connector_extra_config": {"lmcache.mp.host": "grpc://127.0.0.1", "lmcache.mp.port": 5555}}' \
+  --kv-events-config '{"enable_kv_cache_events": true, "publisher": "zmq", "endpoint": "tcp://*:5557"}'
+
+prefixwise serve --upstream http://127.0.0.1:8000 --engine vllm --kv-events tcp://127.0.0.1:5557
+```
+
+**Which LMCache, which transport.** LMCache is moving the request path between vLLM's
+connector and the LMCache server from ZMQ to gRPC
+([LMCache#6714](https://github.com/LMCache/LMCache/issues/6714)). Only that path changes: the
+port (5555), the connector, its config keys and the other server flags stay the same.
+
+| LMCache | request transport | `lmcache.mp.host` | server |
+|---|---|---|---|
+| 0.5.8 and earlier | ZMQ (the default) | `"127.0.0.1"` | as below, no `--transport` |
+| 0.5.9 (2026-12-02) | **gRPC by default**; ZMQ deprecated ([#6857](https://github.com/LMCache/LMCache/pull/6857)) | `"grpc://127.0.0.1"` (a bare host is gRPC too) | `--transport grpc`, the default |
+| after 0.5.9 (on LMCache's `dev` branch, 2026-12-05; no release yet) | gRPC only: ZMQ removed ([#6967](https://github.com/LMCache/LMCache/pull/6967), [#6928](https://github.com/LMCache/LMCache/pull/6928)) | `grpc://`; `tcp://` is mapped to `grpc://`, `ipc://` and `inproc://` are refused | `--transport` accepts only `grpc` |
+
+For LMCache 0.5.8 and earlier, the setup Prefixwise was validated with (LMCache 0.5.7, below):
+
+```bash
 lmcache server --host 127.0.0.1 --port 5555 --http-port 8090 --l1-size-gb 20 --eviction-policy LRU &
 
 vllm serve <model> --enable-prefix-caching --enable-prompt-tokens-details \
@@ -26,9 +53,25 @@ vllm serve <model> --enable-prefix-caching --enable-prompt-tokens-details \
                          "kv_connector_module_path": "lmcache.integration.vllm.lmcache_mp_connector",
                          "kv_connector_extra_config": {"lmcache.mp.host": "127.0.0.1", "lmcache.mp.port": 5555}}' \
   --kv-events-config '{"enable_kv_cache_events": true, "publisher": "zmq", "endpoint": "tcp://*:5557"}'
-
-prefixwise serve --upstream http://127.0.0.1:8000 --engine vllm --kv-events tcp://127.0.0.1:5557
 ```
+
+- To stay on ZMQ with 0.5.9 (deprecated; it logs a warning), set `"lmcache.mp.host":
+  "tcp://127.0.0.1"` and start the server with `--transport zmq` (`LMCACHE_TRANSPORT=zmq` in
+  the script). Releases after 0.5.9 will not offer this.
+- Keep the connector and the server on the same LMCache version, which
+  `kv_connector_module_path` does by loading the connector from the installed `lmcache`.
+  LMCache's 0.5.9 notes say a 0.5.7-or-older client against a gRPC server hangs for its
+  `mq_timeout` (300 s) rather than failing; and vLLM's built-in fallback connector defaults the
+  host to `tcp://localhost`, which on 0.5.9 means ZMQ. Running vLLM pods keep the host they
+  started with: restart them after upgrading the server.
+- **Prefixwise's own input does not change.** `--kv-events` reads vLLM's KV-event publisher,
+  which is ZMQ (`"publisher": "zmq"`) and is not part of LMCache's migration; nor is SGLang's
+  `--kv-events-config` publisher. LMCache's tier events reach that stream by being pushed from
+  the LMCache server to vLLM's scheduler over the request transport (gRPC from 0.5.9) and
+  republished by vLLM, so `--kv-event-log-size` and `--disable-observability` mean what they did
+  (below). `host_restored` has been validated live on 0.5.7 only; a re-run on 0.5.9 is planned
+  (`experiments/e_evict`). LMCache 0.5.9 also emits CPU stores when L2 or P2P loads fill L1;
+  Prefixwise uses CPU stores only to learn that the tier exists, so they change no verdict.
 
 Point your client at `http://127.0.0.1:8080/v1` instead of vLLM, run your workload, then
 `prefixwise report`. With no `--engine` or `--kv-events`, `prefixwise serve --upstream
@@ -54,6 +97,11 @@ which the proxy only sees if it is sent through it. More on the middleware: [VLL
   reads vLLM, not LMCache. The tier's events come from the LMCache server's event log
   (`--kv-event-log-size`, default 32,768) through vLLM's publisher; `--disable-observability` on
   the server turns them off, and with them `host_restored`.
+- vLLM's event encoding: from vLLM 0.24.0 (already in 0.23.1rc0) each event is a map tagged by `"type"`
+  ([vllm#42892](https://github.com/vllm-project/vllm/pull/42892)); vLLM 0.23.0 and earlier sent
+  positional arrays. Prefixwise reads both, but those older versions put no `session_id` on
+  their events, so Prefixwise judges no turn from them there; the engine join was validated on
+  vLLM 0.33.0.
 - `--kv-events-config` and `--kv-events` are optional. Without them, Prefixwise still names
   every agent-side cause and counts LMCache's restores as hits; it just cannot tell a GPU hit
   from a restore, and evictions are *inferred*. LMCache's HTTP port is moved to 8090 in the
@@ -150,7 +198,8 @@ agent traffic does).
 
 - `host_restored` is attribution, not a measurement of LMCache's own hit rate: LMCache's
   `/metrics` (port 8090 in the script) has that. Prefixwise says which *turns* were rescued and
-  what they would have cost. Validated live on LMCache 0.5.7 (above).
+  what they would have cost. Validated live on LMCache 0.5.7 (above), which used the ZMQ
+  request transport; not yet on 0.5.9's gRPC.
 - A restore is claimed only after the tier's own stores have appeared on the stream; the first
   restore after Prefixwise starts, before any offload store was seen, is a plain `none`.
 - Prefixwise treats any non-GPU medium as the offload tier and does not tell tiers apart; LMCache

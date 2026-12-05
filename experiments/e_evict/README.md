@@ -82,6 +82,31 @@ Expected: T3 `evicted`, evidence starting "confirmed"; T2 a hit.
 Each run writes `results/*.md` and `.json`. If a server flag is rejected, check
 `--help` for that release and note the change; don't change the harness to make a run pass.
 
+## Planned: LMCache 0.5.9 (gRPC request transport)
+
+`host_restored` 5/5 was recorded on LMCache 0.5.7, whose vLLM connector reached the LMCache
+server over ZMQ. From 0.5.9 that path is gRPC (LMCache#6857; ZMQ removed after 0.5.9 by
+#6967). LMCache's tier events travel the same path to vLLM's scheduler before vLLM republishes
+them, so the re-run checks that they still arrive. Same runtime, same flood:
+
+```bash
+pip install -e ".[engines]" "vllm>=0.30" "lmcache==0.5.9"
+python -c "import lmcache, vllm; print(lmcache.__version__, vllm.__version__)"
+# the script prints "LMCache request transport: grpc (grpc://127.0.0.1:5555)"
+MODEL=Qwen/Qwen3-4B GPU_BLOCKS=2048 L1_GB=20 KV_EVENTS=1 ./experiments/e1_open/vllm_lmcache_server.sh &
+python experiments/e_evict/e_evict.py --engine vllm-lmcache --url http://127.0.0.1:8000 \
+  --model Qwen/Qwen3-4B --kv-events tcp://127.0.0.1:5557
+```
+
+Pass: T3 a hit 5/5 (about 3,328 of 3,404 tokens cached), each `none [host_restored]`; the
+engine-check line shows `offload_tier_seen: true`, `decode_errors: 0`, `dropped_messages: 0`.
+Record the LMCache and vLLM versions, the server's startup line naming its transport, and
+whether a deprecation warning appeared (there should be none on gRPC). If `offload_tier_seen`
+stays false while T3 still hits 5/5, the tier's events are not reaching vLLM's stream: record
+it as a finding (the hits are unaffected; only `host_restored` is lost), and do not change the
+harness. Optionally repeat with `LMCACHE_TRANSPORT=zmq` (deprecated on 0.5.9) to separate a
+transport effect from a version one, and once a release after 0.5.9 ships, run it once more.
+
 ## Engine notes (verified in source, 2026-11-07)
 
 - **SGLang** needs `--enable-cache-report`, or `cached_tokens` is absent and every turn
