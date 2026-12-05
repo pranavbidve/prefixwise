@@ -191,9 +191,9 @@ The costly regressions are code changes that pass every functional test: a tool 
     command: pytest tests/agent_scenarios
 ```
 
-### Fix it with Claude Code
+### Fix it with a coding agent
 
-[`skills/prefixwise-fix/SKILL.md`](../skills/prefixwise-fix/SKILL.md) is a Claude Code skill. It reads your ledger (`prefixwise report --json`), finds the code behind each cause in your agent's repository, fixes it, proves the fix with `prefixwise check`, and opens a pull request only after you say yes. Copy it into the agent's repository:
+[`skills/prefixwise-fix/SKILL.md`](../skills/prefixwise-fix/SKILL.md) tells a coding agent how to act on your ledger: it reads `prefixwise report --json`, finds the code behind each cause in your agent's repository, fixes it, proves the fix with `prefixwise check`, and opens a pull request only after you say yes. In Claude Code, copy it into the agent's repository as a skill and run `/prefixwise-fix` there:
 
 ```bash
 mkdir -p .claude/skills/prefixwise-fix
@@ -201,7 +201,7 @@ curl -fsSL https://raw.githubusercontent.com/tejachavali/prefixwise/main/skills/
   -o .claude/skills/prefixwise-fix/SKILL.md
 ```
 
-Then run `/prefixwise-fix` in Claude Code there. It edits only what it can trace to a line of code and explains everything else; it asks before changing compaction; and for `sent_before_cache_written` and `ttl_expired`, which `check` cannot simulate, it says the proof is the next live run.
+With another agent (Codex, Cursor, opencode), save the file anywhere in the repository and ask the agent to follow it, or name it in the repository's `AGENTS.md`. Either way, the agent edits only what it can trace to a line of code and explains everything else; it asks before changing compaction; and for `sent_before_cache_written` and `ttl_expired`, which `check` cannot simulate, it says the proof is the next live run.
 
 ### Running the proxy yourself
 

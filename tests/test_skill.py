@@ -1,4 +1,4 @@
-"""skills/prefixwise-fix/SKILL.md tells Claude Code which causes, details, proxy fixes and report fields to act on.
+"""skills/prefixwise-fix/SKILL.md tells a coding agent which causes, details, proxy fixes and report fields to act on.
 It is plain text, so nothing else notices when one of them is renamed or removed: these tests do."""
 
 import re
