@@ -456,6 +456,89 @@ A short or predictable block (a four-word user message, a boilerplate system lin
 
 Each detail is claimed only when all of its conditions hold; otherwise there is none. `prefixwise report` lists them under each cause; `/api/v1/breakdown?by=detail` and `?detail=` slice by them.
 
+### How a breakpoint finds an earlier entry (`lookback_exceeded`)
+
+A `cache_control` marker (a breakpoint) does two things. It **writes**: it saves an entry for the prompt up to that block. It **reads**: it looks backward from its own block, at most 20 blocks, for an entry that an *earlier request* saved and that matches the start of this prompt. It cannot read an entry written by another marker in the same request, and it does not search further back than 20.
+
+Turn 1 has 10 blocks, with a marker on block 10, so an entry for blocks 1-10 is saved. Turn 2 adds 100 blocks (110 in all):
+
+- **Only a marker on the last block (110):** it looks back to block 90 and finds nothing. Blocks 1-10 are identical, but they are paid in full again.
+- **One more marker at block 25** (15 blocks after the previous request ended): it looks back to block 5, reaches the entry at 10 and reads blocks 1-10 from the cache. The marker on block 110 saves a new entry for turn 3.
+
+Blocks 11-110 are new in turn 2 and cost full price either way; the extra marker only keeps the already-cached part from being paid for twice. One marker within 20 blocks of the previous entry is enough, whether the turn added 30 blocks or 300, because the distance that matters is from the old entry, not from the new end. Fifteen leaves a margin under 20. A turn that adds fewer than about 20 blocks needs nothing extra: the marker on the last block already reaches the previous entry. A request takes at most 4 markers, and this one uses about three (after tools and system, near the previous end, on the last block).
+
+The example counts plain blocks. Prefixwise counts positions, where a run of tool calls or results is one, and flags `lookback_exceeded` at 22+ positions (see the table above). `--fix auto_breakpoints` places this marker for a client that has none (on the previous user turn once the history has grown past the lookback).
+
+### The six fixes at a glance
+
+Every fix does one thing: each request starts byte for byte like the one before it, so a turn only adds to the end. The snippets are illustrations of what two consecutive requests carried, not Prefixwise output; `prefixwise report` names the cause for your own traffic.
+
+**1. Tools in a different order** (`tool_reserialize`)
+
+Symptom: the same tools reach the provider in another order or format, so the cache stops matching at the first tool.
+
+```bash
+# turn 1 tools: search, read_file, write_file
+# turn 2 tools: read_file, search, write_file     # same tools, new order: miss
+```
+
+Fix: sort the tools by name (and build `required` and enum lists from sorted lists) once per session, and send them in that order every turn. Without a code change: `prefixwise serve --fix canonical_tools`.
+
+**2. Volatile values: a date, time or id in the system prompt** (`volatile_system`)
+
+Symptom: something in the system prompt changes on every request.
+
+```bash
+# turn 1 system: "You are a coding agent. Time: 10:01:07"
+# turn 2 system: "You are a coding agent. Time: 10:01:42"   # first bytes differ: miss
+```
+
+Fix: keep the system prompt constant and put the value at the end, in the latest user message. Request ids belong in request metadata or headers, not in the prompt.
+
+**3. Earlier messages changed: reminders, windows, summaries** (`history_edit`)
+
+Symptom: the code adds extra context for one turn (a reminder, retrieved documents, a state snapshot, the time), trims old messages, or summarises them, so the saved history is no longer a prefix of the next request.
+
+```bash
+# turn 5 sends: m1 m2 m3 m4 [REMINDER] m5
+# turn 6 sends: m1 m2 m3 m4 m5 m6                  # reminder gone: match stops at m4
+```
+
+Fix: only append. Save what you send (and the model's reply, exactly as it came back) into the history and resend it unchanged; if the note must be said again, add a new copy at the end. Do not slide a window over the history. Summarise rarely (at a size limit or the end of a task) and send `X-Prefixwise-Compaction-Event: 1` on the next request so it counts as planned.
+
+**4. The same tool result, rendered differently** (`tool_result_mutation`)
+
+Symptom: an earlier tool result comes back with different text on a later turn.
+
+```bash
+# turn 3 result: "build finished 2 min ago"
+# turn 4 result: "build finished 3 min ago"       # same result, new text: miss
+```
+
+Fix: render each tool result once, when it arrives, store that exact block, and resend it unchanged every turn.
+
+**5. Cache markers in the wrong place** (`breakpoint_misplaced`)
+
+Symptom: the marker is missing, sits after something that changes, or was left on the system prompt while the conversation grew, so the growing history is paid for in full each turn.
+
+```bash
+# turn 1: [system*] [m1]                           # * = cache_control marker
+# turn 5: [system*] [m1] [m2] [m3] [m4] [m5]       # only the system prompt is cached
+```
+
+Fix: put a marker on the last block of every request, so each turn reads everything before it. Set `cache_control={"type": "ephemeral"}` at the top level of `messages.create` (the API marks the last block for you), or use `prefixwise serve --fix auto_breakpoints`. When a turn adds more than about 20 blocks, a marker on the last block cannot reach the previous entry, so add one about 15 blocks after where the previous request ended (see the lookback section above). A request takes at most 4 markers.
+
+**6. Parallel requests sent before the first is saved** (`sent_before_cache_written`)
+
+Symptom: requests that share a prefix go out together, before the first one has written the cache, so each pays to write the same prefix.
+
+```bash
+# t=0.0s  worker A sends [tools][system][task A]   # no entry exists yet
+# t=0.0s  worker B sends [tools][system][task B]   # B cannot read what A has not written
+```
+
+Fix: send one request first and start the rest once its response begins streaming, or warm the shared prefix once with `max_tokens=0` before the fan-out. Keep the same number of workers. This is about requests sent together, not about retries: for a retry that replays an identical request within seconds, check the retry logic instead.
+
 ## Reference
 
 **CLI**
