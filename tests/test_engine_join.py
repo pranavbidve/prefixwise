@@ -297,3 +297,86 @@ def test_catch_up_uses_the_engines_clock_offset():
     lagging._thread = ev._thread
     lagging.handle([time.time() + skew, []])
     assert not lagging._settle()  # no newer batch and never drained: not caught up
+
+
+# vLLM <= 0.23.0 (before vllm-project/vllm#42892): the same batch, but each event an array
+# tagged at index 0 rather than a map. Field order mirrored from v0.23.0's kv_events.py.
+class OldKVCacheEvent(msgspec.Struct, array_like=True, omit_defaults=True, gc=False, tag=True):
+    pass
+
+
+class OldBlockStored(OldKVCacheEvent, tag="BlockStored"):
+    block_hashes: list
+    parent_block_hash: int | bytes | None
+    token_ids: list
+    block_size: int
+    lora_id: int | None
+    medium: str | None
+    lora_name: str | None
+    extra_keys: list | None = None
+    group_idx: int | None = None
+    kv_cache_spec_kind: str | None = None
+    kv_cache_spec_sliding_window: int | None = None
+
+
+class OldBlockRemoved(OldKVCacheEvent, tag="BlockRemoved"):
+    block_hashes: list
+    medium: str | None
+    group_idx: int | None = None
+
+
+class OldAllBlocksCleared(OldKVCacheEvent, tag="AllBlocksCleared"):
+    pass
+
+
+def old_stored(hashes, medium="GPU", group=None, kind=None, parent=None):
+    return OldBlockStored(block_hashes=hashes, parent_block_hash=parent, token_ids=[1] * 16 * len(hashes),
+                          block_size=16, lora_id=None, medium=medium, lora_name=None, group_idx=group,
+                          kv_cache_spec_kind=kind)
+
+
+def test_positional_events_name_the_same_fields_as_map_events():
+    from prefixwise.engines import _named
+
+    cases = [(old_stored([1, 2], parent=7, group=1, kind="sliding_window"),
+              stored([1, 2], parent=7, group=1, kind="sliding_window")),
+             (old_stored([3], medium="CPU"), stored([3], medium="CPU")),
+             (OldBlockRemoved(block_hashes=[4], medium="GPU", group_idx=2),
+              BlockRemoved(block_hashes=[4], medium="GPU", group_idx=2)),
+             (OldAllBlocksCleared(), AllBlocksCleared())]
+    for old, new in cases:
+        positional = decoded(old)[1][0]
+        assert isinstance(positional, list) and positional[0] == new.__class__.__name__
+        named, mapped = _named(positional), decoded(new)[1][0]
+        assert {k: named[k] for k in mapped} == mapped
+        assert all(named[k] is None for k in set(named) - set(mapped))  # fields the map form omits
+
+
+def test_positional_events_are_read_not_counted_as_decode_errors():
+    ev = EngineEvents()
+    ev.handle(decoded(old_stored([1, 2, 3, 4]), old_stored([900], medium="CPU")))
+    ev.handle(decoded(OldBlockRemoved(block_hashes=[2], medium="GPU")))
+    snap = ev.snapshot()
+    assert snap["positional_events"] == 3 and snap["decode_errors"] == 0
+    assert snap["stored"] == 4 and snap["removed"] == 1 and snap["gpu_blocks_tracked"] == 3
+    assert snap["offload_tier_seen"]  # LMCache's CPU stores are seen on old vLLM too
+    ev.handle(decoded(old_stored([5], kind="sliding_window")))
+    assert ev.snapshot()["hybrid_model"]  # kv_cache_spec_kind read from its position: no negative claims
+    ev.handle(decoded(OldAllBlocksCleared()))
+    assert ev.snapshot()["cleared"] == 1 and ev.snapshot()["gpu_blocks_tracked"] == 0
+
+
+def test_positional_events_carry_no_session_so_nothing_is_judged():
+    # vLLM <= 0.23.0 puts no session_id on its events: no window is built, the classifier keeps
+    # its inference, and no eviction is confirmed from blocks nobody can attribute.
+    ev = EngineEvents()
+    assert turn(ev, "s", 0, old_stored([1, 2, 3, 4])) == (None, None)
+    assert turn(ev, "s", 32, OldBlockRemoved(block_hashes=[3], medium="GPU"), old_stored([1, 2, 3])) == (None, None)
+
+
+def test_sglang_reader_takes_positional_events_too():
+    from prefixwise.engines import SGLangEvents
+
+    ev = SGLangEvents()
+    ev.handle(decoded(old_stored([1, 2]), OldBlockRemoved(block_hashes=[2], medium="GPU")))
+    assert ev.snapshot()["positional_events"] == 2 and ev.snapshot()["decode_errors"] == 0

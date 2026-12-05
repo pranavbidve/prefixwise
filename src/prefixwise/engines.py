@@ -37,7 +37,11 @@ unknown.
 
 Wire format (vllm/distributed/kv_events.py): ZMQ PUB, multipart [topic, seq
 (8 bytes, big-endian), msgpack [ts, events, dp_rank?]], each event a map tagged
-by "type". Needs `pip install "prefixwise[engines]"` (pyzmq, msgspec).
+by "type" (vLLM >= 0.24.0 and 0.23.1rc0, vllm-project/vllm#42892; SGLang). vLLM <= 0.23.0 sends
+each event as a positional array tagged at index 0, ["BlockStored", hashes, ...];
+`_named` maps it to the same keys. Those versions put no `session_id` on their
+events, so the join judges no request there; the stream is still read cleanly.
+Needs `pip install "prefixwise[engines]"` (pyzmq, msgspec).
 """
 
 from __future__ import annotations
@@ -51,6 +55,28 @@ from collections import OrderedDict
 GPU = (None, "GPU")
 FULL_KINDS = (None, "full_attention", "mla_attention", "sink_full_attention")
 NOTHING = (None, None)
+
+
+# Field order of vLLM <= 0.23.0's array-like event structs (v0.23.0 kv_events.py), after the tag.
+_POSITIONAL = {
+    "BlockStored": ("block_hashes", "parent_block_hash", "token_ids", "block_size", "lora_id", "medium",
+                    "lora_name", "extra_keys", "group_idx", "kv_cache_spec_kind",
+                    "kv_cache_spec_sliding_window"),
+    "BlockRemoved": ("block_hashes", "medium", "group_idx"),
+    "AllBlocksCleared": (),
+}
+
+
+def _named(ev):
+    """An event as a map: vLLM >= 0.23.1 and SGLang send maps already; vLLM <= 0.23.0 sends
+    [tag, field, ...] by position, trailing defaults omitted. An unknown tag keeps only its type."""
+    if isinstance(ev, dict):
+        return ev
+    if isinstance(ev, (list, tuple)) and ev and isinstance(ev[0], str):
+        out = dict(zip(_POSITIONAL.get(ev[0], ()), ev[1:]))
+        out["type"] = ev[0]
+        return out
+    raise TypeError(f"not a KV event: {type(ev).__name__}")
 
 
 class Restored(tuple):
@@ -88,7 +114,7 @@ class EngineEvents:
         self.offload_seen = False  # a BlockStored on a non-GPU medium: an offload tier (CPU, storage) exists
         self.stats = {"batches": 0, "stored": 0, "removed": 0, "cleared": 0, "engine_restarts": 0,
                       "dropped_messages": 0, "decode_errors": 0, "overflows": 0, "disconnects": 0,
-                      "wrong_rank": 0}
+                      "wrong_rank": 0, "positional_events": 0}
         self.rank: int | None = None  # the data-parallel rank this stream must carry (batch[2]), if known
         self._connected = False  # the subscriber's TCP connection to the publisher is up
         self._last_seq: int | None = None
@@ -135,7 +161,10 @@ class EngineEvents:
                 offset = time.time() - ts  # the engine may run on another host with another clock
                 self._clock_offset = offset if self._clock_offset is None else min(self._clock_offset, offset)
 
-    def _event(self, ev: dict) -> None:
+    def _event(self, ev) -> None:
+        if not isinstance(ev, dict):
+            ev = _named(ev)
+            self.stats["positional_events"] += 1
         kind = ev.get("type")
         if kind == "BlockStored" and ev.get("medium") not in GPU:
             self.offload_seen = True  # the tier's own events (CPU offload, LMCache): not tracked, but it exists
@@ -717,7 +746,10 @@ class SGLangEvents(EngineEvents):
 
     # -- events ----------------------------------------------------------------------
 
-    def _event(self, ev: dict) -> None:
+    def _event(self, ev) -> None:
+        if not isinstance(ev, dict):
+            ev = _named(ev)
+            self.stats["positional_events"] += 1
         kind = ev.get("type")
         if kind == "BlockStored" and ev.get("medium") not in GPU:
             self.offload_seen = True  # HiCache's host or storage tier exists
