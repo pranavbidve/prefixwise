@@ -15,10 +15,11 @@ T = PriceTable.load()
 def test_builtin_table_is_dated_and_sourced():
     assert T.as_of == "2026-12-07"
     official = {"anthropic": "platform.claude.com", "openai": "developers.openai.com", "gemini": "ai.google.dev"}
+    # Vertex AI's rows for models the Gemini API has no price for: Google Cloud's page only
+    vertex_only = {"publishers/google/models/gemini-3.7-flash", "publishers/google/models/gemini-3.5-flash"}
     for name, r in T.models.items():
-        # official pages only (a Vertex AI row: Google Cloud's)
-        page = "cloud.google.com/vertex-ai" if name.startswith("publishers/google/") else official[r["provider"]]
-        assert page in r["source"], name
+        page = "cloud.google.com/vertex-ai" if name in vertex_only else official[r["provider"]]
+        assert page in r["source"], name  # official pages only
         assert all(isinstance(r[k], (int, float)) for k in ("input", "output", "cache_read")), name
 
 
@@ -142,15 +143,16 @@ def test_gemini_3_8_and_3_6_flash_are_priced_at_their_2027_rates_from_1_january(
     assert table.ended(model) is None and table.ended_rows() == {}
 
 
-def test_gemini_3_8_flash_keeps_its_introductory_rates_through_2026_and_is_not_warned_of(capsys):
+@pytest.mark.parametrize("model", ["gemini-3.8-flash", "gemini-3.6-flash"])
+def test_gemini_3_8_and_3_6_flash_keep_their_introductory_rates_through_2026_and_are_not_warned_of(capsys, model):
     from datetime import date
 
     # $0.75 input, $0.075 cache read, $3.75 output through 2026-12-31: 4,000 x 0.75 + 6,000 x 0.075 + 1,000 x 3.75
     # = 7,200 per 1M. Its rates go on from 1 January, so the end of the introductory price is not warned of.
     table = _dated(date(2026, 12, 30))
-    assert table.request_cost("gemini-3.8-flash", "gemini", GEMINI_USAGE) == pytest.approx(0.0072)
+    assert table.request_cost(model, "gemini", GEMINI_USAGE) == pytest.approx(0.0072)
     assert table.expiring == {} and table.expired == {}
-    assert "gemini-3.8-flash" not in capsys.readouterr().err
+    assert model not in capsys.readouterr().err
 
 
 def test_a_price_file_can_give_a_row_its_next_rates_and_a_bad_one_is_refused(tmp_path):
@@ -165,6 +167,7 @@ def test_a_price_file_can_give_a_row_its_next_rates_and_a_bad_one_is_refused(tmp
     assert table.rates_for("m", date(2027, 1, 1))["input"] == 3.0
     for bad in ({"valid_from": "2027-01-02", "input": 3.0, "cache_read": 0.3, "output": 6.0},  # a gap
                 {"input": 3.0, "cache_read": 0.3, "output": 6.0},  # no start
+                {"valid_from": "20270101", "input": 3.0, "cache_read": 0.3, "output": 6.0},  # dashes, as priced_since
                 {"valid_from": "2027-01-01", "input": -3.0, "cache_read": 0.3, "output": 6.0},
                 "2027-01-01"):
         path.write_text(json.dumps({"models": {"m": {**row, "next": bad}}}))
@@ -175,6 +178,16 @@ def test_a_price_file_can_give_a_row_its_next_rates_and_a_bad_one_is_refused(tmp
                                                                     "cache_read": 0.3, "output": 6.0}}}}))
     with pytest.raises(ValueError, match="m.next"):
         PriceTable.load(str(path))
+    # only rates (and their source and note) change at the switch: the row's own fields, and a second period,
+    # are refused rather than silently replacing the row's provider, premiums, flags or start date
+    start = {"valid_from": "2027-01-01", "input": 3.0, "cache_read": 0.3, "output": 6.0}
+    for field_name, value in (("provider", "openai"), ("vertex_premium", 1.5), ("audio_input_unpriced", True),
+                              ("priced_since", "2027-01-01"), ("valid_until", "2027-06-30"),
+                              ("next", {**start, "valid_from": "2027-07-01"})):
+        path.write_text(json.dumps({"models": {"m": {**row, "vertex_premium": 1.1,
+                                                     "next": {**start, field_name: value}}}}))
+        with pytest.raises(ValueError, match=f"m.next.*{field_name}"):
+            PriceTable.load(str(path))
     # the built-in table passes the same checks
     from pathlib import Path
 

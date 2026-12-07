@@ -499,13 +499,13 @@ def _rate(v) -> str:
 
 
 def _until(r: dict) -> str:
-    """A row's valid_until, and the rates that follow it (`next`), each period in turn."""
-    out, nxt = r.get("valid_until", ""), r.get("next")
-    while out and isinstance(nxt, dict):
-        out += f", then {_rate(nxt.get('input'))} / {_rate(nxt.get('cache_read'))} / {_rate(nxt.get('output'))}"
-        out += f" until {nxt['valid_until']}" if nxt.get("valid_until") else ""
-        nxt = nxt.get("next") if nxt.get("valid_until") else None
-    return out
+    """A row's valid_until, and the rates that follow it (`next`)."""
+    from .pricing import next_rates
+
+    later = next_rates(r)
+    then = f", then {_rate(later.get('input'))} / {_rate(later.get('cache_read'))} / {_rate(later.get('output'))}" \
+        if later else ""
+    return r.get("valid_until", "") + then
 
 
 def cmd_task(args) -> int:
