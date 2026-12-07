@@ -121,6 +121,9 @@ class RequestSnapshot:
     # What the cache holds after a turn is what it read plus what it wrote; the next turn can
     # read no more than that, however long the uncached tail after the last breakpoint was.
     cache_written: int = 0
+    # Of those, OpenAI's writes with 12-hour retention, where its usage splits them out (the next
+    # turn prices what it left unread of them at the 12-hour rate).
+    cache_written_12h: int = 0
     # Seconds since the previous turn in this session ended (idle time); None = unknown.
     gap_seconds: float | None = None
     # Seconds since the previous turn was SENT: the age of what it left in the cache. A provider

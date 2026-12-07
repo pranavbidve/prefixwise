@@ -435,6 +435,7 @@ class Collector:
             curr.continuation = rec.facts.continuation
         parts = breakdown(provider, usage)
         curr.cache_written = parts.writes
+        curr.cache_written_12h = parts.cache_write_12h
         curr.write_reported = write_reported(provider, usage)
         curr.sent_at = started
         curr.new_thread, curr.interleaved = new_thread, interleaved
@@ -686,11 +687,12 @@ class Collector:
             interleaved or identity[0] == prior_latest
             or (rec.compaction_event and prior_threads <= 1))
         if own and prev_facts is not None and prev is not None and prompt_tokens > 0:
-            w5, w1, cw = unread_write(result.cause.value, cached, prev_facts.write_5m, prev_facts.write_1h,
-                                      prev_facts.cache_write, prev.cached_tokens)
-            if w5 or w1 or cw:
-                entry.unread_write_tokens = w5 + w1 + cw
-                entry.unread_write_cost = self.prices.write_surcharge(priced_model, prev.prompt_tokens, w5, w1, cw)
+            w5, w1, cw, w12 = unread_write(result.cause.value, cached, prev_facts.write_5m, prev_facts.write_1h,
+                                           prev_facts.cache_write, prev.cached_tokens, prev.cache_written_12h)
+            if w5 or w1 or cw or w12:
+                entry.unread_write_tokens = w5 + w1 + cw + w12
+                entry.unread_write_cost = self.prices.write_surcharge(priced_model, prev.prompt_tokens, w5, w1, cw,
+                                                                      write_12h=w12)
         if entry.cost is not None:
             entry.price_as_of = self.prices.as_of
         if lifetime_evidence == 0 and detail == "cache_key_changed":

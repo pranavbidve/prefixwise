@@ -243,6 +243,20 @@ def test_avoidable_and_missed_costs_read_the_12_hour_rate():
         pytest.approx((30_000 * (10.00 - 0.40) + 10_000 * (5.00 - 0.40)) / 1e6)
 
 
+def test_the_write_surcharge_prices_a_12_hour_write_at_the_12_hour_rate():
+    # gpt-6-sol below 272K: input 2.00, 30-minute write 2.50, 12-hour write 5.00: 0.50 and 3.00 over input
+    assert T.write_surcharge(TTL_MODEL, 100_000, write_12h=10_000) == pytest.approx(10_000 * 3.00 / 1e6)
+    assert T.write_surcharge(TTL_MODEL, 100_000, cache_write=10_000) == pytest.approx(10_000 * 0.50 / 1e6)
+    assert T.write_surcharge(TTL_MODEL, 100_000, cache_write=4_000, write_12h=6_000) == \
+        pytest.approx((4_000 * 0.50 + 6_000 * 3.00) / 1e6)
+    # above 272K, the long-prompt tier's: 5.00 and 10.00 over 4.00
+    assert T.write_surcharge(TTL_MODEL, 300_000, cache_write=20_000, write_12h=30_000) == \
+        pytest.approx((20_000 * 1.00 + 30_000 * 6.00) / 1e6)
+    # Anthropic's 5-minute and 1-hour writes as before (claude-sonnet-5-5: input 2.00, 2.50 and 4.00)
+    assert T.write_surcharge("claude-sonnet-5-5", 10_000, write_5m=10_000, write_1h=10_000) == \
+        pytest.approx(10_000 * (0.50 + 2.00) / 1e6)
+
+
 # -- a scripted upstream: OpenAI's chat and responses paths, streamed or not -------------------------------
 
 def _events(*pairs):
@@ -378,10 +392,22 @@ def test_a_turn_s_12_hour_writes_count_in_what_it_left_in_the_cache():
     The next turn edits an earlier message and reads nothing. Its avoidable tokens are capped at what the
     first turn left (140,000 read + 50,000 written: the collector's snapshot, `cache_written`), and the
     first turn's write it left unread is all 50,000 (the proxy's facts, `cache_write`)."""
+    entries = _then_an_edit_that_reads_nothing(CHAT_12H)
+    assert [e.cause for e in entries] == ["first_write", "history_edit"]
+    assert entries[0].cache_write_tokens == 50_000
+    assert entries[1].avoidable_tokens == 140_000 + 50_000
+    assert entries[1].unread_write_tokens == 50_000
+    # each part at its own surcharge (>272K, over input 4.00): 30-minute 5.00, 12-hour 10.00
+    assert entries[1].unread_write_cost == pytest.approx((20_000 * (5.00 - 4.00) + 30_000 * (10.00 - 4.00)) / 1e6)
+
+
+def _then_an_edit_that_reads_nothing(first_usage, prompt_tokens=300_000):
+    """Two turns through the proxy: the first answered with `first_usage`, the next edits an earlier
+    message and reads nothing from the cache, leaving the first turn's write unread."""
     p = PrefixwiseProxy(mock=False, upstream_url="http://unused.invalid", ledger_path=":memory:", engine="",
                         kv_events="", fixes=(), otel="", collector_url="")
-    replies = [_chat_reply(TTL_MODEL, CHAT_12H),
-               _chat_reply(TTL_MODEL, {"prompt_tokens": 300_000, "completion_tokens": 10,
+    replies = [_chat_reply(TTL_MODEL, first_usage),
+               _chat_reply(TTL_MODEL, {"prompt_tokens": prompt_tokens, "completion_tokens": 10,
                                        "prompt_tokens_details": {"cached_tokens": 0, "cache_write_tokens": 0}})]
     p._forward = lambda *a, **k: (200, replies.pop(0))
     history = [{"role": "user", "content": "first question " * 50}, {"role": "assistant", "content": "answer " * 50},
@@ -391,12 +417,22 @@ def test_a_turn_s_12_hour_writes_count_in_what_it_left_in_the_cache():
     entries = [p.handle("openai", {"model": TTL_MODEL, "messages": [{"role": "system", "content": SYSTEM}] + h},
                         {"x-prefixwise-session-id": "held"})[1] for h in (history, edited)]
     p.close()
-    assert [e.cause for e in entries] == ["first_write", "history_edit"]
-    assert entries[0].cache_write_tokens == 50_000
-    assert entries[1].avoidable_tokens == 140_000 + 50_000
-    assert entries[1].unread_write_tokens == 50_000
-    # (priced at the 30-minute surcharge: the 12-hour split is not carried to it; >272K, 5.00 - 4.00)
-    assert entries[1].unread_write_cost == pytest.approx(50_000 * (5.00 - 4.00) / 1e6)
+    return entries
+
+
+@pytest.mark.parametrize("split, surcharge", [
+    ({"ttl_12h_tokens": 10_000}, 3.00),  # gpt-6-sol below 272K: a 12-hour write 5.00 over input 2.00
+    ({"ttl_30m_tokens": 10_000}, 0.50),  # a 30-minute write 2.50: as before
+    (None, 0.50),  # no split: every write a 30-minute one, as before
+], ids=["12h", "30m", "unsplit"])
+def test_a_write_left_unread_is_priced_at_its_own_lifetime_s_rate(split, surcharge):
+    details = {"cached_tokens": 0, "cache_write_tokens": 10_000}
+    if split is not None:
+        details["cache_write_tokens_details"] = split
+    first = {"prompt_tokens": 100_000, "completion_tokens": 10, "prompt_tokens_details": details}
+    entries = _then_an_edit_that_reads_nothing(first, prompt_tokens=100_000)
+    assert entries[1].cause == "history_edit" and entries[1].unread_write_tokens == 10_000
+    assert entries[1].unread_write_cost == pytest.approx(10_000 * surcharge / 1e6)
 
 
 def test_explain_counts_a_turn_s_12_hour_writes_as_written():

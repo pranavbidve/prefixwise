@@ -577,10 +577,11 @@ class PriceTable:
         return max(0.0, paid - read) / 1e6
 
     def write_surcharge(self, model: str, prompt_tokens: int, write_5m: int = 0, write_1h: int = 0,
-                        cache_write: int = 0) -> float | None:
+                        cache_write: int = 0, write_12h: int = 0) -> float | None:
         """USD paid to write these tokens into the cache above sending them uncached: Anthropic
-        0.25x input for 5 minutes, 1x for 1 hour; a provider billing writes at the input rate pays
-        none. None when a needed rate is unknown."""
+        0.25x input for 5 minutes, 1x for 1 hour; OpenAI 0.25x for 30 minutes (`cache_write`), 1.5x
+        for 12 hours (`write_12h`, at the row's 12-hour rate); a provider billing writes at the input
+        rate pays none. None when a needed rate is unknown."""
         rates = self.rates_for(model)
         if rates is None:
             return None
@@ -590,7 +591,8 @@ class PriceTable:
             return None
         total = 0.0
         for n, rate in ((write_5m, r.get("cache_write_5m", r.get("cache_write"))),
-                        (write_1h, r.get("cache_write_1h")), (cache_write, _single_write_rate(r))):
+                        (write_1h, r.get("cache_write_1h")), (cache_write, _single_write_rate(r)),
+                        (write_12h, _rate_12h(r))):
             if not n:
                 continue
             if rate == "input":
