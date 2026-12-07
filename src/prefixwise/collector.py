@@ -7,8 +7,10 @@ and writes the ledger. All conversation state lives here: the lanes, the snapsho
 API stitches to, the per-session facts. The edge keeps only what a request needs on its way out.
 
 One collector serves one ledger; `ingest` is serialized by one lock, which is the ordering
-guarantee a conversation needs (turn N is recorded before turn N+1 is compared with it). It never
-sees prompt text: a record is hashes, positions and counts.
+guarantee a conversation needs (turn N is recorded before turn N+1 is compared with it). Under it a
+turn is classified, its row handed to the ledger's writer thread (`Ledger.record` queues it; the
+queue is committed in order, in batches, off the request path), then its state kept: rows are in
+classification order. It never sees prompt text: a record is hashes, positions and counts.
 """
 
 from __future__ import annotations
@@ -35,6 +37,7 @@ from .prom import Metrics
 from .records import RecordError, TurnRecord
 
 SEEN_REQUESTS = 200_000  # request ids remembered for idempotent ingest (a retried batch adds no rows)
+UNWRITTEN_ROWS = 10_000  # rows the ledger refused, kept for a redelivery of their record (newest kept)
 # Seconds a turn may appear to have been sent before the compared turn ended and still count as
 # sequential: the two timestamps may come from different edges' clocks.
 CLOCK_SKEW = float(os.environ.get("PREFIXWISE_CLOCK_SKEW", "1.0"))
@@ -259,7 +262,14 @@ class Collector:
         self.snapshot_by_response: dict[str, RequestSnapshot] = _SnapshotMap(MAX_SESSIONS, snapshots)
         self.session_facts: dict[str, Facts] = _SessionMap(MAX_SESSIONS)
         self._seen: OrderedDict = OrderedDict()  # request ids ingested, for idempotent batches
-        self.stats = {"records": 0, "failures": 0, "duplicates": 0, "rejected": 0, "errors": 0, "concurrent": 0}
+        self.stats = {"records": 0, "failures": 0, "duplicates": 0, "rejected": 0, "errors": 0, "concurrent": 0,
+                      "unwritten": 0}
+        # Rows the ledger's writer could not commit (disk full, locked), by request id: counted, and
+        # written as they were judged if their record is delivered again (an edge's retry, the log).
+        # Its own lock, taken last and holding nothing: the ledger calls in with its lock held.
+        self._unwritten: OrderedDict = OrderedDict()
+        self._unwritten_lock = threading.Lock()
+        ledger.on_unwritten = self._row_refused
         # How long caches with no stated TTL have been seen to last (prefixwise.lifetime), seeded
         # from the ledger's recent turns so a restart does not forget it.
         self.lifetimes = LifetimeTracker()
@@ -303,6 +313,16 @@ class Collector:
         with self._lock:
             return self._ingest_locked(rec)
 
+    def _row_refused(self, entry: LedgerEntry, at: float, exc: Exception) -> None:
+        """The ledger's writer could not commit this row (it has said so on stderr): as on the proxy's
+        fail-open path, the request is counted as not recorded. Called by the ledger, under its lock."""
+        with self._unwritten_lock:
+            self.stats["unwritten"] += 1
+            if entry.request_id:
+                self._unwritten[entry.request_id] = (entry, at)
+                while len(self._unwritten) > UNWRITTEN_ROWS:
+                    self._unwritten.popitem(last=False)
+
     def seed_seen(self, request_ids) -> None:
         """Request ids already in the ledger (after a restart): their redelivery is a duplicate."""
         ids = [rid for rid in request_ids if rid]
@@ -321,13 +341,18 @@ class Collector:
 
         replay: records this collector (or its predecessor) already turned into rows, read again
         after a restart to rebuild the conversation state: no row, no metric, no agreement score,
-        and a duplicate check that only seeds the set."""
+        and a duplicate check that only seeds the set.
+
+        Answers once the batch's rows are committed, so a sender may count them as delivered (the log
+        acknowledges them); raises if the ledger refused any, and a redelivery of such a record writes
+        the row judged the first time (the conversation's state has moved on since)."""
         if not isinstance(items, list):
             raise RecordError("records must be a list")
         if len(items) > MAX_BATCH:
             raise RecordError(f"at most {MAX_BATCH} records per batch")
         accepted, duplicates, rejected = 0, 0, []
         replayed: set = set()
+        written: list = []  # request ids whose rows this batch handed to the ledger
         for i, item in enumerate(items):
             try:
                 rec = TurnRecord.from_dict(item)
@@ -353,7 +378,14 @@ class Collector:
                 continue
             with self._lock:
                 if rec.request_id in self._seen:
-                    duplicates += 1
+                    with self._unwritten_lock:
+                        again = self._unwritten.pop(rec.request_id, None)
+                    if again is None:
+                        duplicates += 1
+                        continue
+                    self.ledger.record(*again)
+                    written.append(rec.request_id)
+                    accepted += 1
                     continue
                 self._seen[rec.request_id] = None
                 while len(self._seen) > SEEN_REQUESTS:
@@ -375,10 +407,17 @@ class Collector:
                     with self._lock:  # nothing written: a retry of this record must not read as a duplicate
                         self._seen.pop(rec.request_id, None)
                     raise
+            written.append(rec.request_id)
             accepted += 1
         with self._lock:
             self.stats["duplicates"] += duplicates
             self.stats["rejected"] += len(rejected)
+        if written:
+            self.ledger.flush()
+            with self._unwritten_lock:
+                refused = sum(1 for rid in written if rid in self._unwritten)
+            if refused:
+                raise RuntimeError(f"the ledger refused {refused} row(s) of this batch; send it again")
         return {"accepted": accepted, "duplicates": duplicates, "rejected": rejected}
 
     def ingest_failure(self, rec: TurnRecord) -> LedgerEntry:
@@ -392,7 +431,7 @@ class Collector:
             status=rec.status, error=str(rec.error or f"http_{rec.status}")[:80], api=rec.api,
             stream=rec.stream, latency_ms=rec.latency_ms, overhead_ms=rec.overhead_ms)
         with self._lock:
-            self.ledger.record(entry)  # the row first, as for verdicts: a redelivery is then counted once
+            self.ledger.record(entry)  # queued in order, as for verdicts: a redelivery is then counted once
             self.stats["failures"] += 1
         self.metrics.observe(entry)
         return entry
@@ -430,9 +469,11 @@ class Collector:
         return None
 
     def _ingest_locked(self, rec: TurnRecord, write: bool = True) -> tuple[dict, LedgerEntry]:
-        """Classify against the conversation's previous turn, write the row, then commit the new
-        state. The row comes first: if the ledger refuses it, nothing has changed here, so the
-        record can be delivered again and compared with the same predecessor."""
+        """Classify against the conversation's previous turn, hand the row to the ledger's writer, then
+        commit the new state. The row comes first: rows are committed in the order they are handed
+        over, so in classification order. If `Ledger.record` raises, nothing has changed here, so the
+        record can be delivered again and compared with the same predecessor; a row the writer
+        refuses later is counted (`_row_refused`)."""
         provider, session_id, usage = rec.provider, rec.session_id, rec.usage
         prompt_tokens, cached = normalize_usage(provider, usage)
         native_reason, response_id, fps = rec.native_reason, rec.response_id, list(rec.blocks)
@@ -780,7 +821,7 @@ class Collector:
             lifetime_evidence = None  # a changed cache key explains the cold read, not the cache's lifetime
         entry.lifetime_evidence = lifetime_evidence
 
-        if write:  # the row first: a refused row leaves the state untouched for a redelivery
+        if write:  # the row first (queued): a row refused here leaves the state untouched for a redelivery
             self.ledger.record(entry)
             if lifetime_evidence is not None:  # only once written: a replay or a redelivery is not counted twice
                 self.lifetimes.observe(provider, rec.model, gap_seconds, hit=bool(lifetime_evidence))

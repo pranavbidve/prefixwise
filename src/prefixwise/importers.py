@@ -499,6 +499,7 @@ def import_claude_code(root: str | os.PathLike | None = None, ledger: Ledger | N
                 stats["imported"] += 1
                 stats["first"] = r.done if stats["first"] is None else min(stats["first"], r.done)
                 stats["last"] = r.done if stats["last"] is None else max(stats["last"], r.done)
+    ledger.flush()  # imported means committed
     return stats
 
 
@@ -693,4 +694,5 @@ def import_codex(root: str | os.PathLike | None = None, ledger: Ledger | None = 
             stats["imported"] += 1
             stats["first"] = r.done if stats["first"] is None else min(stats["first"], r.done)
             stats["last"] = r.done if stats["last"] is None else max(stats["last"], r.done)
+    ledger.flush()  # imported means committed
     return stats

@@ -2740,7 +2740,9 @@ def _transport_gauges(proxy) -> dict[str, tuple[str, float]]:
             "prefixwise_ingest_duplicates_total": ("Records seen twice (retried batches), skipped.", s["duplicates"]),
             "prefixwise_ingest_rejected_total": ("Records refused as malformed.", s["rejected"]),
             "prefixwise_ingest_concurrent_total": ("Turns sent before the compared turn ended (unknown).",
-                                                   s["concurrent"])}
+                                                   s["concurrent"]),
+            "prefixwise_ingest_unwritten_total": ("Rows the ledger refused (disk full, locked): not recorded.",
+                                                  s["unwritten"])}
 
 
 def make_handler(proxy: PrefixwiseProxy):
