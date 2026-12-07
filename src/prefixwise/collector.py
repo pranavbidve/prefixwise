@@ -20,7 +20,7 @@ import threading
 import time
 from collections import OrderedDict
 
-from .classifier import (PROVIDER_SWITCHED, UNSEEN_PARENT, UNSEEN_THREAD, same_block, Classification, MissCause, RequestSnapshot, classify, first_divergence,
+from .classifier import (FORGOTTEN_PARENT, PROVIDER_SWITCHED, UNSEEN_PARENT, UNSEEN_THREAD, same_block, Classification, MissCause, RequestSnapshot, classify, first_divergence,
                          served_all)
 from .details import Facts, detail_for, last_block_marked, last_marker_shared, marked_tokens, shared_breakpoint
 from .diagnostics import AgreementScorer
@@ -57,6 +57,17 @@ LANE_THREADS = max(1, int(os.environ.get("PREFIXWISE_LANE_THREADS", "64")))
 LANE_BLOCKS = max(0, int(os.environ.get("PREFIXWISE_LANE_BLOCKS", "16000")))
 LANE_THREADS_FLOOR = 8
 _CONVERSATION = ("messages", "tool_results", "user")
+# The snapshots kept per session (its latest turn) and per Responses id (so a later turn that names
+# it can be judged) are bounded by bytes as well as by count: without it, 10,000 long turns each could
+# take gigabytes. Estimated at BLOCK_BYTES for each distinct block they hold between them (a turn kept
+# in both, or one that continues a response and shares its blocks, counts once) and a pointer for each
+# block of each snapshot. (Measured: about 1 kB a block, this budget's own bookkeeping included, for
+# records received by `prefixwise collect`; 60 Responses turns of 101 blocks took 6.4 MB.) Past the
+# budget the least recently stored entry of either is forgotten, never the turn just stored; a turn
+# that would have been compared with a forgotten one is then `unknown`, as for a parent never seen.
+# Default 256 MB, about 270,000 blocks.
+BLOCK_BYTES = 1000
+SNAPSHOT_BYTES = max(0, int(os.environ.get("PREFIXWISE_SNAPSHOT_BYTES", str(256 * 1024 * 1024))))
 
 
 class _SessionMap(OrderedDict):
@@ -71,6 +82,71 @@ class _SessionMap(OrderedDict):
         self.move_to_end(key)
         while len(self) > self.limit:
             self.popitem(last=False)
+
+
+class _SnapshotBudget:
+    """The bytes the snapshot maps sharing it hold between them (SNAPSHOT_BYTES, above), and the
+    order their entries were stored in, so the least recently stored of any map goes first."""
+
+    def __init__(self):
+        self.order: OrderedDict = OrderedDict()  # (id(map), key) -> (map, key)
+        self.snapshots: dict[int, int] = {}  # id(snapshot) -> entries holding it
+        self.blocks: dict[int, int] = {}  # id(block) -> snapshots holding it
+        self.bytes = 0
+
+    @staticmethod
+    def _hold(counts: dict, obj, step: int) -> bool:
+        """Count one more (step 1) or one fewer (-1) holder of obj: whether it was the first or the last."""
+        n = counts.get(id(obj), 0) + step
+        if n:
+            counts[id(obj)] = n
+        else:
+            del counts[id(obj)]
+        return n == (step > 0)
+
+    def _count(self, snapshot, step: int) -> None:
+        if not self._hold(self.snapshots, snapshot, step):
+            return  # another entry holds the same snapshot
+        self.bytes += step * 8 * len(snapshot.blocks)  # its list's pointers
+        for block in snapshot.blocks:
+            if self._hold(self.blocks, block, step):
+                self.bytes += step * BLOCK_BYTES
+
+    def stored(self, snapshots: "_SnapshotMap", key, old, value) -> None:
+        if old is not None:
+            self._count(old, -1)
+        self._count(value, 1)
+        self.order[(id(snapshots), key)] = (snapshots, key)
+        self.order.move_to_end((id(snapshots), key))
+        kept = self.snapshots[id(value)]  # its entries: the turn just stored is never forgotten
+        while self.bytes > SNAPSHOT_BYTES and len(self.order) > kept:
+            where, oldest = next(iter(self.order.values()))
+            if where[oldest] is value:
+                self.order.move_to_end((id(where), oldest))
+            else:
+                self.dropped(where, oldest, OrderedDict.pop(where, oldest))
+
+    def dropped(self, snapshots: "_SnapshotMap", key, value) -> None:
+        del self.order[(id(snapshots), key)]
+        self._count(value, -1)
+
+
+class _SnapshotMap(_SessionMap):
+    """A _SessionMap of RequestSnapshots whose blocks count toward a byte budget shared with others."""
+
+    def __init__(self, limit: int, budget: _SnapshotBudget):
+        super().__init__(limit)
+        self.budget = budget
+
+    def __setitem__(self, key, value):
+        old = OrderedDict.get(self, key)
+        super().__setitem__(key, value)
+        self.budget.stored(self, key, old, value)
+
+    def popitem(self, last=True):
+        key, value = super().popitem(last)
+        self.budget.dropped(self, key, value)
+        return key, value
 
 
 class _Lane:
@@ -176,10 +252,11 @@ class Collector:
         # model_switch), when it was seen, its last response id and its request facts; per
         # Responses id, the snapshot a stitched turn continues.
         self.lane_threads: dict[tuple, _Lane] = _SessionMap(MAX_SESSIONS)
-        self.last_snapshot: dict[str, RequestSnapshot] = _SessionMap(MAX_SESSIONS)
+        snapshots = _SnapshotBudget()  # the two snapshot maps share one byte budget
+        self.last_snapshot: dict[str, RequestSnapshot] = _SnapshotMap(MAX_SESSIONS, snapshots)
         self.last_seen: dict[str, float] = _SessionMap(MAX_SESSIONS)
         self.last_response_id: dict[str, str] = _SessionMap(MAX_SESSIONS)
-        self.snapshot_by_response: dict[str, RequestSnapshot] = _SessionMap(MAX_SESSIONS)
+        self.snapshot_by_response: dict[str, RequestSnapshot] = _SnapshotMap(MAX_SESSIONS, snapshots)
         self.session_facts: dict[str, Facts] = _SessionMap(MAX_SESSIONS)
         self._seen: OrderedDict = OrderedDict()  # request ids ingested, for idempotent batches
         self.stats = {"records": 0, "failures": 0, "duplicates": 0, "rejected": 0, "errors": 0, "concurrent": 0}
@@ -368,7 +445,7 @@ class Collector:
         lane = (session_id, rec.model)
         state = self.lane_threads.get(lane)
         identity = _identity(fps)
-        new_thread, interleaved, parent_facts = False, False, None
+        new_thread, interleaved, parent_facts, forgotten = False, False, None, False
         prior_latest = state.latest if state is not None else None
         prior_threads = len(state.threads) if state is not None else 0  # before this turn is added
         if state is not None:
@@ -394,11 +471,14 @@ class Collector:
             # First turn on this model: FIRST_WRITE for a new session, else
             # MODEL_SWITCH (the classifier compares models first).
             prev = self.last_snapshot.get(session_id)
+            # (a session still known whose latest turn was forgotten for the snapshot budget: nothing to compare)
+            forgotten = (not stitched and not rec.thread_start_unseen and prev is None
+                         and session_id in self.last_seen)
             gap_seconds = max(0.0, started - self.last_seen[session_id]) if session_id in self.last_seen else None
             cache_age = None  # another model's turn: no cache entry of this model to age
             concurrent = late = False
             earlier, parent_sent = None, None
-        unknown_parent = concurrent_verdict = False
+        unknown_parent, concurrent_verdict = forgotten, False
         # An Anthropic thread's continue request whose thread this edge never saw start: its blocks are
         # only its new messages. Nothing about its history is judged, and it leaves no state behind.
         unseen_thread = bool(rec.thread_start_unseen)
@@ -472,7 +552,8 @@ class Collector:
                 why = f"{point}: a rewind, a replay or a late record (when that turn was sent is not known)"
             early = classify(prev, curr, native_reason=native_reason, earlier_point=why)
         if unknown_parent:
-            result = Classification(MissCause.UNKNOWN, None, UNSEEN_PARENT, native_reason=native_reason)
+            result = Classification(MissCause.UNKNOWN, None, UNSEEN_PARENT if stitched else FORGOTTEN_PARENT,
+                                    native_reason=native_reason)
         elif unseen_thread:
             result = Classification(MissCause.UNKNOWN, None, UNSEEN_THREAD, native_reason=native_reason)
             # (compared with nothing: no gap, no age, no previous turn's figures)

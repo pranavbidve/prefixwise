@@ -62,6 +62,19 @@ def test_unknowns_not_known_to_be_misses_are_left_out(tmp_path):
     assert share["uncached_tokens"] == 9_900 and share["of_uncached_tokens"] == 19_900
 
 
+
+def test_a_turn_whose_parent_was_forgotten_for_the_snapshot_budget_is_left_out(tmp_path):
+    """Found by review: a session's turn whose latest turn was forgotten (PREFIXWISE_SNAPSHOT_BYTES) is
+    `unknown` with nothing to compare, hit or miss, like a turn continuing a response never seen."""
+    from prefixwise.classifier import FORGOTTEN_PARENT
+    led = Ledger(str(tmp_path / "l.db"))
+    _rec(led, "first_write", 10_000, 0, legit=True)
+    _rec(led, "unknown", 10_000, 9_900, evidence=FORGOTTEN_PARENT + "; compared with nothing")  # probably a hit
+    assert findings(led)["unexplained_share"] is None
+    _rec(led, "unknown", 10_000, 100, evidence="prefix reusable but cache_read low")  # a real one
+    share = findings(led)["unexplained_share"]
+    assert share["requests"] == 1 and share["of_misses"] == 2
+
 def test_blind_rows_are_found_with_text_appended_to_their_evidence(tmp_path):
     """Found by review: the collector appends to the evidence (an interleaved conversation, a detail),
     so the blind check must match the start, not the whole string."""

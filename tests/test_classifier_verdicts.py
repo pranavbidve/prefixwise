@@ -1096,6 +1096,134 @@ def test_a_late_responses_record_is_still_found_by_the_turn_that_continues_it():
     assert got[2].cause == "none" and "never saw" not in got[2].evidence
 
 
+# -- long sessions: the snapshots kept per session and per response are held to a byte budget ----
+
+LONG = {"model": "gpt-5.6", "instructions": "You are helpful. " * 400}
+
+
+def long_turn(session, i, items=40):
+    """A Responses turn that sends its whole input: `items` messages of its own."""
+    return {**LONG, "input": [{"role": "user", "content": f"session {session} item {i}.{k} " * 20} for k in range(items)]}
+
+
+def responses_sessions(sink, n, items=40):
+    """n sessions of one long turn each (resp_0 ... resp_{n-1}), one after another."""
+    edge = Edge()
+    for i in range(n):
+        sink.ingest(edge.record("openai", long_turn(i, 0, items), {"x-prefixwise-session-id": f"s{i}"},
+                                T0 + 10 * i, T0 + 10 * i + 5, responses_usage(4000, 0), api="responses",
+                                response_id=f"resp_{i}"))
+    return edge
+
+
+def test_long_responses_turns_are_held_to_a_byte_budget(monkeypatch):
+    """Each Responses turn is kept by its response id and as its session's latest snapshot, capped by
+    count alone: 10,000 long turns could take gigabytes. Their blocks now share a byte budget (about
+    1 kB a block); past it the least recently stored are forgotten, the newest kept."""
+    from prefixwise import collector as module
+
+    assert module.SNAPSHOT_BYTES == 256 * 1024 * 1024 and module.BLOCK_BYTES == 1000
+    sink = collector()
+    responses_sessions(sink, 20)
+    assert len(sink.snapshot_by_response) == len(sink.last_snapshot) == 20      # far inside the default budget
+    per_turn = len(sink.snapshot_by_response["resp_0"].blocks) * module.BLOCK_BYTES
+    # (one turn in both maps is one turn's blocks; each snapshot's own list of them adds a little)
+    monkeypatch.setattr(module, "SNAPSHOT_BYTES", int(per_turn * 12.5))
+    sink = collector()
+    responses_sessions(sink, 20)
+    assert list(sink.snapshot_by_response) == [f"resp_{i}" for i in range(8, 20)]  # the twelve newest
+    assert list(sink.last_snapshot) == [f"s{i}" for i in range(8, 20)]
+    monkeypatch.setattr(module, "SNAPSHOT_BYTES", 0)
+    sink = collector()
+    responses_sessions(sink, 20)
+    assert list(sink.snapshot_by_response) == ["resp_19"] and list(sink.last_snapshot) == ["s19"]  # never the turn just stored
+
+
+def stitched_session(sink, turns, session="s", start=0):
+    """One conversation of `turns` Responses turns, each continuing the one before by its id."""
+    edge, out = Edge(), []
+    for t in range(turns):
+        body = {**LONG, "input": [{"role": "user", "content": f"{session} question {t}.{k} " * 20} for k in range(2)]}
+        if t:
+            body["previous_response_id"] = f"{session}_{t - 1}"
+        sent = T0 + start + 10 * t
+        out.append(sink.ingest(edge.record("openai", body, {"x-prefixwise-session-id": session}, sent, sent + 5,
+                                           responses_usage(2100 + 100 * t, 1920 if t else 0), api="responses",
+                                           response_id=f"{session}_{t}"))[1])
+    return out
+
+
+def test_a_turn_that_continues_a_response_costs_only_its_new_blocks(monkeypatch):
+    """A turn that continues a response holds that response's blocks, not copies: a long stitched
+    conversation counts each block once, so it is not forgotten, nor does it crowd others out, long
+    before it holds what its turns' lengths add up to."""
+    from prefixwise import collector as module
+
+    sink = collector()
+    stitched_session(sink, 30)
+    distinct = {id(b) for s in sink.snapshot_by_response.values() for b in s.blocks}
+    summed = sum(len(s.blocks) for s in sink.snapshot_by_response.values())
+    assert summed > 5 * len(distinct)
+    monkeypatch.setattr(module, "SNAPSHOT_BYTES", 2 * len(distinct) * module.BLOCK_BYTES)
+    sink = collector()
+    stitched_session(sink, 30)
+    assert len(sink.snapshot_by_response) == 30
+
+
+def test_a_turn_that_continues_a_forgotten_response_is_unknown_as_for_one_never_seen(monkeypatch):
+    """Forgetting a snapshot never invents a cause: a turn that continues a forgotten response is
+    `unknown`, exactly as when its parent was never seen, and the sessions still remembered are
+    judged as they were without the budget."""
+    from prefixwise import collector as module
+    from prefixwise.classifier import UNSEEN_PARENT
+
+    def verdicts(budget):
+        monkeypatch.setattr(module, "SNAPSHOT_BYTES", budget)
+        sink = collector()
+        stitched_session(sink, 3, session="a")
+        edge = responses_sessions(sink, 20)
+        per_turn = len(sink.snapshot_by_response["resp_19"].blocks) * module.BLOCK_BYTES
+
+        def go_on(session, parent, sent):
+            body = {**LONG, "previous_response_id": parent, "input": [{"role": "user", "content": "go on"}]}
+            return sink.ingest(edge.record("openai", body, {"x-prefixwise-session-id": session}, T0 + sent,
+                                           T0 + sent + 5, responses_usage(4100, 3968), api="responses"))[1]
+        return go_on("a", "a_2", 300), go_on("s19", "resp_19", 310), per_turn
+
+    a, s19, per_turn = verdicts(module.SNAPSHOT_BYTES)
+    assert a.cause == s19.cause == "none"                       # everything remembered
+    a, kept, _ = verdicts(per_turn * 5)
+    assert a.cause == "unknown" and a.evidence == UNSEEN_PARENT and a.avoidable_tokens == 0
+    assert (kept.cause, kept.evidence) == (s19.cause, s19.evidence)
+
+
+def test_a_session_whose_latest_turn_was_forgotten_is_unknown_on_another_model_never_a_first_write(monkeypatch):
+    """A session's first turn on another model is compared with its latest turn on any model
+    (model_switch). When that snapshot was forgotten for the budget, the session is still known: its
+    turn is not a first write, and is left `unknown` as a turn whose parent was never seen."""
+    from prefixwise import collector as module
+    from prefixwise.classifier import FORGOTTEN_PARENT
+
+    def switched(budget):
+        monkeypatch.setattr(module, "SNAPSHOT_BYTES", budget)
+        sink, edge = collector(), Edge()
+        chat_turn = lambda session, model, i, sent, usage: sink.ingest(edge.record(  # noqa: E731
+            "openai", {"model": model, "messages": [AGENT] + [{"role": "user", "content": f"{session} {i}.{k} " * 20}
+                                                          for k in range(40)]},
+            {"x-prefixwise-session-id": session}, T0 + sent, T0 + sent + 5, usage))[1]
+        chat_turn("a", "gpt-5.6", 0, 0, gpt(4000, 0))
+        for i in range(20):
+            chat_turn(f"s{i}", "gpt-5.6", i, 10 + 10 * i, gpt(4000, 0))
+        per_turn = len(sink.last_snapshot["s19"].blocks) * module.BLOCK_BYTES
+        return chat_turn("a", "gpt-5.6-terra", 1, 300, gpt(4000, 0)), chat_turn("s19", "gpt-5.6-terra", 1, 310, gpt(4000, 0)), per_turn
+
+    a, s19, per_turn = switched(module.SNAPSHOT_BYTES)
+    assert a.cause == s19.cause == "model_switch"
+    a, kept, _ = switched(per_turn * 5)
+    assert a.cause == "unknown" and a.evidence == FORGOTTEN_PARENT and a.avoidable_tokens == 0
+    assert (kept.cause, kept.evidence) == (s19.cause, s19.evidence)
+
+
 # -- a conversation whose history is rewritten is still reported -----------------------------------
 
 def trimmed(headers, system=AGENT, first=gpt(3300, 0), later=gpt(3300, 1408), turns=20, keep=6):
