@@ -1,6 +1,6 @@
 # Data first: what Prefixwise records, how metrics are defined, how they get out
 
-Design note, 2026-11-07, with the schema kept current (10).
+Design note, 2026-11-07, with the schema kept current (11).
 
 ## Principles
 
@@ -34,7 +34,7 @@ Design note, 2026-11-07, with the schema kept current (10).
 7. **Never prompt text.** Rows hold counts, causes, hashes and the caller's own labels.
    Exports never include block hashes.
 
-## Facts per request (schema 10; a field says the schema it came with when later than 3)
+## Facts per request (schema 11; a field says the schema it came with when later than 3)
 
 Already recorded: session, agent, task, provider, model, cause, legit, prompt/cached/
 completion tokens, avoidable tokens and cost, cost and price date, native reason, fixes
@@ -51,6 +51,7 @@ Added (observed today, previously dropped):
 | `gap_seconds` | idle time: from the end of the turn this request was compared with to this request being sent. A stated TTL is compared with the entry's age instead (`cache_age_seconds`) |
 | `evidence`, `secondary_causes` | why the verdict was given, in Prefixwise's own words |
 | `divergence_role`, `divergence_index` | where the prompt first changed (system, tools, messages, ...) |
+| `divergence_offset`, `divergence_span` (schema 11) | where inside that block, when it is a system prompt or a tool of 2 KB or more whose content changed: the byte offset and length of the first segment (a line, or a few short lines, or a piece of a long one; at most 256 per block) that differs, in the block's canonical JSON (the text in quotes, a line break as the two bytes `\n`). `prefixwise report --session` shows it as `system[0] @ 28,410–28,470 B`. Found from segment digests keyed with a random salt the edge makes when it starts and never writes or sends, so only when one process fingerprinted both turns; empty otherwise (never a guess), on other blocks, and on older rows. A sink row carries the keys only when they have a value |
 | `schema_version` | rows say which schema wrote them |
 | `cache_ttl_seconds` (schema 5) | the request's own cache lifetime: what its write was granted, or asked for (Anthropic 300 or 3,600; the `X-Prefixwise-Cache-Ttl` header; empty when unknown): what the 5-minute vs 1-hour advice reads |
 | `unread_write_tokens`, `unread_write_cost` (schema 6) | a miss of the same conversation that replaced the prefix (or let it expire) and did not read back the previous turn's cache write, in whole or in part: a read that stops inside the stable system+tools prefix leaves the whole write unread. The tokens written and never read, and the surcharge paid to write them above sending them uncached (`prefixwise report`: "cache writes never read"; not part of avoidable cost) |
@@ -131,7 +132,8 @@ CREATE TABLE prefixwise.entries (
     unread_write_cost Nullable(Float64), cost_cache_read Nullable(Float64), cost_input Nullable(Float64),
     cost_cache_write Nullable(Float64), cost_output Nullable(Float64), lifetime_evidence Nullable(UInt8),
     cache_age_seconds Nullable(Float64), missed_tokens Nullable(Int64), missed_cost Nullable(Float64),
-    priced_model Nullable(String), schema_version Int64, recorded_at Float64
+    priced_model Nullable(String), divergence_offset Nullable(Int64), divergence_span Nullable(Int64),
+    schema_version Int64, recorded_at Float64
 ) ENGINE = MergeTree ORDER BY (model, recorded_at);
 ```
 
@@ -148,6 +150,7 @@ and NULL when it is off):
 | `cache_age_seconds` | 9 | every turn after a session's first on its model: most rows |
 | `missed_tokens`, `missed_cost` | 9 | an expiry (`ttl_expired`) that gets a figure: Anthropic rows only today |
 | `priced_model` | 10 | Azure rows of deployments declared in a Data Zone or with a model |
+| `divergence_offset`, `divergence_span` | 11 | a change inside a system prompt or tool of 2 KB or more, located by the edge that saw both turns |
 
 So a table needs every column of the first version, and each later column before the first row with a value for
 it arrives. What happens to a row that names a column the table lacks depends on ClickHouse's
@@ -157,7 +160,7 @@ after you add it. Off, ClickHouse refuses the whole insert (error 117, "Unknown 
 JSONEachRow format"), which the sink treats as a permanent error: it drops the batch and counts it (`dropped`),
 every row in it, also those that had no such value. Those rows are still in the ledger (`prefixwise export`).
 
-To bring a table from any earlier version of the statement to schema 10:
+To bring a table from any earlier version of the statement to schema 11:
 
 ```sql
 ALTER TABLE prefixwise.entries
@@ -166,11 +169,12 @@ ALTER TABLE prefixwise.entries
     ADD COLUMN IF NOT EXISTS lifetime_evidence Nullable(UInt8),
     ADD COLUMN IF NOT EXISTS cache_age_seconds Nullable(Float64), ADD COLUMN IF NOT EXISTS missed_tokens Nullable(Int64),
     ADD COLUMN IF NOT EXISTS missed_cost Nullable(Float64),
-    ADD COLUMN IF NOT EXISTS priced_model Nullable(String);
+    ADD COLUMN IF NOT EXISTS priced_model Nullable(String),
+    ADD COLUMN IF NOT EXISTS divergence_offset Nullable(Int64), ADD COLUMN IF NOT EXISTS divergence_span Nullable(Int64);
 ```
 
-The JSONL sink writes every key on every line, null when empty, except `priced_model`, which is written only
-with a value. A sink of your own (a `LedgerSink` passed to `Ledger.add_sink`) still receives every field of the
+The JSONL sink writes every key on every line, null when empty, except `priced_model`, `divergence_offset` and
+`divergence_span`, which are written only with a value. A sink of your own (a `LedgerSink` passed to `Ledger.add_sink`) still receives every field of the
 entry, the later columns included as None when empty, so if it inserts into a table it must handle the newer
 columns itself: add them to the table, or leave them out of its rows while they are None.
 

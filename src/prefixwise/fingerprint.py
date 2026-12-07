@@ -24,6 +24,13 @@ hashes per block:
   whitespace alone (the ``whitespace_only`` detail), as a formatter or a
   serializer does.
 
+A system or tool block of SEGMENT_MIN_BYTES or more also carries
+``segments``: short digests of its lines (block_segments), keyed with a
+random salt that lives only in this process, so the collector in the
+same process can say where inside the block a change is
+(segment_span). They are not hashes of the block: they never decide a
+cause, never leave the process and are left out of a block's equality.
+
 Hashes are stored, never raw prompts, by default.
 
 Privacy: a bare hash of a short or predictable block (a four-word user
@@ -48,6 +55,7 @@ import hashlib
 import hmac as hmac_mod
 import json
 import re
+import secrets
 import threading
 import unicodedata
 from collections import OrderedDict
@@ -347,6 +355,90 @@ def _hash(data: bytes, hmac_key: bytes | None) -> str:
     return hashlib.sha256(data).hexdigest()
 
 
+# Segment digests: where inside a large block a change is. A system prompt or a tool of
+# SEGMENT_MIN_BYTES or more (canonical bytes) is cut into segments: its lines (a line break is the
+# two-character escape in its JSON), a long line in pieces, short ones merged, each at most `grain`
+# bytes. `grain` is a power of two chosen from the block's length so a block has at most about
+# SEGMENT_MAX segments (the last one takes whatever is left beyond that). Each segment gets a short
+# HMAC with _SEGMENT_SALT, a random key made when the process starts, never written anywhere and
+# never sent: a digest of a short line ("Be concise.") is then not guessable from a dictionary, with
+# or without a per-install key. SEGMENT_SALT_ID, an unrelated random id, travels with the digests,
+# so two blocks are compared segment by segment only when one process made both. The cuts depend
+# only on the bytes before them, so two blocks that agree up to a point are cut alike up to there.
+SEGMENT_MIN_BYTES = 2048
+SEGMENT_MAX = 256
+SEGMENT_ROLES = frozenset(("system", "system_dynamic", "tools"))
+SEGMENT_CACHE_ENTRIES = 1024  # memoised by canonical hash; an entry is at most ~5 kB
+_SEGMENT_MIN_GRAIN = 64
+_SEGMENT_DIGEST_HEX = 12  # 48 bits: enough to tell two segments of one block apart
+_SEGMENT_SALT = secrets.token_bytes(32)
+SEGMENT_SALT_ID = secrets.token_hex(8)
+
+
+def _segment_ends(canon: bytes, grain: int) -> list[int]:
+    """The end offset of each segment of canonical bytes (see above)."""
+    ends: list[int] = []
+    start = pos = 0
+    n = len(canon)
+    while pos < n:
+        nl = canon.find(b"\\n", pos)
+        line_end = n if nl < 0 else nl + 2
+        while pos < line_end:  # the line, in pieces of at most `grain` bytes
+            piece_end = min(line_end, pos + grain)
+            if piece_end - start > grain:  # the open segment is full: close it before this piece
+                ends.append(pos)
+                start = pos
+            pos = piece_end
+    ends.append(n)
+    if len(ends) > SEGMENT_MAX:
+        ends = ends[:SEGMENT_MAX - 1] + [n]
+    return ends
+
+
+def block_segments(canon: bytes) -> str:
+    """A block's segment digests, as BlockFingerprint.segments holds them:
+    `salt id/grain/end.digest,end.digest,...`, ends in bytes from the start of the canonical bytes."""
+    grain = _SEGMENT_MIN_GRAIN
+    while grain * SEGMENT_MAX < 2 * len(canon):
+        grain *= 2
+    salt, out, start = _SEGMENT_SALT, [], 0
+    for end in _segment_ends(canon, grain):
+        digest = hmac_mod.new(salt, canon[start:end], hashlib.sha256).hexdigest()[:_SEGMENT_DIGEST_HEX]
+        out.append(f"{end}.{digest}")
+        start = end
+    return f"{SEGMENT_SALT_ID}/{grain}/{','.join(out)}"
+
+
+def _parse_segments(segments: str) -> tuple[str, str, list[tuple[int, str]]] | None:
+    try:
+        salt_id, grain, body = segments.split("/")
+        pairs = [(int(end), digest) for end, digest in (p.split(".") for p in body.split(","))]
+    except ValueError:
+        return None
+    return salt_id, grain, pairs
+
+
+def segment_span(old: str, new: str) -> tuple[int, int] | None:
+    """(offset, length) in bytes of the first segment of `new` that differs from `old`, the two being
+    one block's segment digests on two turns; the first changed byte is in it. None when either has
+    none, they were made under different salts or grains, or they do not differ: no range, never a
+    wrong one. A block cut short at a segment's end gives the offset where it ends, with length 0."""
+    a, b = _parse_segments(old) if old else None, _parse_segments(new) if new else None
+    if a is None or b is None or a[:2] != b[:2]:
+        return None
+    a_segs, b_segs = a[2], b[2]
+    start = 0
+    for (a_end, a_digest), (b_end, b_digest) in zip(a_segs, b_segs):
+        if (a_end, a_digest) != (b_end, b_digest):
+            return start, b_end - start
+        start = b_end
+    if len(b_segs) > len(a_segs):
+        return start, b_segs[len(a_segs)][0] - start
+    if len(b_segs) < len(a_segs):
+        return start, 0
+    return None
+
+
 @dataclass
 class BlockFingerprint:
     role: str
@@ -374,6 +466,11 @@ class BlockFingerprint:
     # (unspaced_text), keyed like the others. Only says that a changed block changed in whitespace alone;
     # "" from an edge older than this field (0.13.0 and before), which then gets no such detail.
     unspaced: str = ""
+    # A large system or tool block's segment digests (block_segments), keyed with this process's salt:
+    # where inside the block a change is (segment_span). "" for every other block. Not part of the
+    # block's identity (two fingerprints of one block compare equal under any salt), and not on the
+    # wire: TurnRecord.to_dict leaves it out.
+    segments: str = field(default="", compare=False, repr=False)
 
 
 @dataclass
@@ -383,6 +480,7 @@ class Fingerprinter:
     hmac_key: bytes | None = None
     _masked_cache: OrderedDict = field(default_factory=OrderedDict, repr=False, compare=False)
     _cache_lock: threading.Lock = field(default_factory=threading.Lock, repr=False, compare=False)
+    _segment_cache: OrderedDict = field(default_factory=OrderedDict, repr=False, compare=False)
 
     def _derived(self, canon: bytes, canon_hash: str) -> tuple[str, tuple[str, ...], str]:
         """(masked hash, kinds of volatile value found, unspaced hash), memoised by canonical hash."""
@@ -405,6 +503,21 @@ class Fingerprinter:
                 self._masked_cache.popitem(last=False)
         return entry
 
+    def _segments(self, canon: bytes, canon_hash: str) -> str:
+        """block_segments(canon), memoised by canonical hash (and salt: a test can change it)."""
+        key = (SEGMENT_SALT_ID, canon_hash)
+        with self._cache_lock:
+            hit = self._segment_cache.get(key)
+            if hit is not None:
+                self._segment_cache.move_to_end(key)
+                return hit
+        segments = block_segments(canon)
+        with self._cache_lock:
+            self._segment_cache[key] = segments
+            if len(self._segment_cache) > SEGMENT_CACHE_ENTRIES:
+                self._segment_cache.popitem(last=False)
+        return segments
+
     def fingerprint_block(self, role: str, index: int, value: object) -> BlockFingerprint:
         if role == "soft_tokens":
             # Never hash soft-token content as text: hash type + count only.
@@ -422,10 +535,13 @@ class Fingerprinter:
         key = self.hmac_key
         canon_hash = _hash(canon, key)
         masked, kinds, unspaced = self._derived(canon, canon_hash)
+        segments = (self._segments(canon, canon_hash)
+                    if role in SEGMENT_ROLES and len(canon) >= SEGMENT_MIN_BYTES else "")
         return BlockFingerprint(
             role=role, index=index,
             raw=_hash(raw, key), canonical=canon_hash, masked=masked,
             byte_length=len(raw), hmac=bool(key), volatile=list(kinds), unspaced=unspaced,
+            segments=segments,
         )
 
     def fingerprint_blocks(self, blocks: list[tuple[str, object]]) -> list[BlockFingerprint]:

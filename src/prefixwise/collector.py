@@ -771,6 +771,7 @@ class Collector:
             evidence=result.evidence,
             secondary_causes=",".join(c.value for c in result.secondary) or None,
             divergence_role=div["role"] if div else None, divergence_index=div["index"] if div else None,
+            divergence_offset=div.get("offset") if div else None, divergence_span=div.get("span") if div else None,
             detail=detail, cache_ttl_seconds=rec.ttl_seconds, overhead_ms=rec.overhead_ms,
             cache_age_seconds=cache_age,
             # on Azure, `model` is the deployment as sent: the id priced is kept for the report

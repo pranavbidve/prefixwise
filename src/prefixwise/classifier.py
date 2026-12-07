@@ -29,7 +29,7 @@ from dataclasses import dataclass, field
 from enum import Enum
 
 from . import gemini
-from .fingerprint import BlockFingerprint
+from .fingerprint import BlockFingerprint, segment_span
 
 
 class MissCause(str, Enum):
@@ -1069,7 +1069,10 @@ def classify_first_divergence(changed_role: str | None, *, model_changed: bool =
 def first_divergence(prev: list, curr: list, engine: bool = False) -> dict | None:
     """Locate the first block, in prefix order, where two requests differ. Behind a self-hosted
     engine the chat template renders the system prompt before the tools, as `_first_change` reads
-    them; the index stays the block's position in the request."""
+    them; the index stays the block's position in the request. For a large system or tool block
+    whose content changed, `offset` and `span` say where in it, in bytes of its canonical JSON
+    (the first segment that differs; fingerprint.segment_span), when both turns carry segment
+    digests made by one process."""
     if engine:
         rank = {"system": 0, "system_dynamic": 0, "tools": 1}
         prev = sorted(prev, key=lambda b: rank.get(b.role, 2))
@@ -1090,7 +1093,11 @@ def first_divergence(prev: list, curr: list, engine: bool = False) -> dict | Non
             kind = "only volatile values changed (dates, times, ids, numbers)"
         else:
             kind = "content changed"
-        return {"index": i, "role": a.role, "kind": kind}
+        out = {"index": i, "role": a.role, "kind": kind}
+        span = segment_span(getattr(a, "segments", ""), getattr(b, "segments", ""))
+        if span is not None:
+            out["offset"], out["span"] = span
+        return out
     if len(curr) > len(prev):
         return {"index": len(prev), "role": curr[len(prev)].role,
                 "kind": "appended after the previous request (normal growth, not a divergence)"}

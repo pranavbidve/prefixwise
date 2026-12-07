@@ -67,6 +67,33 @@ def test_old_ledger_file_is_migrated(tmp_path):
     assert sum(r["requests"] for r in led.rollup_by_cause()) == 2  # old row kept
 
 
+def test_a_schema_10_ledger_gains_the_divergence_range_columns(tmp_path):
+    import sqlite3
+
+    from prefixwise.ledger import _MIGRATIONS, SCHEMA_VERSION
+
+    assert SCHEMA_VERSION == 11
+    path = tmp_path / "v10.db"
+    conn = sqlite3.connect(path)
+    conn.execute("""CREATE TABLE entries (id INTEGER PRIMARY KEY AUTOINCREMENT,
+        session_id TEXT, agent_id TEXT, provider TEXT, model TEXT, cause TEXT, legit INTEGER,
+        prompt_tokens INTEGER, cached_tokens INTEGER, avoidable_tokens INTEGER,
+        avoidable_cost REAL, task_success INTEGER, native_reason TEXT, classifier_version TEXT)""")
+    for col, typ in _MIGRATIONS.items():
+        if col not in ("divergence_offset", "divergence_span"):  # schema 10's columns
+            conn.execute(f"ALTER TABLE entries ADD COLUMN {col} {typ}")
+    conn.execute("INSERT INTO entries (session_id, cause, prompt_tokens, divergence_role, divergence_index, "
+                 "schema_version, recorded_at) VALUES ('s', 'system_edit', 10, 'system', 0, 10, 1)")
+    conn.commit()
+    conn.close()
+    led = Ledger(str(path))
+    led.record(entry(session_id="s", cause="system_edit", divergence_role="system", divergence_index=0,
+                     divergence_offset=28_410, divergence_span=60), at=2)
+    old, new = led.turns("s")
+    assert old["divergence_offset"] is None and old["first_changed"] == "system[0]"
+    assert new["schema_version"] == 11 and new["first_changed"] == "system[0] @ 28,410–28,470 B"
+
+
 def test_rollup_by_cause():
     led = Ledger()
     led.record(entry(cause="volatile_system", avoidable_tokens=800))

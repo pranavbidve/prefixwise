@@ -87,6 +87,9 @@ def test_the_collector_refuses_what_it_cannot_read():
                                                    "masked": "y", "byte_length": 1}]})
     with pytest.raises(RecordError):
         TurnRecord.from_dict("not an object")
+    with pytest.raises(RecordError):  # segment digests never travel as a block key (in-process only)
+        TurnRecord.from_dict({**good, "blocks": [{"role": "system", "index": 0, "raw": "a" * 64, "canonical": "b" * 64,
+                                                   "masked": "c" * 64, "byte_length": 1, "segments": "x/64/1.ab"}]})
     assert TurnRecord.from_dict(good).request_id == "r"
 
 

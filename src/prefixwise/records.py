@@ -175,6 +175,7 @@ class TurnRecord:
                 b.pop("rebuilt", None)
             if not b.get("rendered"):
                 b.pop("rendered", None)
+            b.pop("segments", None)  # in-process only: keyed with a salt only this process has
             unspaced = b.pop("unspaced", "")  # (after 0.13.0) in `volatile`: see UNSPACED_TAG
             if unspaced:
                 b["volatile"] = [*b["volatile"], UNSPACED_TAG + unspaced]
@@ -194,6 +195,8 @@ class TurnRecord:
         for name in ("provider", "api", "model", "session_id", "agent_id", "request_id"):
             if not isinstance(d.get(name), str) or not d[name]:
                 raise RecordError(f"record field {name!r} must be a non-empty string")
+        if any(isinstance(b, dict) and "segments" in b for b in d.get("blocks") or []):
+            raise RecordError("unknown block field: segments")  # never sent: they are this process's own
         try:
             blocks = [BlockFingerprint(**b) for b in d.get("blocks") or []]
             facts = Facts(**(d.get("facts") or {}))

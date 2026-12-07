@@ -84,6 +84,20 @@ record from a newer edge would be lost. It reads the volatile kinds as a list of
 for the kinds it knows, so it accepts the record and ignores the entry; a newer collector takes the
 entry out. A record without it (an edge up to 0.13.0) gives no `whitespace_only` detail, nothing else.
 
+**Segment digests locate a change inside a large block.** A system prompt or a tool whose canonical
+form is 2 KB (`SEGMENT_MIN_BYTES`) or more is also cut into segments: its lines (a line break is the
+escape `\n` in the canonical JSON), a long line in pieces, short lines merged, each at most a grain
+of bytes, a power of two chosen from the block's length so that it has at most about 256
+(`SEGMENT_MAX`) segments. A cut depends only on the bytes before it, so two blocks that agree up to a
+point are cut alike up to there. Each segment gets a 48-bit HMAC with a random salt the process makes
+when it starts; the salt is never written or sent, so a digest of a short line cannot be guessed, with
+or without `PREFIXWISE_HMAC_KEY` (which they do not use: the four hashes are unchanged). A random
+salt id goes with the digests. When the first changed block (2.1) carries segment digests on both
+turns under one salt id and one grain, the ledger records the offset and length of the first segment
+that differs (`divergence_offset`, `divergence_span`), in bytes of the canonical JSON; otherwise none,
+never a guess. Cutting is memoised by canonical hash, like masking. Segment digests stay in the
+process: a record on the wire (a remote collector, the record log) does not carry them.
+
 **Cache markers are not part of a block.** A `cache_control` says where to cache, not what the prompt
 is, and the usual pattern moves it to the newest message every turn, so it is left out of every hash.
 A `cache_control` object is a marker wherever it sits in the request (the APIs and the gateways put
@@ -603,8 +617,13 @@ Anthropic's request shape, and the Anthropic early-breakpoint case (each has han
   can keep it warm, so a hit after a long gap can overstate how long an unused entry lasts. The window
   uses the 5th-longest idle hit, not the longest, to limit that, and it is shown as observed, never as
   the provider's TTL.
-- **Per block, not per token.** A change at the end of a long system prompt is reported for the
-  whole block; the avoidable count comes from usage, so it is still exact.
+- **Per block, then per segment, not per token.** A change inside a system prompt or a tool of 2 KB or
+  more is located to the first changed segment (a line, a few short lines or a piece of a long one; at
+  most 256 per block), shown as `system[0] @ 28,410–28,470 B`: bytes of the block's canonical JSON,
+  not tokens. Only when one process fingerprinted both turns: segment digests are keyed with a random
+  salt the edge makes at start and never writes or sends, and turns under different salts get no
+  range (an edge restart; a remote edge, whose records carry no segment data yet). A message block is
+  located per block only. The avoidable count comes from usage, so it is exact either way.
 - **Masking is broad.** Any token containing a digit is treated as volatile, so a system prompt that
   changes `v2` to `v3` reads as `volatile_system`, not `system_edit`. Dates with and without a year
   (`Nov 12`, `12. November`) are masked; without a year only a capitalized month and a day of 1 to 31
