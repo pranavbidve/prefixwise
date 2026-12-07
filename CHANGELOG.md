@@ -1,5 +1,11 @@
 # Changelog
 
+## Unreleased
+
+**New:**
+
+- **The fix advice says where `--fix` works (#184).** `prefixwise report` and `prefixwise fixes` told everyone to run `prefixwise serve --fix ...`, including people recording through `prefixwise.wrap` or the LiteLLM callback, where Prefixwise only records and cannot rewrite a request. Under any advice that names a `--fix`, one line now says it works where Prefixwise forwards the requests (`serve`, `run`, `PREFIXWISE_FIX` in the vLLM middleware) and that elsewhere the change is made in your own code. The report `prefixwise run` prints after a run leaves it out: that run was already behind the proxy.
+
 ## 0.15.0: 2026-12-09
 
 From running Prefixwise on our own agents: what a conversation was waiting on before each request, and so why its cache expired (a tool by name, a message, a background job), grouped in the report; a first request that read the cache is a hit; avoidable tokens on providers that report no cache writes are said to be an upper bound; and a turn that read nothing after a prompt too short for the provider to cache is no longer called a routing miss. Validated with our coding agent through a Prefixwise sidecar and collector in containers: every one of 28 calls matched the provider's usage and an independent check.

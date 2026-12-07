@@ -273,6 +273,13 @@ def parse_fixes(spec: str | list[str] | tuple[str, ...] | None) -> tuple[str, ..
 
 
 # Cause -> how to fix it. "toggle" names a proxy fix that applies it for you.
+# Where a --fix can be applied, said once under any advice that names one (#184): Prefixwise rewrites a
+# request only where it forwards it. prefixwise.wrap and the LiteLLM callback see the request after the
+# client sent it, so there the change is the user's to make.
+FIX_WHERE = ("--fix works where Prefixwise forwards the requests: prefixwise serve, prefixwise run, and "
+             "PREFIXWISE_FIX in the vLLM middleware. Through prefixwise.wrap or the LiteLLM callback it only "
+             "records, so make the change in your own code.")
+
 FIX_ADVICE: dict[str, dict] = {
     "tool_reserialize": {"toggle": "canonical_tools",
                          "fix": "Send tools in a fixed order with deterministic serialization "

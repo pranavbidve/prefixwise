@@ -929,6 +929,9 @@ f"{n:,} request{'' if n == 1 else 's'} on {m} (recorded before the table of {sin
                 if w.get("proxy_fix"):
                     lines.append(f"     Prefixwise can do it for you: prefixwise {command} --fix {w['proxy_fix']}"
                                  + (f" ({w['fix_status']})" if w.get("fix_status") else ""))
+            if any(w.get("proxy_fix") for w in f["waste"]):
+                from .fixes import FIX_WHERE
+                lines.append(f"  ({FIX_WHERE})")
             ceiling = ceiling_line(s)
             if ceiling:
                 lines.append(ceiling)
