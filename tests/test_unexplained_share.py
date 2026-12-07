@@ -7,10 +7,10 @@ from prefixwise.findings import findings, render, render_share
 from prefixwise.ledger import Ledger, LedgerEntry
 
 
-def _rec(led, cause, prompt, cached, legit=None, evidence="", avoidable=0):
+def _rec(led, cause, prompt, cached, legit=None, evidence="", avoidable=0, at=None):
     led.record(LedgerEntry(session_id="s", agent_id="a", provider="openai", model="gpt-5", cause=cause,
                            legit=legit, prompt_tokens=prompt, cached_tokens=cached, avoidable_tokens=avoidable,
-                           avoidable_cost=0.0, task_success=None, evidence=evidence))
+                           avoidable_cost=0.0, task_success=None, evidence=evidence), at=at)
 
 
 def test_share_of_misses_and_of_uncached_tokens(tmp_path):
@@ -88,12 +88,10 @@ def test_blind_rows_are_found_with_text_appended_to_their_evidence(tmp_path):
 
 def test_the_window_applies_to_the_share(tmp_path):
     led = Ledger(str(tmp_path / "l.db"))
-    _rec(led, "unknown", 1_000, 0, evidence="prefix reusable but cache_read low")
-    _rec(led, "first_write", 1_000, 0, legit=True)
-    import sqlite3
-    with sqlite3.connect(str(tmp_path / "l.db")) as conn:  # place the two rows a day apart
-        conn.execute("UPDATE entries SET recorded_at = 1000 WHERE cause = 'unknown'")
-        conn.execute("UPDATE entries SET recorded_at = 90000 WHERE cause = 'first_write'")
+    # The two rows a day apart, placed as an import places them (`at`): an UPDATE on a connection of
+    # its own could run before the ledger's writer thread had committed them, and change nothing.
+    _rec(led, "unknown", 1_000, 0, evidence="prefix reusable but cache_read low", at=1000)
+    _rec(led, "first_write", 1_000, 0, legit=True, at=90000)
     assert findings(led)["unexplained_share"]["of_misses"] == 2
     assert findings(led, since=50_000)["unexplained_share"] is None
     assert findings(led, until=50_000)["unexplained_share"]["of_misses"] == 1
