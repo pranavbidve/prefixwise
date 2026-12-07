@@ -295,6 +295,18 @@ FIX_ADVICE: dict[str, dict] = {
 }
 
 
+# Findings beside the verdict (not causes) -> how to fix them. Each has its own ledger columns, so a
+# cause's avoidable tokens stay that cause's; `recommend` ranks them with the causes.
+FINDING_ADVICE: dict[str, dict] = {
+    "instructions_uncached": {
+        "toggle": None,
+        "fix": "OpenAI Responses API, GPT-6.2 and later: move reusable top-level instructions into a developer "
+               "message at the beginning of input. Those models append top-level instructions after input and "
+               "bill them uncached on every request, even on a cache hit; keep top-level instructions for "
+               "guidance that changes per request."},
+}
+
+
 # Detail -> its fix (printed by findings.render, under the cause it came with).
 DETAIL_ADVICE: dict[str, str] = {
     "whitespace_only": (
@@ -342,8 +354,9 @@ def breakpoints_paid(ledger) -> dict | None:
 
 
 def recommend(ledger) -> dict:
-    """Fixes ranked by the avoidable tokens this ledger attributes to their cause
-    (the data behind `prefixwise fixes` and GET /api/v1/fixes)."""
+    """Fixes ranked by the avoidable tokens this ledger attributes to their cause, or to a finding beside
+    the verdict (`finding`, with `cause` None: instructions_uncached), the data behind `prefixwise fixes`
+    and GET /api/v1/fixes."""
     from . import metrics
 
     total = metrics.query(ledger, ["prompt_tokens"])
@@ -360,12 +373,26 @@ def recommend(ledger) -> dict:
         if not r or not r["avoidable_tokens"]:
             continue
         status = FIX_STATUS.get(advice["toggle"] or "", {})
-        recs.append({"cause": cause, "requests": r["requests"], "predicted_savings_tokens": r["avoidable_tokens"],
+        recs.append({"cause": cause, "finding": None, "requests": r["requests"],
+                     "predicted_savings_tokens": r["avoidable_tokens"],
                      "predicted_savings_usd": r["avoidable_cost_usd"],
                      "unpriced_requests": r["requests"] - (r["requests_priced"] or 0),
                      "share_of_prompt_tokens": (r["avoidable_tokens"] / prompt) if prompt else None,
                      "fix": advice["fix"], "proxy_toggle": advice["toggle"],
                      "status": status.get("status") or "recommended (predicted; prove it with experiments/e4)",
                      "evidence": status.get("evidence")})
+    found = metrics.query(ledger, ["requests_instructions_uncached", "instructions_uncached_tokens",
+                                   "instructions_uncached_cost_usd", "requests_instructions_uncached_priced"])
+    f = found[0] if found else {}
+    if f.get("instructions_uncached_tokens"):
+        n, tokens = f["requests_instructions_uncached"], f["instructions_uncached_tokens"]
+        recs.append({"cause": None, "finding": "instructions_uncached", "requests": n,
+                     "predicted_savings_tokens": tokens, "predicted_savings_usd": f["instructions_uncached_cost_usd"],
+                     "unpriced_requests": n - (f["requests_instructions_uncached_priced"] or 0),
+                     "share_of_prompt_tokens": (tokens / prompt) if prompt else None,
+                     "fix": FINDING_ADVICE["instructions_uncached"]["fix"], "proxy_toggle": None,
+                     "status": "recommended (predicted from an estimate; prove it with experiments/e4)",
+                     "evidence": "OpenAI's prompt-caching guide (read 2026-12-07); the tokens are an estimate, "
+                                 "not measured"})
     recs.sort(key=lambda x: -x["predicted_savings_tokens"])
     return {"recommendations": recs, "requests_rewritten_by_fixes": fixed, "auto_breakpoints": breakpoints_paid(ledger)}

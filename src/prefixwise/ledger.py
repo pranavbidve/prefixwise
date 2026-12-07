@@ -34,7 +34,7 @@ import weakref
 from collections import deque
 from dataclasses import astuple, dataclass, fields
 
-SCHEMA_VERSION = 11
+SCHEMA_VERSION = 12
 # Seconds the ledger's writer thread waits for another row before it ends (the next row starts it
 # again); the most rows one commit takes; and the most rows queued: past it, `record` commits the
 # queue itself (a disk that stalls slows the caller down, as before the writer, rather than fill memory).
@@ -122,6 +122,15 @@ class LedgerEntry:
     # differs (prefixwise.fingerprint.segment_span). None otherwise, and on older rows.
     divergence_offset: int | None = None
     divergence_span: int | None = None
+    # Schema 12: a finding beside the verdict, never a cause. OpenAI's Responses API on a model that appends
+    # top-level `instructions` after `input` (GPT-6.2 and later) bills them uncached on every request; when
+    # they were the compared turn's and the cache read this request's prefix, a leading developer message
+    # would have been read from the cache. An estimate of those tokens (their share of the request's bytes
+    # times its prompt tokens, never more than its uncached tokens less the cause's avoidable_tokens, so no
+    # token is counted twice) and what they cost above a cache read (USD). Avoidable, but kept out of
+    # `avoidable_*`, which belong to the cause. None on every other row, and on older rows.
+    instructions_uncached_tokens: int | None = None
+    instructions_uncached_cost: float | None = None
     schema_version: int = SCHEMA_VERSION
 
 
@@ -288,7 +297,8 @@ _MIGRATIONS = {"task_id": "TEXT", "request_id": "TEXT", "completion_tokens": "IN
                "lifetime_evidence": "INTEGER",  # schema 8
                "cache_age_seconds": "REAL", "missed_tokens": "INTEGER", "missed_cost": "REAL",  # schema 9
                "priced_model": "TEXT",  # schema 10
-               "divergence_offset": "INTEGER", "divergence_span": "INTEGER"}  # schema 11
+               "divergence_offset": "INTEGER", "divergence_span": "INTEGER",  # schema 11
+               "instructions_uncached_tokens": "INTEGER", "instructions_uncached_cost": "REAL"}  # schema 12
 
 _COLUMNS = [f.name for f in fields(LedgerEntry)]
 

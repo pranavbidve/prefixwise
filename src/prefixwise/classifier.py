@@ -95,6 +95,31 @@ def openai_model(model: str) -> bool:
     return bool(_OPENAI_MODEL.match((model or "").lower()))
 
 
+# Responses API: model families that append a request's top-level `instructions` after `input`, outside the
+# cached prefix, and bill them at the uncached input rate on every request, hit or miss. Family -> the first
+# (major, minor) version it applies to. OpenAI's prompt-caching guide (developers.openai.com, read
+# 2026-12-07): "In the Responses API, models starting with GPT-6.2 append top-level `instructions` after
+# `input`"; it does not say how earlier models place them, so nothing is claimed for those. Read by the
+# collector for the instructions_uncached finding, never by a verdict.
+INSTRUCTIONS_AFTER_INPUT: dict[str, tuple[int, int]] = {"gpt": (6, 2)}
+# An OpenAI model id's family and version: route and fine-tune prefixes as in _OPENAI_MODEL, then
+# `<family>-<major>[.<minor>]` with a one-digit major (gpt-6.2-sol, gpt-6.2-sol-2026-11-01, gpt-7). A dash
+# never starts a minor (in gpt-6-sol-2026-11-01 it starts a name or a date), and a run of digits is not a
+# version read without its dot (gpt-52-mini, as an Azure deployment may spell GPT-5.2, is no version here).
+_OPENAI_VERSION = re.compile(r"^(?:[\w.-]+/)*(?:ft:)?(?P<family>[a-z]+)-(?P<major>\d)(?:\.(?P<minor>\d+))?(?=$|[-:])")
+
+
+def instructions_after_input(provider: str, model: str | None) -> bool:
+    """On this provider and model, the Responses API appends top-level `instructions` after `input` and
+    bills them uncached on every request (INSTRUCTIONS_AFTER_INPUT). OpenAI model ids only: another API
+    in OpenAI's shape places and caches them by its own rules."""
+    if provider != "openai" or not model or not openai_model(model):
+        return False
+    m = _OPENAI_VERSION.match(model.lower())
+    first = INSTRUCTIONS_AFTER_INPUT.get(m.group("family")) if m else None
+    return first is not None and (int(m.group("major")), int(m.group("minor") or 0)) >= first
+
+
 def anthropic_min_prefix(model: str) -> int:
     """The model's minimum cacheable prefix (table above). A model not in it gets
     the lowest known minimum, so "below the minimum" is claimed only when no
@@ -195,6 +220,10 @@ class RequestSnapshot:
     # Gemini: the request resumes a generation that stopped (`continuationToken`), with its contents
     # sent again by design: never a retry.
     continuation: bool = False
+    # OpenAI Responses: the index in `blocks` of the request's top-level `instructions` (their block is the
+    # first system block), None when it has none. Read by the collector's instructions_uncached finding,
+    # never by a verdict.
+    instructions_at: int | None = None
 
 
 @dataclass

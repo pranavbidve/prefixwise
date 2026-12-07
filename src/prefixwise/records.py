@@ -15,7 +15,8 @@ and so is `prompt_cache_key`: only equality is ever asked of them. `TurnRecord.t
 collector refuses a version it does not know rather than guess. A collector also refuses a field it
 does not know, so a new field is left out when it holds its default (an older collector then still
 reads the record), and a block's unspaced hash, which every block carries, travels inside a field an
-older collector already reads (UNSPACED_TAG), as do a large block's segment digests (SEGMENTS_TAG).
+older collector already reads (UNSPACED_TAG), as do a large block's segment digests (SEGMENTS_TAG) and
+the marker on a Responses request's top-level instructions (INSTRUCTIONS_TAG).
 """
 
 from __future__ import annotations
@@ -44,6 +45,12 @@ UNSPACED_TAG = "unspaced:"
 # tells the collector which turns it may compare. At most SEGMENT_MAX (256) segments a block: the entry
 # is about 2.3 kB for a 30 kB system prompt and at most ~7 kB for any block (fingerprint.segments_well_formed).
 SEGMENTS_TAG = "segments:"
+# A Responses request's top-level instructions (Facts.instructions, after 0.13.2) are marked the same way:
+# INSTRUCTIONS_TAG, exactly, in the `volatile` list of the record's first system block, which is their own
+# block and holds their size (byte_length), never as a facts key, which a collector up to 0.13.2 refuses.
+# Such a collector accepts the record and ignores the entry (it records no instructions_uncached finding);
+# a later one takes it back out. A marker, never text.
+INSTRUCTIONS_TAG = "instructions:top-level"
 
 # Prompt-affecting request parameters the classifier compares (RequestSnapshot.params). A change
 # in one of these re-renders the prompt without changing any block.
@@ -188,6 +195,10 @@ class TurnRecord:
             segments = b.pop("segments", "")  # (after 0.13.2) likewise: see SEGMENTS_TAG
             if segments:
                 b["volatile"] = [*b["volatile"], SEGMENTS_TAG + segments]
+        marked = d["facts"].pop("instructions", False)  # (after 0.13.2) in `volatile`: see INSTRUCTIONS_TAG
+        target = next((b for b in d["blocks"] if b.get("role") == "system"), None)
+        if marked and self.api == "responses" and target is not None:  # (instructions have their block)
+            target["volatile"] = [*target["volatile"], INSTRUCTIONS_TAG]
         return d
 
     @classmethod
@@ -206,6 +217,8 @@ class TurnRecord:
                 raise RecordError(f"record field {name!r} must be a non-empty string")
         if any(isinstance(b, dict) and "segments" in b for b in d.get("blocks") or []):
             raise RecordError("unknown block field: segments")  # sent in `volatile` only (SEGMENTS_TAG)
+        if isinstance(d.get("facts"), dict) and "instructions" in d["facts"]:
+            raise RecordError("unknown facts field: instructions")  # sent in `volatile` only (INSTRUCTIONS_TAG)
         try:
             blocks = [BlockFingerprint(**b) for b in d.get("blocks") or []]
             facts = Facts(**(d.get("facts") or {}))
@@ -235,6 +248,15 @@ class TurnRecord:
             if not isinstance(b.rebuilt, bool) or not (b.rendered == "" or (isinstance(b.rendered, str)
                                                                              and len(b.rendered) == 64)):
                 raise RecordError("a block's rebuilt must be a boolean and its rendered hash a 64-character digest")
+        marks = [i for i, b in enumerate(blocks) for k in b.volatile if k.startswith(INSTRUCTIONS_TAG)]
+        if marks:  # the instructions' marker, as an edge after 0.13.2 sends it (INSTRUCTIONS_TAG)
+            first_system = next((i for i, b in enumerate(blocks) if b.role == "system"), None)
+            if (len(marks) > 1 or marks[0] != first_system or d.get("api") != "responses"
+                    or INSTRUCTIONS_TAG not in blocks[marks[0]].volatile):
+                raise RecordError("the instructions' marker is malformed, repeated, or not on the first system "
+                                  "block of a Responses record")
+            facts.instructions = True
+            blocks[marks[0]].volatile = [k for k in blocks[marks[0]].volatile if k != INSTRUCTIONS_TAG]
         if d.get("vertex_location") is not None and not isinstance(d["vertex_location"], str):
             raise RecordError("record field 'vertex_location' must be a string")
         for name in ("azure_zone", "azure_model", "azure_deployment"):

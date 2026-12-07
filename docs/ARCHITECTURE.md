@@ -206,7 +206,7 @@ sequenceDiagram
 | `fixes.py` | the opt-in fixes (`canonical_tools`, `auto_breakpoints`, `cache_key`), their evidence, and the fix advice per cause |
 | `lifetime.py` | observed cache lifetimes, learned per provider and model where none is stated |
 | `pricing.py` + `prices.json` | dated price table (provider pages, with source and date); unknown rate means no dollar figure, never an invented one |
-| `ledger.py` | SQLite (schema 10): `entries` (one row per request) and `tasks` (outcomes); migrates in place |
+| `ledger.py` | SQLite (schema 12): `entries` (one row per request) and `tasks` (outcomes); migrates in place |
 | `metrics.py` | every metric defined once; the CLI, API and export all call `query` |
 | `findings.py` | the plain-English report: what the cache did, what the waste cost, the fix for each cause |
 | `api.py` | `/api/v1`: summary, breakdowns, time series, request rows, session turns, findings, fixes, prices, the metric catalog, explain, tasks, ingest |

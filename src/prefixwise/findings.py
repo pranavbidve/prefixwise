@@ -11,7 +11,7 @@ from __future__ import annotations
 import re
 
 from . import metrics
-from .fixes import DETAIL_ADVICE, FIX_ADVICE, FIX_STATUS
+from .fixes import DETAIL_ADVICE, FINDING_ADVICE, FIX_ADVICE, FIX_STATUS
 from .pricing import PriceTable
 
 # Anthropic cache lifetimes, seconds: the default, and the 1-hour option (cache_control ttl "1h").
@@ -263,6 +263,30 @@ def unread_writes(ledger, since: float | None = None, until: float | None = None
             for m, n, tok, cost, priced in rows]
 
 
+def instructions_uncached(ledger, since: float | None = None, until: float | None = None) -> list[dict]:
+    """Per model: the instructions_uncached finding (OpenAI Responses, GPT-6.2 and later): top-level
+    instructions, the previous turn's, billed uncached beside a read prefix, which a leading developer
+    message would have read from the cache. An estimate of their tokens, and what they cost above a cache
+    read. Avoidable, beside the causes' avoidable tokens (never also in them); each item carries the fix."""
+    clauses, args = ["instructions_uncached_tokens > 0", "error IS NULL"], []
+    for col, op, val in (("recorded_at", ">=", since), ("recorded_at", "<", until)):
+        if val is not None:
+            clauses.append(f"{col} {op} ?")
+            args.append(val)
+    sql = (f"""SELECT model, COUNT(*), SUM(instructions_uncached_tokens), SUM(instructions_uncached_cost),
+                      SUM(CASE WHEN instructions_uncached_cost IS NOT NULL THEN 1 ELSE 0 END)
+               FROM entries WHERE {" AND ".join(clauses)} GROUP BY model ORDER BY 3 DESC""")
+    import sqlite3
+    try:
+        with ledger.reader() as conn:
+            rows = conn.execute(sql, args).fetchall()
+    except sqlite3.OperationalError:  # a ledger from before schema 11, read as it is
+        return []
+    fix = FINDING_ADVICE["instructions_uncached"]["fix"]
+    return [{"model": m, "requests": n, "tokens": tok, "cost_usd": cost, "priced": priced, "fix": fix}
+            for m, n, tok, cost, priced in rows]
+
+
 _AZURE_PRICED = re.compile(r"^azure/(?:global|us|eu|apac)/")
 
 
@@ -388,6 +412,7 @@ def findings(ledger, since: float | None = None, until: float | None = None,
                          for e in errors if e["error"] and e["requests_failed"]],
             "ttl": ttl_advice(ledger, prices=table, **window),
             "unread_writes": unread_writes(ledger, **window),
+            "instructions_uncached": instructions_uncached(ledger, **window),
             "unpriced_models": sorted(unpriced), "approximate_prices": sorted(approximate),
             "expired_prices": sorted(expired),  # (model, valid_until) of the rows whose rate has ended
             # of those, the models today's table has a row for: these requests were not priced when recorded
@@ -781,6 +806,17 @@ f"{n:,} request{'' if n == 1 else 's'} on {m} (recorded before the table of {sin
             line += (f"; the write surcharge on them cost {_usd(sum(u['surcharge_usd'] for u in priced))} above "
                      "sending them uncached" + ("" if len(priced) == len(unread) else ", priced models only"))
         lines.append(line + ". Fixing the misses above saves this too; it is not counted twice.")
+    found = f.get("instructions_uncached") or []
+    if found:
+        tok, n = sum(i["tokens"] for i in found), sum(i["requests"] for i in found)
+        priced = [i for i in found if i["priced"] == i["requests"] and i["cost_usd"] is not None]
+        line = (f"Top-level instructions billed uncached (OpenAI Responses, GPT-6.2 and later): about {_n(tok)} "
+                f"tokens, an estimate, on {_req(n)} whose prefix was read")
+        if priced:
+            line += (f", {_usd(sum(i['cost_usd'] for i in priced))} above a cache read"
+                     + ("" if len(priced) == len(found) else ", priced models only"))
+        lines.append(line + ". Avoidable, beside the causes above, never counted in them.")
+        lines.append(f"  Fix: {found[0]['fix']}")
     for t in f.get("ttl") or []:
         n = t["misses"]
         head = (f"{n} {t['model']} request{'s' if n != 1 else ''} missed because the 5-minute cache had expired, "

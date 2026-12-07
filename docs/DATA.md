@@ -34,7 +34,7 @@ Design note, 2026-11-07, with the schema kept current (11).
 7. **Never prompt text.** Rows hold counts, causes, hashes and the caller's own labels.
    Exports never include block hashes.
 
-## Facts per request (schema 11; a field says the schema it came with when later than 3)
+## Facts per request (schema 12; a field says the schema it came with when later than 3)
 
 Already recorded: session, agent, task, provider, model, cause, legit, prompt/cached/
 completion tokens, avoidable tokens and cost, cost and price date, native reason, fixes
@@ -58,6 +58,7 @@ Added (observed today, previously dropped):
 | `cache_age_seconds` (schema 9) | the age of the cache entry this request could read: seconds from when the turn it was compared with was sent (not when it ended: a provider counts an entry's lifetime from the request that wrote or read it) to when this request was sent. What a stated TTL is compared with, and what the 5-minute vs 1-hour advice reads (it falls back to `gap_seconds` on older rows). Empty on a first request and on a model switch |
 | `missed_tokens`, `missed_cost` (schema 9) | what an expiry cost. On a `ttl_expired` row whose prompt had not changed (the classifier judged an unchanged prompt that came back short; in `import claude-code`, the same model, Claude Code version and system prompt across the gap, the same effort on models where effort is part of the prompt, and no diagnosis from Anthropic that names a change) and whose previous turn is known to have left something in the cache (its usage reports a cache-write count): the tokens that turn had left that this turn sent again (the shorter of the two prompts, no more than was left and no more than this request's own markers cover, which is what it read plus wrote, less what was read all the same; where its markers cover less than was left, only when its last marker is on a block the previous turn had marked too, which a log cannot show, so the import gives none there), and what they cost above reading them in USD (at what this request wrote, the 1-hour part first since it comes first in a prompt, and as plain input beyond what it wrote). Not waste, so never also in `avoidable_tokens`: nothing in the request was wrong, but it is on the bill. It is a gross figure: what was paid again, before the cost of anything that would have kept the entry (a 1-hour cache costs more to write, and no stated lifetime is longer than an hour). Empty on every other row: an expiry of a prompt that had also changed, a previous turn that left nothing, or usage on either turn that reports no write count (every provider but Anthropic today, and a compatible server that leaves the count out), an engine's eviction, a compaction, a new tool or another model, and rows from before 0.12.9 (0.12.8 was not published). Metrics: `missed_tokens`, `missed_cost_usd`, `requests_missed`, `requests_missed_priced` |
 | `priced_model` (schema 10) | the id an Azure row was priced by, `azure/<zone>/<model>`: the model the response named, or the one declared behind the deployment, in the zone it was declared in. Its `model` is the deployment as sent, so the report's "priced at a related model's rate" note reads this. Empty on every other row, and on older rows; a sink row carries the key only when it has a value |
+| `instructions_uncached_tokens`, `instructions_uncached_cost` (schema 12) | a finding beside the verdict, never a cause: OpenAI's Responses API on a model that appends top-level `instructions` after `input` (GPT-6.2 and later, by OpenAI's prompt-caching guide; on a declared Azure deployment, by the declared model only) bills them uncached on every request. On a row whose instructions were the compared turn's and that read something of its prefix, so a leading `developer` message would have been read from the cache: an estimate of the instructions' tokens (their block's share of the request's bytes times its prompt tokens; for a turn continuing a stored response, over the conversation it continues) and what they cost above a cache read in USD. Never more than the row's uncached tokens less its `avoidable_tokens`, so no token is counted twice (on these models the classifier compares the instructions where they are sent, before the input, so a miss's avoidable count can already hold them). Avoidable, but not in `avoidable_*`, which are the cause's: a hit keeps `cause` `none`. Empty on every other row, and on older rows; a sink row carries the keys only when they have a value. Metrics: `instructions_uncached_tokens`, `instructions_uncached_cost_usd`, `requests_instructions_uncached`, `requests_instructions_uncached_priced` |
 | `lifetime_evidence` (schema 8) | on a provider that states no cache lifetime: 1 when this turn's unchanged prefix was still read after its idle gap, 0 when it came back short (under half, and not explained by a changed cache key); empty otherwise. What the observed cache lifetime per model is learned from (`prefixwise report`) |
 | `cost_cache_read`, `cost_input`, `cost_cache_write`, `cost_output` (schema 7) | the request's cost split by what it paid for: tokens read from the cache, new uncached input, cache writes, output. They sum to `cost`; empty when unpriced, and on rows written before schema 7. The report's "Where the bill went" line, and the share that re-reads context already cached (a floor a better hit rate does not lower) |
 | `detail` (schema 4) | the why behind the cause, where the evidence allows: `ttl_shortened`, `lookback_exceeded`, `markers_ignored`, `sent_before_cache_written`, `shared_prefix_not_reused`, `thinking_stripped`, `cache_key_changed`, `host_restored`, `output_rerendered`, `session_header_dropped`, `volatile_prefix_at_start` (`prefixwise.details`), `whitespace_only` (`prefixwise.classifier`, from the blocks alone) and `provider_switched` (`prefixwise.collector`, from the model each response names); a dimension and filter in `/api/v1` |
@@ -133,6 +134,7 @@ CREATE TABLE prefixwise.entries (
     cost_cache_write Nullable(Float64), cost_output Nullable(Float64), lifetime_evidence Nullable(UInt8),
     cache_age_seconds Nullable(Float64), missed_tokens Nullable(Int64), missed_cost Nullable(Float64),
     priced_model Nullable(String), divergence_offset Nullable(Int64), divergence_span Nullable(Int64),
+    instructions_uncached_tokens Nullable(Int64), instructions_uncached_cost Nullable(Float64),
     schema_version Int64, recorded_at Float64
 ) ENGINE = MergeTree ORDER BY (model, recorded_at);
 ```
@@ -151,6 +153,7 @@ and NULL when it is off):
 | `missed_tokens`, `missed_cost` | 9 | an expiry (`ttl_expired`) that gets a figure: Anthropic rows only today |
 | `priced_model` | 10 | Azure rows of deployments declared in a Data Zone or with a model |
 | `divergence_offset`, `divergence_span` | 11 | a change inside a system prompt or tool of 2 KB or more, located by the edge that saw both turns |
+| `instructions_uncached_tokens`, `instructions_uncached_cost` | 12 | OpenAI Responses rows on GPT-6.2 and later whose top-level instructions were billed uncached beside a read prefix |
 
 So a table needs every column of the first version, and each later column before the first row with a value for
 it arrives. What happens to a row that names a column the table lacks depends on ClickHouse's
@@ -160,7 +163,7 @@ after you add it. Off, ClickHouse refuses the whole insert (error 117, "Unknown 
 JSONEachRow format"), which the sink treats as a permanent error: it drops the batch and counts it (`dropped`),
 every row in it, also those that had no such value. Those rows are still in the ledger (`prefixwise export`).
 
-To bring a table from any earlier version of the statement to schema 11:
+To bring a table from any earlier version of the statement to schema 12:
 
 ```sql
 ALTER TABLE prefixwise.entries
@@ -170,11 +173,13 @@ ALTER TABLE prefixwise.entries
     ADD COLUMN IF NOT EXISTS cache_age_seconds Nullable(Float64), ADD COLUMN IF NOT EXISTS missed_tokens Nullable(Int64),
     ADD COLUMN IF NOT EXISTS missed_cost Nullable(Float64),
     ADD COLUMN IF NOT EXISTS priced_model Nullable(String),
-    ADD COLUMN IF NOT EXISTS divergence_offset Nullable(Int64), ADD COLUMN IF NOT EXISTS divergence_span Nullable(Int64);
+    ADD COLUMN IF NOT EXISTS divergence_offset Nullable(Int64), ADD COLUMN IF NOT EXISTS divergence_span Nullable(Int64),
+    ADD COLUMN IF NOT EXISTS instructions_uncached_tokens Nullable(Int64),
+    ADD COLUMN IF NOT EXISTS instructions_uncached_cost Nullable(Float64);
 ```
 
-The JSONL sink writes every key on every line, null when empty, except `priced_model`, `divergence_offset` and
-`divergence_span`, which are written only with a value. A sink of your own (a `LedgerSink` passed to `Ledger.add_sink`) still receives every field of the
+The JSONL sink writes every key on every line, null when empty, except `priced_model`, `divergence_offset`,
+`divergence_span`, `instructions_uncached_tokens` and `instructions_uncached_cost`, which are written only with a value. A sink of your own (a `LedgerSink` passed to `Ledger.add_sink`) still receives every field of the
 entry, the later columns included as None when empty, so if it inserts into a table it must handle the newer
 columns itself: add them to the table, or leave them out of its rows while they are None.
 

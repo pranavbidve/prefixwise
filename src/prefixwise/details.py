@@ -158,6 +158,10 @@ class Facts:
     # Gemini: the request resumes a generation that stopped (`continuationToken`), sending the same
     # contents again by the API's own rule: never a retry.
     continuation: bool = False
+    # OpenAI Responses: the request carries top-level `instructions` (their block, the first system block,
+    # holds their size). A model that appends them after `input` bills them uncached
+    # (classifier.instructions_after_input): the collector's instructions_uncached finding.
+    instructions: bool = False
 
 
 def _digest(data: bytes, key: bytes | None, length: int) -> str:
@@ -252,6 +256,7 @@ def body_facts(provider: str, body: dict, model: str = "", credential: str = "",
     if system is None:  # OpenAI chat: the system prompt is the first system/developer message
         system = next((m.get("content") for m in items or []
                        if isinstance(m, dict) and m.get("role") in ("system", "developer")), None)
+    f.instructions = "messages" not in body and body.get("instructions") is not None  # (the Responses API's own)
     salt = body.get("cache_salt")
     if salt:  # vLLM and SGLang isolate caches by it: another salt could never have shared the prefix
         salted = _digest(str(salt).encode("utf-8", "surrogatepass"), hmac_key, 12)
@@ -338,7 +343,7 @@ def marked_tokens(f: Facts, blocks, prompt_tokens: int) -> tuple[int, int] | Non
     system = sum(b.byte_length for b in blocks if b.role in ("system", "system_dynamic"))
     conversation = sum(b.byte_length for b in blocks if b.role not in ("tools", "system", "system_dynamic"))
     total = sum(tools) + system + conversation
-    if total <= 0 or total > TEXT_BYTES_PER_TOKEN * prompt_tokens:  # (no usage, 0 tokens, is no estimate either)
+    if not _bytes_are_text(total, prompt_tokens):
         return None
     if last < len(tools):
         low = high = sum(tools[:last + 1])
@@ -349,6 +354,24 @@ def marked_tokens(f: Facts, blocks, prompt_tokens: int) -> tuple[int, int] | Non
     else:
         low, high = sum(tools) + system, total
     return int(prompt_tokens * low / total), int(prompt_tokens * high / total)
+
+
+def _bytes_are_text(total: int, prompt_tokens: int) -> bool:
+    """A request's bytes can estimate a part's tokens by its share of them: there are bytes and usage, and
+    no more than TEXT_BYTES_PER_TOKEN bytes a token (more means images or documents, whose size in bytes
+    says nothing about their tokens). No usage, 0 tokens, is no estimate either."""
+    return 0 < total <= TEXT_BYTES_PER_TOKEN * prompt_tokens
+
+
+def instructions_tokens(blocks, at: int | None, prompt_tokens: int) -> int | None:
+    """An estimate of the tokens of a Responses request's top-level instructions, the block at `at`: its
+    share of the request's bytes (the fingerprints' sizes, over the whole conversation: a turn continuing a
+    stored response is taken with the blocks it was stitched to) times its prompt tokens, as
+    `marked_tokens` estimates. None with no instructions, or bytes that are not text's."""
+    total = sum(b.byte_length for b in blocks)
+    if at is None or not _bytes_are_text(total, prompt_tokens):
+        return None
+    return int(prompt_tokens * blocks[at].byte_length / total)
 
 
 def shared_breakpoint(prev: Facts | None, curr: Facts) -> bool:
