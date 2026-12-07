@@ -624,8 +624,8 @@ Anthropic's request shape, and the Anthropic early-breakpoint case (each has han
   uses the 5th-longest idle hit, not the longest, to limit that, and it is shown as observed, never as
   the provider's TTL.
 - **Per block, then per segment, not per token.** A change inside a system prompt or a tool of 2 KB or
-  more is located to the first changed segment (a line, a few short lines or a piece of a long one; at
-  most 256 per block), shown as `system[0] @ 28,410–28,470 B`: bytes of the block's canonical JSON,
+  more is located to the first changed segment (a window of at most a grain of bytes: a line, a few
+  short lines merged or a piece of a long one, so not always the exact line; at most 256 per block), shown as `system[0] @ 28,410–28,470 B`: bytes of the block's canonical JSON,
   not tokens. Only when one edge process fingerprinted both turns (in one process, or a remote edge
   whose records carry the digests): segment digests are keyed with a random salt the edge makes at
   start and never writes or sends, and turns under different salts get no range (an edge restart, two

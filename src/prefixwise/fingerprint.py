@@ -38,7 +38,9 @@ Privacy: a bare hash of a short or predictable block (a four-word user
 message, a boilerplate system line) is dictionary-guessable. When an
 HMAC key is supplied, every hash of every block is an HMAC with the
 per-install key (raw, canonical, masked and unspaced), and so is every other
-digest of prompt content a record carries (details.py, records.py).
+digest of prompt content a record carries (details.py, records.py), except the
+segment digests above: those are keyed with the per-process salt, never with
+the per-install key, whether or not one is set.
 (Until 0.12.7 only blocks of 256 bytes or less were keyed. A length
 limit cannot be applied the same way to two blocks that are equal once
 canonical or masked but differ in raw length, so one of them was keyed
