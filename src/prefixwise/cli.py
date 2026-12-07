@@ -481,11 +481,12 @@ def cmd_prices(args) -> int:
     print(f"Price table as of {table.as_of} (USD per 1M tokens), from: {' + '.join(table.sources)}")
     rows = [[name, r.get("provider", "-"), _rate(r.get("input")), _rate(r.get("cache_read")),
              _rate(r.get("cache_write_5m", r.get("cache_write"))), _rate(r.get("cache_write_1h")),
-             _rate(r.get("output")), "yes" if r.get("long_prompt") else "", r.get("valid_until", "")]
+             _rate(r.get("output")), "yes" if r.get("long_prompt") else "", _until(r)]
             for name, r in sorted(table.models.items())]
     print(_table(rows, ["model", "provider", "input", "cache read", "cache write", "write 1h", "output",
                         "tiered", "valid until"]))
     print("\ncache write: Anthropic's 5-minute write, OpenAI's 30-minute write (the defaults).")
+    print("valid until: the last day of a row's rates; \"then\" gives its input / cache read / output from the next day.")
     print("\nA model not listed has no cost ('-'). Two kinds of id are priced at a listed model's rate: a Claude\n"
           "id newer than the table (the nearest version of its family) and an OpenAI dated snapshot (its alias).\n"
           "The report names a request's model when it is one of these. Add exact rates with\n"
@@ -495,6 +496,16 @@ def cmd_prices(args) -> int:
 
 def _rate(v) -> str:
     return "-" if v is None else (v if isinstance(v, str) else f"{v:g}")
+
+
+def _until(r: dict) -> str:
+    """A row's valid_until, and the rates that follow it (`next`), each period in turn."""
+    out, nxt = r.get("valid_until", ""), r.get("next")
+    while out and isinstance(nxt, dict):
+        out += f", then {_rate(nxt.get('input'))} / {_rate(nxt.get('cache_read'))} / {_rate(nxt.get('output'))}"
+        out += f" until {nxt['valid_until']}" if nxt.get("valid_until") else ""
+        nxt = nxt.get("next") if nxt.get("valid_until") else None
+    return out
 
 
 def cmd_task(args) -> int:

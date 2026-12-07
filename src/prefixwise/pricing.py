@@ -23,6 +23,13 @@ Rates are USD per 1M tokens. Per model:
   explicit choice. No other rate may.
   long_prompt                         {"above_prompt_tokens": N, <same rate fields>}:
                                       rates for requests whose whole prompt exceeds N
+  valid_until                         "YYYY-MM-DD": the last day the row's rates apply
+                                      (unpriced after it, unless `next` follows)
+  next                                {"valid_from": the day after valid_until, <rate fields>,
+                                      source, note, valid_until?, next?}: the rates from that
+                                      day. They replace the row's rates, long_prompt, dates,
+                                      source and note; its other fields (provider, premiums,
+                                      flags, priced_since) carry over
 
 Request cost = uncached input x input + cache reads x cache_read
              + cache writes x their rate + output x output.
@@ -39,7 +46,7 @@ import os
 import re
 import sys
 import threading
-from datetime import date
+from datetime import date, timedelta
 from dataclasses import dataclass, field
 from importlib import resources
 
@@ -385,11 +392,12 @@ class PriceTable:
             key, approx = self._nearest_in_family(model), True
         if key is None:
             return None, None, False
-        rates = self.models[key]
+        on = today or self.today or date.today()
+        rates = _in_effect(self.models[key], on)
         until = rates.get("valid_until")
         if until:
-            on, end = today or self.today or date.today(), date.fromisoformat(until)
-            if today is None:
+            end = date.fromisoformat(until)
+            if today is None and not rates.get("next"):  # a row its next rates continue does not end
                 self._note_end(key, until, (end - on).days)
             if on > end:
                 return None, None, False
@@ -397,10 +405,13 @@ class PriceTable:
 
     def ended(self, model: str) -> str | None:
         """The valid_until of the row `model` resolves to when that date has passed on the table's date
-        (its rate has ended: `resolve` gives none), else None. Records nothing."""
+        (its rate has ended: `resolve` gives none), else None; a row whose `next` rates have begun has not
+        ended. Records nothing."""
+        on = self.today or date.today()
         rates = self.resolve(model, date.min)[1]
+        rates = _in_effect(rates, on) if rates else None
         until = rates.get("valid_until") if rates else None
-        return until if until and (self.today or date.today()) > date.fromisoformat(until) else None
+        return until if until and on > date.fromisoformat(until) else None
 
     def _note_end(self, key: str, until: str, days_left: int) -> None:
         """Record row `key`, valid until `until`, as expired or expiring, and warn of it once per process."""
@@ -983,6 +994,19 @@ def _older_than_row(model: str, key: str | None) -> bool:
     return (int(a.group(2)), int(a.group(3) or 0)) < (int(b.group(2)), int(b.group(3) or 0))
 
 
+# The fields a row's `next` rates replace; the row's others (provider, premiums, flags, priced_since) carry over.
+_PERIOD_FIELDS = RATE_FIELDS + ("long_prompt", "valid_until", "next", "source", "note")
+
+
+def _in_effect(rates: dict, on: date) -> dict:
+    """A row's rates on date `on`: once its valid_until has passed and its `next` rates have begun
+    (their valid_from), those rates, in place of the row's own (and so on, for a `next` of its own)."""
+    while ((nxt := rates.get("next")) and rates.get("valid_until") and on > date.fromisoformat(rates["valid_until"])
+           and on >= date.fromisoformat(nxt["valid_from"])):
+        rates = {**{k: v for k, v in rates.items() if k not in _PERIOD_FIELDS}, **nxt}
+    return rates
+
+
 def _scaled(rates: dict, factor: float) -> dict:
     """The rates multiplied by `factor`, the long-prompt tier too (the 12-hour cache write included); a
     string rate ("input") kept."""
@@ -1028,3 +1052,16 @@ def _validate(name: str, rates: object, path: str) -> None:
             ok = False
         if not ok:
             raise ValueError(f"{path}: {name}.priced_since must be a date like \"2026-11-26\"")
+    nxt = rates.get("next")
+    if nxt is not None:
+        # the rates from the day after valid_until: no gap, and no day priced twice
+        try:
+            ok = (isinstance(nxt, dict) and isinstance(rates.get("valid_until"), str)
+                  and isinstance(nxt.get("valid_from"), str)
+                  and date.fromisoformat(nxt["valid_from"]) == date.fromisoformat(rates["valid_until"]) + timedelta(1))
+        except ValueError:
+            ok = False
+        if not ok:
+            raise ValueError(f"{path}: {name}.next must be an object whose valid_from is the day after "
+                             f"{name}.valid_until")
+        _validate(f"{name}.next", nxt, path)
