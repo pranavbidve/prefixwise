@@ -15,7 +15,7 @@ and so is `prompt_cache_key`: only equality is ever asked of them. `TurnRecord.t
 collector refuses a version it does not know rather than guess. A collector also refuses a field it
 does not know, so a new field is left out when it holds its default (an older collector then still
 reads the record), and a block's unspaced hash, which every block carries, travels inside a field an
-older collector already reads (UNSPACED_TAG).
+older collector already reads (UNSPACED_TAG), as do a large block's segment digests (SEGMENTS_TAG).
 """
 
 from __future__ import annotations
@@ -26,7 +26,7 @@ import json
 from dataclasses import asdict, dataclass, field, fields
 
 from .details import Facts
-from .fingerprint import BlockFingerprint
+from .fingerprint import BlockFingerprint, segments_well_formed
 
 RECORD_VERSION = 1
 
@@ -37,6 +37,13 @@ RECORD_VERSION = 1
 # in it, so it accepts the record and ignores the entry. A volatile kind is a plain word, never
 # containing ':', so the tag cannot be taken for one. from_dict takes the entry back out.
 UNSPACED_TAG = "unspaced:"
+# A large system or tool block's segment digests (BlockFingerprint.segments, after 0.13.2) travel the
+# same way, as SEGMENTS_TAG + the string: a collector up to 0.13.2 accepts the record and ignores the
+# entry (no range), a later one takes it back out and reports where inside the block a change is. The
+# digests are keyed with a salt that never leaves the edge's process; the salt id that comes with them
+# tells the collector which turns it may compare. At most SEGMENT_MAX (256) segments a block: the entry
+# is about 2.3 kB for a 30 kB system prompt and at most ~7 kB for any block (fingerprint.segments_well_formed).
+SEGMENTS_TAG = "segments:"
 
 # Prompt-affecting request parameters the classifier compares (RequestSnapshot.params). A change
 # in one of these re-renders the prompt without changing any block.
@@ -175,10 +182,12 @@ class TurnRecord:
                 b.pop("rebuilt", None)
             if not b.get("rendered"):
                 b.pop("rendered", None)
-            b.pop("segments", None)  # in-process only: keyed with a salt only this process has
             unspaced = b.pop("unspaced", "")  # (after 0.13.0) in `volatile`: see UNSPACED_TAG
             if unspaced:
                 b["volatile"] = [*b["volatile"], UNSPACED_TAG + unspaced]
+            segments = b.pop("segments", "")  # (after 0.13.2) likewise: see SEGMENTS_TAG
+            if segments:
+                b["volatile"] = [*b["volatile"], SEGMENTS_TAG + segments]
         return d
 
     @classmethod
@@ -196,7 +205,7 @@ class TurnRecord:
             if not isinstance(d.get(name), str) or not d[name]:
                 raise RecordError(f"record field {name!r} must be a non-empty string")
         if any(isinstance(b, dict) and "segments" in b for b in d.get("blocks") or []):
-            raise RecordError("unknown block field: segments")  # never sent: they are this process's own
+            raise RecordError("unknown block field: segments")  # sent in `volatile` only (SEGMENTS_TAG)
         try:
             blocks = [BlockFingerprint(**b) for b in d.get("blocks") or []]
             facts = Facts(**(d.get("facts") or {}))
@@ -213,6 +222,12 @@ class TurnRecord:
                 if len(b.unspaced) != 64:  # (an empty tag too: an edge sends the tag only with a hash)
                     raise RecordError("a block's unspaced hash is not a 64-character digest")
                 b.volatile = [k for k in b.volatile if not k.startswith(UNSPACED_TAG)]
+            tagged = [k for k in b.volatile if k.startswith(SEGMENTS_TAG)]
+            if tagged:  # the segment digests, as an edge after 0.13.2 sends them (SEGMENTS_TAG)
+                if len(tagged) > 1 or not segments_well_formed(tagged[0][len(SEGMENTS_TAG):]):
+                    raise RecordError("a block's segment digests are malformed or more than one")
+                b.segments = tagged[0][len(SEGMENTS_TAG):]
+                b.volatile = [k for k in b.volatile if not k.startswith(SEGMENTS_TAG)]
             if not (b.unspaced == "" or (isinstance(b.unspaced, str) and len(b.unspaced) == 64)):
                 raise RecordError("a block's unspaced hash is not a 64-character digest")
             if not all(isinstance(getattr(b, h), str) and len(getattr(b, h)) == 64 for h in ("raw", "canonical", "masked")):

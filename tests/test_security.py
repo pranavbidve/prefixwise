@@ -123,10 +123,11 @@ def test_ledger_never_stores_prompt_text(tmp_path):
     assert proxy.ledger.rollup_by_cause()  # the row really was written
 
 
-def test_segment_digests_of_a_long_system_prompt_stay_in_the_process(tmp_path):
+def test_segment_digests_of_a_long_system_prompt_never_hold_its_text_or_salt(tmp_path):
     """A large system prompt is cut into segments whose digests are keyed with a salt that never
     leaves the process. The ledger gets a byte range, never the text, the digests or the salt id; the
-    record the edge hands the collector carries no segment data on the wire."""
+    record on the wire carries the digests and the salt id (for a remote collector), never the text
+    or the salt."""
     from prefixwise import fingerprint
 
     secret = "my-very-private-prompt-text-12345"
@@ -153,4 +154,5 @@ def test_segment_digests_of_a_long_system_prompt_stay_in_the_process(tmp_path):
     for rec in seen:
         wire = json.dumps(rec.to_dict())
         assert secret not in wire and "keep answers" not in wire
-        assert fingerprint.SEGMENT_SALT_ID not in wire and not [d for d in digests if d in wire]
+        assert fingerprint._SEGMENT_SALT.hex() not in wire
+        assert fingerprint.SEGMENT_SALT_ID in wire and all(b.segments in wire for b in rec.blocks)

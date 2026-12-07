@@ -95,8 +95,14 @@ or without `PREFIXWISE_HMAC_KEY` (which they do not use: the four hashes are unc
 salt id goes with the digests. When the first changed block (2.1) carries segment digests on both
 turns under one salt id and one grain, the ledger records the offset and length of the first segment
 that differs (`divergence_offset`, `divergence_span`), in bytes of the canonical JSON; otherwise none,
-never a guess. Cutting is memoised by canonical hash, like masking. Segment digests stay in the
-process: a record on the wire (a remote collector, the record log) does not carry them.
+never a guess. Cutting is memoised by canonical hash, like masking. On the wire (a remote
+collector, the record log) the digests travel as the unspaced hash does, one more string in the
+block's list of volatile kinds, `segments:<salt id>/<grain>/<end>.<digest>,...`: a collector up to
+0.13.2 accepts the record and ignores the entry (no range); a newer one takes it out, checks its form
+(at most 256 segments: the entry is about 2.3 kB for a 30 kB system prompt and at most about 7 kB for
+any block) and refuses a record whose entry is malformed. A remote edge's turns are compared segment
+by segment when one edge process made both; an edge restart, or two edges, give no range. The salt
+itself never leaves the edge's process.
 
 **Cache markers are not part of a block.** A `cache_control` says where to cache, not what the prompt
 is, and the usual pattern moves it to the newest message every turn, so it is left out of every hash.
@@ -620,9 +626,10 @@ Anthropic's request shape, and the Anthropic early-breakpoint case (each has han
 - **Per block, then per segment, not per token.** A change inside a system prompt or a tool of 2 KB or
   more is located to the first changed segment (a line, a few short lines or a piece of a long one; at
   most 256 per block), shown as `system[0] @ 28,410–28,470 B`: bytes of the block's canonical JSON,
-  not tokens. Only when one process fingerprinted both turns: segment digests are keyed with a random
-  salt the edge makes at start and never writes or sends, and turns under different salts get no
-  range (an edge restart; a remote edge, whose records carry no segment data yet). A message block is
+  not tokens. Only when one edge process fingerprinted both turns (in one process, or a remote edge
+  whose records carry the digests): segment digests are keyed with a random salt the edge makes at
+  start and never writes or sends, and turns under different salts get no range (an edge restart, two
+  edges, an edge up to 0.13.2). A message block is
   located per block only. The avoidable count comes from usage, so it is exact either way.
 - **Masking is broad.** Any token containing a digit is treated as volatile, so a system prompt that
   changes `v2` to `v3` reads as `volatile_system`, not `system_edit`. Dates with and without a year

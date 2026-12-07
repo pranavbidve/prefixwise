@@ -68,8 +68,14 @@ _CONVERSATION = ("messages", "tool_results", "user")
 # records received by `prefixwise collect`; 60 Responses turns of 101 blocks took 6.4 MB.) Past the
 # budget the least recently stored entry of either is forgotten, never the turn just stored; a turn
 # that would have been compared with a forgotten one is then `unknown`, as for a parent never seen.
-# Default 256 MB, about 270,000 blocks.
+# Default 256 MB, about 270,000 blocks. A large system or tool block's segment digests
+# (BlockFingerprint.segments) count on top, at their length plus SEGMENTS_OVERHEAD: measured with
+# tracemalloc on records decoded as `collect` receives them, a 30 kB system prompt's 2,313-character
+# string held 2,355 bytes more than the same record without it (3 kB: 902 characters, 964 bytes). In
+# one process the string is shared with the fingerprint memo, so this counts it once per block, not
+# once per string: an overestimate there.
 BLOCK_BYTES = 1000
+SEGMENTS_OVERHEAD = 64
 SNAPSHOT_BYTES = max(0, int(os.environ.get("PREFIXWISE_SNAPSHOT_BYTES", str(256 * 1024 * 1024))))
 
 
@@ -113,7 +119,8 @@ class _SnapshotBudget:
         self.bytes += step * 8 * len(snapshot.blocks)  # its list's pointers
         for block in snapshot.blocks:
             if self._hold(self.blocks, block, step):
-                self.bytes += step * BLOCK_BYTES
+                segments = len(block.segments) + SEGMENTS_OVERHEAD if block.segments else 0
+                self.bytes += step * (BLOCK_BYTES + segments)
 
     def stored(self, snapshots: "_SnapshotMap", key, old, value) -> None:
         if old is not None:

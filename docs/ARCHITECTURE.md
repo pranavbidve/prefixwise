@@ -110,8 +110,11 @@ flowchart LR
   last response id for that chain. OpenTelemetry spans are exported here, where the request's
   trace is; with a remote collector they carry no verdict.
 - **The turn record** (`records.py`) is the boundary: block hashes, positions, counts, digests of the
-  prompt-affecting parameters, the provider's usage, the engine join's verdict. Never text. It is
-  versioned, and a collector refuses a version it does not read.
+  prompt-affecting parameters, the provider's usage, the engine join's verdict, and a large system or
+  tool block's segment digests (keyed with a salt that never leaves the edge's process). Never text.
+  It is versioned, and a collector refuses a version it does not read; a field added later rides
+  inside one an older collector already reads (`UNSPACED_TAG`, `SEGMENTS_TAG` in a block's volatile
+  kinds), so an edge can be upgraded before its collector.
 - **The collector** (`collector.py`) owns the conversation state (lanes per session and model,
   Responses snapshots, per-session facts), compares each record with its conversation's previous
   turn, names the cause, scores it against the provider's reason, prices it and writes the ledger;

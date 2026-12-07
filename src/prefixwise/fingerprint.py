@@ -26,10 +26,11 @@ hashes per block:
 
 A system or tool block of SEGMENT_MIN_BYTES or more also carries
 ``segments``: short digests of its lines (block_segments), keyed with a
-random salt that lives only in this process, so the collector in the
-same process can say where inside the block a change is
-(segment_span). They are not hashes of the block: they never decide a
-cause, never leave the process and are left out of a block's equality.
+random salt that lives only in this process, so a collector can say
+where inside the block a change is (segment_span) between two turns this
+process fingerprinted. They travel in the turn record (records.SEGMENTS_TAG);
+the salt never does. They are not hashes of the block: they never decide a
+cause, are never written to the ledger and are left out of a block's equality.
 
 Hashes are stored, never raw prompts, by default.
 
@@ -418,6 +419,27 @@ def _parse_segments(segments: str) -> tuple[str, str, list[tuple[int, str]]] | N
     return salt_id, grain, pairs
 
 
+_HEX = frozenset("0123456789abcdef")
+
+
+def segments_well_formed(segments: str) -> bool:
+    """Whether a string is a block's segment digests as block_segments makes them, at most SEGMENT_MAX
+    of them: what a collector checks in a record from another process (so the string it keeps is
+    bounded, about 5.4 kB for a 1 MB block)."""
+    parsed = _parse_segments(segments) if isinstance(segments, str) else None
+    if parsed is None:
+        return False
+    salt_id, grain, pairs = parsed
+    if not (0 < len(salt_id) <= 32 and set(salt_id) <= _HEX) or not (grain.isdigit() and len(grain) <= 10):
+        return False
+    g = int(grain)
+    if g < _SEGMENT_MIN_GRAIN or g & (g - 1) or not 0 < len(pairs) <= SEGMENT_MAX:
+        return False
+    ends = [end for end, _ in pairs]
+    return (all(a < b for a, b in zip([0] + ends, ends)) and ends[-1] < 1 << 40
+            and all(len(d) == _SEGMENT_DIGEST_HEX and set(d) <= _HEX for _, d in pairs))
+
+
 def segment_span(old: str, new: str) -> tuple[int, int] | None:
     """(offset, length) in bytes of the first segment of `new` that differs from `old`, the two being
     one block's segment digests on two turns; the first changed byte is in it. None when either has
@@ -468,8 +490,8 @@ class BlockFingerprint:
     unspaced: str = ""
     # A large system or tool block's segment digests (block_segments), keyed with this process's salt:
     # where inside the block a change is (segment_span). "" for every other block. Not part of the
-    # block's identity (two fingerprints of one block compare equal under any salt), and not on the
-    # wire: TurnRecord.to_dict leaves it out.
+    # block's identity (two fingerprints of one block compare equal under any salt). On the wire it
+    # rides in `volatile` (records.SEGMENTS_TAG), never as a key of its own.
     segments: str = field(default="", compare=False, repr=False)
 
 

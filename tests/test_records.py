@@ -116,3 +116,100 @@ def test_the_engine_block_size_travels_on_the_record():
                                                         discard=lambda t: None)
     [rec] = _records(p, [b])
     assert rec.engine_block == 16 and TurnRecord.from_dict(json.loads(json.dumps(rec.to_dict()))).engine_block == 16
+
+
+# -- a large block's segment digests on the wire --------------------------------------------------
+
+LONG_SYSTEM = "\n".join(f"Rule {i:03d}: answer in the house style and cite the handbook section." for i in range(400))
+
+
+def _module_0_13_2(name):
+    """A module of prefixwise as released in 0.13.2 (7a5dcc8), loaded beside today's package (its
+    relative imports get today's modules). Skipped where the repository's history is not at hand."""
+    import importlib.util
+    import os
+    import subprocess
+    import sys
+    try:
+        source = subprocess.run(["git", "show", f"7a5dcc8:src/prefixwise/{name}.py"], capture_output=True,
+                                text=True, check=True, cwd=os.path.dirname(os.path.abspath(__file__))).stdout
+    except (OSError, subprocess.CalledProcessError):
+        pytest.skip("the 0.13.2 source is not available (no git history)")
+    spec = importlib.util.spec_from_loader(f"prefixwise._{name}_0_13_2", loader=None)
+    mod = importlib.util.module_from_spec(spec)
+    mod.__package__ = "prefixwise"
+    sys.modules[spec.name] = mod  # (dataclasses look their module up)
+    try:
+        exec(compile(source, f"{name}_0_13_2.py", "exec"), mod.__dict__)
+    finally:
+        del sys.modules[spec.name]
+    return mod
+
+
+def _records_0_13_2():
+    """The record parser of every collector up to 0.13.2: its records.py with its own BlockFingerprint
+    (which has no `segments` field, so a block key of that name would be refused)."""
+    records = _module_0_13_2("records")
+    records.BlockFingerprint = _module_0_13_2("fingerprint").BlockFingerprint
+    return records
+
+
+def _long_record():
+    from prefixwise.fingerprint import Fingerprinter
+    fp = Fingerprinter()
+    return TurnRecord(provider="anthropic", api="chat", model=MODEL, session_id="s", agent_id="a", request_id="r",
+                      blocks=[fp.fingerprint_block("system", 0, LONG_SYSTEM), fp.fingerprint_block("user", 1, "hi")])
+
+
+def test_a_0_13_2_collector_accepts_a_record_with_segment_digests_and_ignores_them():
+    rec = _long_record()
+    assert rec.blocks[0].segments and not rec.blocks[1].segments
+    wire = json.loads(json.dumps(rec.to_dict()))
+    assert "segments" not in wire["blocks"][0]  # never a key of its own: 0.13.2 refuses unknown keys
+    old = _records_0_13_2().TurnRecord.from_dict(json.loads(json.dumps(wire)))  # no RecordError: not lost
+    assert [b.raw for b in old.blocks] == [b.raw for b in rec.blocks]
+    assert old.blocks[0].unspaced == rec.blocks[0].unspaced  # the tag it knows is still read
+    # the entry stays in `volatile`, where 0.13.2 looks only for the kinds it names: no note changes
+    assert any(k.startswith("segments:") for k in old.blocks[0].volatile)
+    from prefixwise.classifier import _volatile_kinds
+    assert _volatile_kinds(old.blocks, old.blocks) == _volatile_kinds(rec.blocks, rec.blocks)
+    # today's collector takes the digests back out of the same dict
+    new = TurnRecord.from_dict(wire)
+    assert new.blocks[0].segments == rec.blocks[0].segments and new.blocks[0].volatile == rec.blocks[0].volatile
+
+
+def test_a_malformed_or_oversized_segment_entry_is_refused():
+    from prefixwise.fingerprint import SEGMENT_MAX
+    from prefixwise.records import SEGMENTS_TAG
+    good = _long_record().to_dict()
+    entry = next(k for k in good["blocks"][0]["volatile"] if k.startswith(SEGMENTS_TAG))
+    salt_id, grain, _ = entry[len(SEGMENTS_TAG):].split("/")
+    too_many = ",".join(f"{64 * (i + 1)}.{'a' * 12}" for i in range(SEGMENT_MAX + 1))
+    for bad in (SEGMENTS_TAG, SEGMENTS_TAG + "x", f"{SEGMENTS_TAG}{salt_id}/{grain}/{too_many}",
+                f"{SEGMENTS_TAG}{salt_id}/63/64.{'a' * 12}",  # not a grain block_segments makes
+                f"{SEGMENTS_TAG}{salt_id}/{grain}/128.{'a' * 12},64.{'b' * 12}",  # ends going back
+                f"{SEGMENTS_TAG}{salt_id}/{grain}/64.{'A' * 12}"):
+        d = json.loads(json.dumps(good))
+        d["blocks"][0]["volatile"] = [k for k in d["blocks"][0]["volatile"] if k != entry] + [bad]
+        with pytest.raises(RecordError):
+            TurnRecord.from_dict(d)
+    d = json.loads(json.dumps(good))
+    d["blocks"][0]["volatile"].append(entry)  # twice
+    with pytest.raises(RecordError):
+        TurnRecord.from_dict(d)
+
+
+def test_segment_digests_grow_a_record_by_a_bounded_amount():
+    """At most SEGMENT_MAX (256) digests a block: about 3 kB on the wire for a 30 kB system prompt, and
+    under 6 kB for a 1 MB block (at most ~7 kB for any)."""
+    from prefixwise.fingerprint import Fingerprinter
+    from prefixwise.records import SEGMENTS_TAG
+
+    def growth(text):
+        rec = TurnRecord(provider="anthropic", api="chat", model=MODEL, session_id="s", agent_id="a",
+                         request_id="r", blocks=[Fingerprinter().fingerprint_block("system", 0, text)])
+        [entry] = [k for k in rec.to_dict()["blocks"][0]["volatile"] if k.startswith(SEGMENTS_TAG)]
+        return len(json.dumps(entry))
+
+    assert growth(LONG_SYSTEM[:30_000]) <= 3_500
+    assert growth("Be concise and kind. " * 50_000) <= 6_000  # ~1 MB
