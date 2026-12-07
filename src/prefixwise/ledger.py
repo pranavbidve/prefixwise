@@ -336,13 +336,55 @@ def _purge_freed_pages(conn, path: str, scrubbed: int) -> None:
     print(done if ok else f"{done}, but another process was using the file{finish}", file=sys.stderr)
 
 
+def _claim_writer(path: str):
+    """Take the advisory lock file beside a ledger (`<path>.lock`) that a long-running writer holds
+    for its lifetime. If another live process holds it, say so once and carry on: two processes on
+    one ledger keep separate conversation state (wrong parents, false edits) and compete for SQLite's
+    write lock (rows lost to `database is locked`), but refusing would break setups that run today.
+    The kernel drops the lock when its process exits, so a lock file left by a dead process is simply
+    taken over. Returns the open lock file (keep it open), or None where no lock could be taken
+    (no fcntl, as on Windows, an unwritable directory, or another holder)."""
+    try:
+        import fcntl
+    except ImportError:  # no advisory locks here: no warning either
+        return None
+    lock_path = path + ".lock"
+    try:
+        f = os.fdopen(os.open(lock_path, os.O_RDWR | os.O_CREAT, 0o600), "r+")
+    except OSError:
+        return None
+    try:
+        fcntl.flock(f, fcntl.LOCK_EX | fcntl.LOCK_NB)  # per open file: a second open in one process conflicts too
+    except OSError:
+        holder = f.read().strip()
+        f.close()
+        who = f"PID {holder}" if holder.isdigit() else "another process"
+        print(f"prefixwise: another Prefixwise process ({who}) is already writing {path}. Each process keeps its "
+              "own conversation state, so a session split between them gets wrong verdicts, and they compete for "
+              "the ledger's write lock (rows can be lost). For several proxies on one ledger, run one "
+              "`prefixwise collect` and start each proxy with --collector, or use the Redis record log "
+              "(docs/GUIDE.md). Carrying on.", file=sys.stderr, flush=True)
+        return None
+    try:
+        f.seek(0)
+        f.truncate()
+        f.write(str(os.getpid()))
+        f.flush()
+    except OSError:
+        pass
+    return f
+
+
 class Ledger:
-    def __init__(self, path: str = ":memory:"):
+    def __init__(self, path: str = ":memory:", writer: bool = False):
         # check_same_thread=False: the proxy serves on threads; every
         # read and write goes through self._lock instead.
         import threading
 
         self._lock = threading.Lock()
+        # writer: a long-running writer (the proxy's or collector's ledger) holds the lock file beside
+        # the ledger and is warned if another process holds it. Reads (report, turns) take no lock.
+        self._writer_lock = _claim_writer(path) if writer and path != ":memory:" else None
         # The ledger holds no prompt text, but its ids and counts are still
         # the user's business: create it owner-only (0600).
         if path != ":memory:":

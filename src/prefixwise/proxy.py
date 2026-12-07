@@ -817,7 +817,7 @@ class PrefixwiseProxy:
                 backend = url  # an HTTP collector: the Sender builds the backend
             self.collector = RemoteCollector(Sender(backend, token or None), PriceTable.load(prices))
         else:
-            self.collector = Collector(Ledger(ledger_path), PriceTable.load(prices))
+            self.collector = Collector(Ledger(ledger_path, writer=True), PriceTable.load(prices))
         self.collect_only = False  # `prefixwise collect`: a collector with no upstream (serves /api/v1/ingest)
         self.log_consumer = None  # `prefixwise collect --log`: reads the record log into this collector
         self.spans = _spans(otel if otel is not None else os.environ.get("PREFIXWISE_OTEL"))

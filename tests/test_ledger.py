@@ -1,3 +1,5 @@
+import os
+
 from prefixwise.ledger import Ledger, LedgerEntry, avoidable_for_turn, avoidable_tokens, reuse_adjusted_reads
 
 
@@ -92,3 +94,92 @@ def test_avoidable_for_turn_counts_waste_only():
     # claimed (counting this whole prompt would count appended content as waste).
     assert avoidable_for_turn(False, 2000, 0, None) == 0
     assert avoidable_for_turn(False, 2000, 0, 0) == 0
+
+
+def test_a_second_writer_on_one_ledger_is_warned_once_with_the_alternatives(tmp_path, capsys):
+    path = str(tmp_path / "shared.db")
+    first = Ledger(path, writer=True)
+    assert capsys.readouterr().err == ""  # the only writer: nothing to say
+    second = Ledger(path, writer=True)
+    err = capsys.readouterr().err
+    assert err.count("prefixwise:") == 1
+    assert f"PID {os.getpid()}" in err and path in err
+    assert "prefixwise collect" in err and "Redis" in err
+    # It warns, never refuses: both keep writing.
+    first.record(entry(request_id="r1"))
+    second.record(entry(request_id="r2"))
+    assert Ledger(path).request_ids() == {"r1", "r2"}
+
+
+def test_a_lock_left_by_a_process_that_is_gone_is_taken_over_quietly(tmp_path, capsys):
+    import subprocess
+    import sys
+
+    path = str(tmp_path / "shared.db")
+    # A writer that exits without cleaning up leaves its lock file behind, naming a dead PID.
+    subprocess.run([sys.executable, "-c", f"from prefixwise.ledger import Ledger; Ledger({path!r}, writer=True)"],
+                   check=True)
+    assert os.path.exists(path + ".lock")
+    first = Ledger(path, writer=True)
+    assert capsys.readouterr().err == ""
+    Ledger(path, writer=True)  # the next writer names the new holder, not the dead one
+    assert f"PID {os.getpid()}" in capsys.readouterr().err
+    first.record(entry(request_id="r1"))
+
+
+def test_a_writer_in_another_live_process_is_named(tmp_path, capsys):
+    import subprocess
+    import sys
+
+    path = str(tmp_path / "shared.db")
+    child = subprocess.Popen(
+        [sys.executable, "-c", "import sys; from prefixwise.ledger import Ledger; "
+         f"led = Ledger({path!r}, writer=True); print('ready', flush=True); sys.stdin.read()"],
+        stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+    try:
+        assert child.stdout.readline().strip() == "ready"
+        here = Ledger(path, writer=True)
+        err = capsys.readouterr().err
+        assert f"PID {child.pid}" in err and "prefixwise collect" in err
+        here.record(entry(request_id="r1"))  # still writes
+    finally:
+        _, child_err = child.communicate("", timeout=30)
+    assert child.returncode == 0, child_err
+    assert child_err == ""  # the first writer was alone when it opened
+
+
+def test_two_proxies_on_one_ledger_warn_and_report_and_turns_do_not(tmp_path, capsys):
+    from prefixwise.cli import main
+    from prefixwise.proxy import PrefixwiseProxy
+
+    path = str(tmp_path / "prefixwise.db")
+    serving = PrefixwiseProxy(ledger_path=path, mock=True)
+    PrefixwiseProxy(ledger_path=path, mock=True).collector.ledger.record(entry(request_id="r1"))
+    assert "prefixwise collect" in capsys.readouterr().err
+    serving.collector.ledger.record(entry(request_id="r2"))
+    assert main(["report", "--ledger", path]) == 0
+    assert main(["report", "--session", "s1", "--ledger", path]) == 0  # the session's turns
+    assert "prefixwise collect" not in capsys.readouterr().err
+
+
+def test_without_advisory_locks_a_writer_opens_quietly(tmp_path, capsys, monkeypatch):
+    import sys
+
+    monkeypatch.setitem(sys.modules, "fcntl", None)  # as on Windows
+    path = str(tmp_path / "shared.db")
+    Ledger(path, writer=True)
+    Ledger(path, writer=True).record(entry(request_id="r1"))
+    assert capsys.readouterr().err == ""
+
+
+def test_reading_a_ledger_takes_no_lock_and_says_nothing(tmp_path, capsys):
+    path = str(tmp_path / "shared.db")
+    writer = Ledger(path, writer=True)
+    writer.record(entry(request_id="r1"))
+    reader = Ledger(path)  # what report, turns and explain open
+    assert reader.get_request("r1")["request_id"] == "r1"
+    with reader.reader() as conn:
+        assert conn.execute("SELECT COUNT(*) FROM entries").fetchone()[0] == 1
+    assert capsys.readouterr().err == ""
+    Ledger(path, writer=True)  # and the writer's lock is still the only one taken
+    assert f"PID {os.getpid()}" in capsys.readouterr().err
