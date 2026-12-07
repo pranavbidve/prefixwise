@@ -15,7 +15,7 @@ Providers and engines report *how many* tokens missed the prompt cache, not *why
 - **Prevent.** `prefixwise check` fails CI when a code change would break the cache.
 - **Auto-detect.** It recognises vLLM and SGLang behind a URL and, when the engine publishes KV events, subscribes to them on its own.
 
-It stores hashes and counts, never your prompts (one exception: an Anthropic message thread's conversation is held in the edge's memory for at most an hour after its last use, never written or sent anywhere; [SECURITY.md](SECURITY.md)). No dependencies, Python 3.10 or newer, MIT. Alpha: the verdicts are tested (see [Results](#results)); the command line may still change between minor versions.
+It stores hashes and counts, never your prompts (exceptions, in memory only, never written or sent anywhere: an Anthropic message thread's conversation, for at most an hour after its last use and within 256 threads / 256 MB per edge, by default; and, in the LiteLLM callback, the body LiteLLM sent for a streamed or Messages API call, until LiteLLM reports the call finished (or, for a call whose result never comes, the first call 15 minutes later), within 256 bodies / 256 MB per callback; [SECURITY.md](SECURITY.md)). No dependencies, Python 3.10 or newer, MIT. Alpha: the verdicts are tested (see [Results](#results)); the command line may still change between minor versions.
 
 ## Try it
 

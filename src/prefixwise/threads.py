@@ -15,7 +15,8 @@ What is kept is prompt text and completions: the system prompt, the tools, every
 reply of the thread. It is held in this process's memory only, as compact JSON, and is never
 written to the ledger or to disk, never put in a record (a record carries only hashes, so nothing of
 it reaches a collector, a sink or a span), and never logged. Not kept: `mcp_servers` (their
-authorization tokens) and `container`, which nothing judged reads. It is bounded three ways:
+authorization tokens) and `container`, which nothing judged reads. It is bounded three ways, per store
+(one per edge instance: a process with several edges holds up to this much for each):
 
 - a thread is dropped ``THREAD_SECONDS`` after its last use (one hour, the longest the API keeps a
   thread after its last use; one background sweep for the process drops it even when no request
