@@ -140,6 +140,38 @@ instead of ingesting them:
 - the engine join (vLLM/SGLang KV events) stays with the edge that fronts the engine; its verdict
   travels in the record.
 
+**Long sessions and concurrent agents (measured: `tests/test_soak.py`, opt-in with `pytest -m soak`).**
+A real `prefixwise collect` process (file ledger, auth token) receives records over HTTP from two edges
+(`PrefixwiseProxy` with `collector_url`, in the test process, the provider answered by a script). Each
+round, eight agents run at once, four on each edge, each a new session of 58 turns: a main conversation
+of 44 turns and two subagents (their own system prompts and opening messages) whose 8 and 6 turns are
+interleaved with it, in one session id. Every turn's cause is known from the script: appends that read
+the whole cached prefix (`none`), the first turn of each conversation (`first_write`), two rewritten
+earlier messages per session (`history_edit`) and one idle gap of 400 s against a 5-minute cache
+(`ttl_expired`; the records' timestamps are moved forward, not waited for). Thirty rounds: 13,920 turns,
+240 sessions. Measured on a 4-CPU Linux container (x86_64, Python 3.13), four runs:
+- every turn sent has exactly one row, and every row has the script's cause (720 `first_write`, 12,480
+  `none`, 480 `history_edit`, 240 `ttl_expired`): no false cause, no lost or duplicated row, nothing
+  dropped by the edges, refused or left unwritten by the collector, no turn taken as concurrent, and a
+  clean SIGTERM shutdown;
+- 424-487 rows/s end to end, with the collector at 0.51-0.58 ms of CPU a row (about a quarter of one
+  CPU): the edges in the test process, not the collector, set the rate;
+- collector RSS: 27 MB at start and after a warm-up of three turns, 104-111 MB at the end with default
+  settings, which keep every session's state: about 18-20 MB in the first round, then 2.0-2.6 MB a
+  round, or 0.25-0.28 MB per 58-turn session held (about 116 remembered blocks, so some 2.3 kB of RSS a
+  block; tracemalloc counts about 0.7 kB of Python objects a block, the rest is the allocator). With
+  `PREFIXWISE_MAX_SESSIONS=16` the same traffic levels off at 70-78 MB: the second half of the rounds
+  peaked 4.3 MB below to 2.3 MB above the first half's peak (18-26 MB above with default settings). So
+  the growth is the conversation state kept, not a leak; it continues until the session count cap.
+  The test asserts growth under 40 MB + 4 MB a round (160 MB at 30 rounds) with default settings, and
+  under 10 MB from the first half's peak to the second's with the cap.
+Not covered: real agents' traffic (the sessions are scripted), clock-shifted rather than real idle
+gaps, the Responses API and other providers, the record log (Redis), sessions spread over several
+edges, and more sessions than the caps. `PREFIXWISE_SNAPSHOT_BYTES` alone does not level the curve:
+lowered to 8 MB it still grew about 2.2 MB a round over 30 rounds, since each lane also holds its
+conversations' latest turns, bounded per lane (`PREFIXWISE_LANE_BLOCKS`) and in number of lanes
+(`PREFIXWISE_MAX_SESSIONS`), not in bytes across lanes (GUIDE, Memory).
+
 **Several collectors (built: `prefixwise.log`, `prefixwise collect --log`).** Records go on a
 Redis Stream partitioned by session id (`crc32(session_id) % PREFIXWISE_LOG_PARTITIONS`, 16 by
 default, the same on every edge and collector). Each collector owns a set of partitions

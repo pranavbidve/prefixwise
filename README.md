@@ -171,7 +171,7 @@ Prometheus metrics with an alert rule and a Grafana dashboard ([docs](docs/prome
 - **One traffic shape per proof.** `canonical_tools` was proven on Claude Haiku 5.5 and Qwen3-4B, `auto_breakpoints` on Haiku 5.5 only; both on scripted multi-turn sessions seconds apart, not an agent's own traffic.
 - **OpenAI's own verdict is unchecked.** Its diagnostics answered `unavailable` on every call we made. Prefixwise still classifies OpenAI traffic.
 - **A change is located per block, not per token.** An edit at the end of a long system prompt is reported for the whole block.
-- **Long sessions and many agents at once** are less tested than short ones.
+- **Long sessions and many agents at once are tested on scripted traffic only.** An opt-in soak test runs 8 concurrent agents of 58 turns each (two subagents interleaved; 13,920 turns in all) through `prefixwise collect` over HTTP: every turn gets one row with the cause it should, and collector memory grows by about 0.27 MB per session held, levelling off where `PREFIXWISE_MAX_SESSIONS` caps the sessions ([numbers](docs/specs/hyperscale.md)). Real agents at that scale, the Responses API and the Redis log are not covered.
 - **Dollars need a price.** Models in the dated table are priced; others show a dash until you add rates. A row past its end date (`valid_until`) shows a dash too, with a warning that names the model and the date, and `/health` and `prefixwise report` list it.
 - **Ollama and llama.cpp report no cached tokens** (most builds): Prefixwise names every change to the prompt, but cannot tell a hit from a miss there, and says so.
 - **API keys only.** An agent signed in with a subscription cannot be routed through a proxy; use `prefixwise import` for those.
