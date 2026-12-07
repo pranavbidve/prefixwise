@@ -2,16 +2,21 @@
 
 ## Unreleased
 
-Fixes from an audit: a byte budget for the LiteLLM callback's kept bodies, a warning for price rows that have ended, and OpenAI's 12-hour cache writes priced in the unread-write surcharge.
+Fixes from an audit: ledger writes off the request path, a byte budget for the collector's snapshots and the LiteLLM callback's kept bodies, a warning for two writers on one ledger and for price rows that have ended, and OpenAI's 12-hour cache writes priced in the unread-write surcharge.
 
 **Before you upgrade** (from 0.13.2):
-- **New setting:** `PREFIXWISE_LITELLM_BODY_BYTES` (default 256 MB) bounds the request bodies the LiteLLM callback keeps.
+- **`POST /api/v1/ingest` and the record log:** a batch is answered only once its rows are committed, so it can take longer, and it answers 500 when the ledger refused a row for the file (full, locked); the edge sends the batch again, which writes the row as first judged. A row refused for its own value is counted (`ingest.unwritten` in `/health`) and not retried.
+- **A lock file beside the ledger:** a proxy, collector or `prefixwise import` writing a ledger holds `<ledger>.lock` (0600) and warns, without refusing, when another live writer holds it. Add `*.db.lock` to your ignore files if you keep ledgers in a repository.
+- **New settings:** `PREFIXWISE_SNAPSHOT_BYTES` (default 256 MB) bounds the collector's remembered turns by size; `PREFIXWISE_LITELLM_BODY_BYTES` (default 256 MB) bounds the request bodies the LiteLLM callback keeps.
 - **Costs that change:** the unread-write surcharge of an OpenAI 12-hour cache write is priced at the 12-hour rate, 1.5x input (it was priced as a 30-minute write, 0.25x). Rows already in a ledger keep the cost they were stored with.
 
 **New:**
 
+- **Ledger writes off the request path.** The collector queues each row for one writer thread per ledger, which commits in order, in batches; request latency no longer includes the disk commit. Reads in the same process see every row recorded before them. Past 10,000 queued rows, `ingest` commits the queue itself (outside the collector's lock) before it returns. `Ledger.close()` commits, closes the sinks, lets go of the lock file and closes the connection. Timings in docs/specs/hyperscale.md are one manual run, not a kept benchmark.
+- **Two writers on one ledger are warned of** (`<ledger>.lock`, above). The warning names the other process's PID, or says the other writer is in this process. A writer that was warned holds no lock: once the first holder exits, a third writer is not warned (docs/GUIDE.md).
 - **Price rows that have ended are said so.** A row past its `valid_until` (its requests are not priced), or ending within 14 days, is warned of on stderr once per process; `/health` lists the ended rows used (`expired_prices`), and `report` and `report --share` say "Price ended" for a model a request in the window used after its row ended.
-- **Memory bounded by size.** The LiteLLM callback's kept bodies have a byte cap (`PREFIXWISE_LITELLM_BODY_BYTES`).
+- **Memory bounded by size.** The collector's remembered turns share a byte budget (`PREFIXWISE_SNAPSHOT_BYTES`); a turn whose session's latest turn was forgotten for it is `unknown`, not a false `first_write`, and is left out of the unexplained share. The LiteLLM callback's kept bodies have a byte cap (`PREFIXWISE_LITELLM_BODY_BYTES`).
+- **A soak test** of long sessions and concurrent agents through `prefixwise collect` (`tests/test_soak.py`, opt-in: `pytest -m soak` or `PREFIXWISE_TEST_SOAK=1`).
 
 ## 0.13.2: 2026-12-05
 

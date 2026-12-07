@@ -353,27 +353,44 @@ def _claim_writer(path: str):
     write lock (rows lost to `database is locked`), but refusing would break setups that run today.
     The kernel drops the lock when its process exits, so a lock file left by a dead process is simply
     taken over. Returns the open lock file (keep it open), or None where no lock could be taken
-    (no fcntl, as on Windows, an unwritable directory, or another holder)."""
+    (no fcntl, as on Windows, an unwritable directory, a lock file that is a link, or another holder).
+    A writer that got None does not try again later: once the holder exits, a third writer takes the
+    lock without a warning while this one is still writing (documented in docs/GUIDE.md)."""
     try:
         import fcntl
     except ImportError:  # no advisory locks here: no warning either
         return None
+    import stat
+
     lock_path = path + ".lock"
     try:
-        f = os.fdopen(os.open(lock_path, os.O_RDWR | os.O_CREAT, 0o600), "r+")
-    except OSError:
+        # Never through a link: a `.lock` planted as a link to another file would have that file
+        # truncated and written (O_NOFOLLOW for a symbolic link, one name for a hard link).
+        fd = os.open(lock_path, os.O_RDWR | os.O_CREAT | getattr(os, "O_NOFOLLOW", 0), 0o600)
+    except OSError as exc:
+        if os.path.islink(lock_path):
+            print(f"prefixwise: {lock_path} is a link, not a lock file: not using it (remove it). {exc.strerror}",
+                  file=sys.stderr, flush=True)
         return None
+    st = os.fstat(fd)
+    if not stat.S_ISREG(st.st_mode) or st.st_nlink != 1:
+        os.close(fd)
+        print(f"prefixwise: {lock_path} is not a plain file of its own (a link to another file?): not using it "
+              "(remove it)", file=sys.stderr, flush=True)
+        return None
+    f = os.fdopen(fd, "r+")
     try:
         fcntl.flock(f, fcntl.LOCK_EX | fcntl.LOCK_NB)  # per open file: a second open in one process conflicts too
     except OSError:
         holder = f.read().strip()
         f.close()
-        who = f"PID {holder}" if holder.isdigit() else "another process"
-        print(f"prefixwise: another Prefixwise process ({who}) is already writing {path}. Each process keeps its "
-              "own conversation state, so a session split between them gets wrong verdicts, and they compete for "
-              "the ledger's write lock (rows can be lost). For several proxies on one ledger, run one "
-              "`prefixwise collect` and start each proxy with --collector, or use the Redis record log "
-              "(docs/GUIDE.md). Carrying on.", file=sys.stderr, flush=True)
+        who = (f"another writer in this process (PID {holder}, another Ledger opened as a writer)"
+               if holder == str(os.getpid()) else
+               f"another Prefixwise process (PID {holder})" if holder.isdigit() else "another Prefixwise process")
+        print(f"prefixwise: {who} is already writing {path}. Each keeps its own conversation state, so a session "
+              "split between them gets wrong verdicts, and they compete for the ledger's write lock (rows can be "
+              "lost). For several proxies on one ledger, run one `prefixwise collect` and start each proxy with "
+              "--collector, or use the Redis record log (docs/GUIDE.md). Carrying on.", file=sys.stderr, flush=True)
         return None
     try:
         f.seek(0)
@@ -391,13 +408,15 @@ _writing: "weakref.WeakSet[Ledger]" = weakref.WeakSet()  # ledgers whose writer 
 @atexit.register
 def _flush_at_exit() -> None:
     """Rows still queued when the interpreter exits are committed (the writer is a daemon thread), and
-    the connection is closed, as it would be had the ledger been freed: SQLite then folds the
-    write-ahead log back into the file, so a copy of the file alone holds every row."""
+    the write-ahead log is folded back into the file (a checkpoint), so a copy of the file alone holds
+    every row. The connection stays open: a daemon thread serving a request, or an exit handler that
+    runs after this one, may still be using it."""
     for ledger in list(_writing):
         try:
             ledger.flush()
-            with ledger._lock:
-                ledger._conn.close()
+            if ledger.path != ":memory:":
+                with ledger._lock:
+                    ledger._conn.execute("PRAGMA wal_checkpoint(PASSIVE)")
         except Exception:  # noqa: BLE001 - exiting anyway
             pass
 
@@ -408,11 +427,11 @@ class Ledger:
     row to the sinks. Every read here (and `conn`, `reader()`) first commits what is queued (by any
     Ledger on the same file), so a reader in the same process sees every row recorded before it, even
     through a Ledger of its own; another process sees a row once the writer has committed it (normally
-    within a millisecond). `flush()` commits the queue now; `close_sinks()` and the interpreter's exit
-    flush it too. A row the writer cannot commit is reported on stderr, counted in `write_errors` and
-    handed to `on_unwritten(entry, at, exc)` if set; the rows around it are kept. A sink's `record`
-    runs on whichever thread committed (the writer's, usually): it must be quick and must not write
-    to this ledger."""
+    within a millisecond). `flush()` commits the rows queued before it now; `close_sinks()`, `close()`
+    and the interpreter's exit flush them too. A row the writer cannot commit is reported on stderr,
+    counted in `write_errors` and handed to `on_unwritten(entry, at, exc)` if set and to each
+    `add_unwritten_listener`; the rows around it are kept. A sink's `record` runs on whichever thread
+    committed (the writer's, usually): it must be quick and must not write to this ledger."""
 
     def __init__(self, path: str = ":memory:", writer: bool = False):
         # check_same_thread=False: the proxy serves on threads, and the writer thread commits; every
@@ -420,6 +439,10 @@ class Ledger:
         self._lock = threading.RLock()
         self._queue: deque = deque()  # (entry, at) recorded and not yet committed, in order
         self._queue_cv = threading.Condition()
+        # Rows ever queued, and ever taken off the queue (and committed or refused, under _lock): a
+        # flush waits for the rows queued before it, not for a queue that writers keep filling.
+        self._queued = 0
+        self._taken = 0
         self._writer = None  # the writer thread, while it runs
         # Committed rows on their way to the sinks, in commit order. One thread at a time hands them
         # over, outside the ledger's lock; a thread that commits while another is at it moves on.
@@ -428,6 +451,8 @@ class Ledger:
         self._delivering = False
         self.write_errors = 0
         self.on_unwritten = None
+        self._unwritten_listeners: list = []  # weak references (add_unwritten_listener)
+        self._closed = False
         # writer: a long-running writer (the proxy's or collector's ledger) holds the lock file beside
         # the ledger and is warned if another process holds it. Reads (report, turns) take no lock.
         self._writer_lock = _claim_writer(path) if writer and path != ":memory:" else None
@@ -478,6 +503,15 @@ class Ledger:
             if scrubbed:
                 _purge_freed_pages(self._conn, path, scrubbed)
 
+    def add_unwritten_listener(self, listener) -> None:
+        """Also hand each row the writer cannot commit to `listener(entry, at, exc)`, as `on_unwritten`,
+        alongside every other listener: several collectors on one ledger each hear of every refused
+        row. Held weakly (a bound method as `weakref.WeakMethod`): a collector that is gone stops
+        listening."""
+        ref = weakref.WeakMethod(listener) if hasattr(listener, "__self__") else weakref.ref(listener)
+        with self._lock:
+            self._unwritten_listeners = [r for r in self._unwritten_listeners if r() is not None] + [ref]
+
     def add_sink(self, sink) -> None:
         """A LedgerSink (record(entry, at), close(timeout)) that gets a copy of every row once it is
         committed here. A sink that raises is reported once and skipped; the ledger is unaffected."""
@@ -494,18 +528,41 @@ class Ledger:
             except Exception:  # noqa: BLE001
                 pass
 
+    def close(self, timeout: float = 5.0) -> None:
+        """Done with this ledger: commit what is queued, let the sinks have it and close them
+        (`close_sinks`), let go of the writer's lock file, and close the connection. Use it, rather
+        than waiting for the ledger to be freed, wherever a writer finishes before its process does
+        (an import), so the next writer is not warned of it. Calling it again does nothing."""
+        if self._closed:
+            return
+        self._closed = True
+        self.close_sinks(timeout)
+        _writing.discard(self)
+        with self._lock:
+            if self._writer_lock is not None:
+                self._writer_lock.close()  # the kernel drops the lock with the last descriptor
+                self._writer_lock = None
+            self._conn.close()
+
     @property
     def conn(self) -> sqlite3.Connection:
-        """The ledger's own connection, with every row recorded so far committed. Use it under _lock."""
+        """The ledger's own connection, with every row recorded so far committed. Take it before taking
+        _lock, then use it under _lock: taken with _lock already held, the rows other Ledgers on the
+        same file have queued are not committed first (that would wait on their locks while holding
+        this one, and two such readers would wait on each other)."""
         self._before_read()
         return self._conn
 
-    def record(self, entry: LedgerEntry, at: float | None = None) -> None:
+    def record(self, entry: LedgerEntry, at: float | None = None, throttle: bool = True) -> None:
         """Store one row: queued for the writer thread, which commits it after every row recorded
-        before it. `at` is when it happened (default now); imports pass the log's time."""
+        before it. `at` is when it happened (default now); imports pass the log's time. Past
+        WRITE_QUEUE queued rows it commits the queue itself (`throttle()`) before returning; a caller
+        that holds a lock of its own passes throttle=False and calls `throttle()` once it has let go,
+        so the commit and the sinks never run under that lock."""
         at = time.time() if at is None else at
         with self._queue_cv:
             self._queue.append((entry, at))
+            self._queued += 1
             if self._writer is None:
                 self._writer = threading.Thread(target=self._write_loop, name="prefixwise-ledger-writer",
                                                 daemon=True)
@@ -513,8 +570,13 @@ class Ledger:
                 self._writer.start()
             else:
                 self._queue_cv.notify()
-            backed_up = len(self._queue) >= WRITE_QUEUE
-        if backed_up:
+        if throttle:
+            self.throttle()
+
+    def throttle(self) -> None:
+        """Backpressure: with WRITE_QUEUE rows or more queued (a disk that stalls), commit the queue in
+        this thread, so the caller slows down rather than the queue filling memory."""
+        if len(self._queue) >= WRITE_QUEUE:
             self.flush()
 
     def _write_loop(self) -> None:
@@ -533,15 +595,20 @@ class Ledger:
 
     def flush(self) -> None:
         """Commit every row recorded so far, in this thread if the writer has not yet: on return, a
-        read sees them, and a refused row has been counted. Sinks get each committed row after the
-        commit, in commit order (not necessarily by the time this returns: `close_sinks` waits)."""
+        read sees them, and a refused row has been counted. Rows recorded after the call began are
+        not waited for, so writers that keep recording cannot hold it up. Sinks get each committed
+        row after the commit, in commit order (not necessarily by the time this returns:
+        `close_sinks` waits)."""
+        with self._queue_cv:
+            upto = self._queued
         while True:
             with self._lock:  # taken even with nothing queued: a batch the writer is committing ends first
-                if not self._queue:
+                if not self._queue or self._taken >= upto:
                     return
                 batch = []
                 while self._queue and len(batch) < WRITE_BATCH:
                     batch.append(self._queue.popleft())
+                self._taken += len(batch)
                 written, failed = self._write_locked(batch)
                 for entry, at, exc in failed:
                     self._refused(entry, at, exc)
@@ -568,10 +635,13 @@ class Ledger:
 
     def _before_read(self) -> None:
         """Read-your-writes in this process: commit what this ledger, and any other open on the same
-        file here, has queued."""
-        for other in list(_writing):
-            if other is not self and self.path != ":memory:" and other.path == self.path:
-                other.flush()
+        file here, has queued. Another ledger's queue only while this thread holds no lock of this
+        one: a reader never waits on another ledger's lock while holding its own (two Ledgers on one
+        file read from two threads would otherwise each wait for the other)."""
+        if self.path != ":memory:" and not self._lock._is_owned():
+            for other in list(_writing):
+                if other is not self and other.path == self.path:
+                    other.flush()
         self.flush()
 
     def _write_locked(self, batch: list) -> tuple[list, list]:
@@ -608,11 +678,13 @@ class Ledger:
         self.write_errors += 1
         print(f"prefixwise: request {entry.request_id} not recorded: the ledger refused its row "
               f"({type(exc).__name__}: {exc})", file=sys.stderr, flush=True)
-        if self.on_unwritten is not None:
-            try:
-                self.on_unwritten(entry, at, exc)
-            except Exception:  # noqa: BLE001
-                pass
+        listeners = [r() for r in self._unwritten_listeners]
+        for listener in [self.on_unwritten, *listeners]:
+            if listener is not None:
+                try:
+                    listener(entry, at, exc)
+                except Exception:  # noqa: BLE001
+                    pass
 
     def _to_sinks(self, entry: LedgerEntry, at: float) -> None:
         for sink in self.sinks:

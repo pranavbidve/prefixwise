@@ -103,7 +103,8 @@ def test_a_second_writer_on_one_ledger_is_warned_once_with_the_alternatives(tmp_
     second = Ledger(path, writer=True)
     err = capsys.readouterr().err
     assert err.count("prefixwise:") == 1
-    assert f"PID {os.getpid()}" in err and path in err
+    assert "another writer in this process" in err and path in err  # not "another process (PID <its own>)"
+    assert "another Prefixwise process" not in err
     assert "prefixwise collect" in err and "Redis" in err
     # It warns, never refuses: both keep writing.
     first.record(entry(request_id="r1"))
@@ -122,8 +123,8 @@ def test_a_lock_left_by_a_process_that_is_gone_is_taken_over_quietly(tmp_path, c
     assert os.path.exists(path + ".lock")
     first = Ledger(path, writer=True)
     assert capsys.readouterr().err == ""
-    Ledger(path, writer=True)  # the next writer names the new holder, not the dead one
-    assert f"PID {os.getpid()}" in capsys.readouterr().err
+    Ledger(path, writer=True)  # the next writer names the new holder (this process), not the dead one
+    assert "another writer in this process" in capsys.readouterr().err
     first.record(entry(request_id="r1"))
 
 
@@ -162,6 +163,30 @@ def test_two_proxies_on_one_ledger_warn_and_report_and_turns_do_not(tmp_path, ca
     assert "prefixwise collect" not in capsys.readouterr().err
 
 
+def test_a_lock_file_planted_as_a_link_is_not_written_through(tmp_path):
+    """`<ledger>.lock` planted as a symbolic or hard link to another file: opening a writer must not
+    truncate or write that file."""
+    for kind in ("symlink", "link"):
+        target = tmp_path / f"precious-{kind}"
+        target.write_text("keep me")
+        path = str(tmp_path / f"{kind}.db")
+        getattr(os, kind)(target, path + ".lock")
+        Ledger(path, writer=True).record(entry(request_id="r1"))  # still opens and writes
+        assert target.read_text() == "keep me"
+        assert Ledger(path).request_ids() == {"r1"}
+
+
+def test_close_commits_the_queue_and_releases_the_lock(tmp_path, capsys):
+    path = str(tmp_path / "shared.db")
+    first = Ledger(path, writer=True)
+    first.record(entry(request_id="r1"))
+    first.close()
+    first.close()  # twice is harmless
+    Ledger(path, writer=True)  # the lock is free again: no warning, without waiting for the first to be freed
+    assert capsys.readouterr().err == ""
+    assert Ledger(path).request_ids() == {"r1"}
+
+
 def test_without_advisory_locks_a_writer_opens_quietly(tmp_path, capsys, monkeypatch):
     import sys
 
@@ -182,4 +207,4 @@ def test_reading_a_ledger_takes_no_lock_and_says_nothing(tmp_path, capsys):
         assert conn.execute("SELECT COUNT(*) FROM entries").fetchone()[0] == 1
     assert capsys.readouterr().err == ""
     Ledger(path, writer=True)  # and the writer's lock is still the only one taken
-    assert f"PID {os.getpid()}" in capsys.readouterr().err
+    assert "another writer in this process" in capsys.readouterr().err

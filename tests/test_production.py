@@ -124,7 +124,7 @@ def test_ledger_failure_fails_open():
     up = FakeUpstream(payload=OPENAI_OK)
     proxy, server, port = run_proxy(upstream_url=up.url)
 
-    def broken(entry):
+    def broken(entry, *a, **kw):
         raise sqlite3.OperationalError("database or disk is full")
 
     proxy.ledger.record = broken

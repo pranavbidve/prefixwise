@@ -169,3 +169,150 @@ def test_a_batch_whose_rows_are_refused_fails_and_its_retry_writes_the_rows_it_j
         causes = [r[0] for r in other.execute("SELECT cause FROM entries ORDER BY id")]
     assert causes[:2] == ["first_write", "none"] and len(causes) == 3
     assert c.ingest_many([r.to_dict() for r in recs])["duplicates"] == 3
+
+
+
+
+def _finishes(target, timeout: float) -> bool:
+    """Run `target` on a daemon thread: whether it returned within `timeout` (a regression that waits
+    on a held lock then fails the test instead of hanging it)."""
+    t = threading.Thread(target=target, daemon=True)
+    t.start()
+    t.join(timeout)
+    return not t.is_alive()
+
+def _child(script: str, *args, timeout: float = 60) -> subprocess.CompletedProcess:
+    """Run `script` in a child Python with this checkout's prefixwise first on the path. A regression
+    that deadlocks (here or at the child's exit) fails on the timeout instead of hanging the suite."""
+    src = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "src")
+    env = {**os.environ, "PYTHONPATH": src + os.pathsep + os.environ.get("PYTHONPATH", "")}
+    try:
+        return subprocess.run([sys.executable, "-c", script, *args], capture_output=True, text=True, env=env,
+                              timeout=timeout)
+    except subprocess.TimeoutExpired:
+        raise AssertionError(f"the child did not finish within {timeout} s (deadlocked or waiting forever)") from None
+
+
+def test_two_ledgers_on_one_file_read_from_two_threads_without_deadlock(tmp_path):
+    """Each read commits what any Ledger on the same file has queued here (read-your-writes). Two
+    Ledgers read from two threads while both have rows queued must not wait on each other's lock."""
+    script = ("import sys, threading\n"
+              "from prefixwise.fixes import breakpoints_paid\n"
+              "from prefixwise.ledger import Ledger, LedgerEntry\n"
+              "a, b = Ledger(sys.argv[1]), Ledger(sys.argv[1])\n"
+              "def reads(mine, other, tag):\n"
+              "    for i in range(300):\n"
+              "        other.record(LedgerEntry('s', 'a', 'openai', 'm', 'none', 1, 0, 0, None, request_id=f'{tag}{i}'))  # the other's writer busy\n"
+              "        breakpoints_paid(mine)  # a read that holds this ledger's lock (fixes.py)\n"
+              "ts = [threading.Thread(target=reads, args=(a, b, 'x')), threading.Thread(target=reads, args=(b, a, 'y'))]\n"
+              "for t in ts: t.start()\n"
+              "for t in ts: t.join()\n"
+              "print(len(Ledger(sys.argv[1]).request_ids()))\n")
+    done = _child(script, str(tmp_path / "l.db"))
+    assert done.returncode == 0, done.stderr
+    assert done.stdout.strip() == "600"
+
+
+def test_flush_returns_under_sustained_writes_once_the_rows_recorded_before_it_are_committed(tmp_path, monkeypatch):
+    """A read (and `ingest_many`) waits for the rows recorded before it, not for a queue that writers
+    keep filling: under sustained writes it still returns."""
+    import prefixwise.ledger
+    from test_ledger import entry
+
+    # Writers that stay below the queue's bound never commit it themselves: the queue only empties
+    # when they pause, which here they never do.
+    monkeypatch.setattr(prefixwise.ledger, "WRITE_QUEUE", 10**9)
+    path = str(tmp_path / "l.db")
+    led = Ledger(path)
+    stop = threading.Event()
+
+    def write(tag):
+        i = 0
+        while not stop.is_set():
+            led.record(entry(request_id=f"{tag}{i}"))
+            i += 1
+    writers = [threading.Thread(target=write, args=(f"w{n}-",), daemon=True) for n in range(4)]
+    for w in writers:
+        w.start()
+    try:
+        led.record(entry(request_id="mine"))
+        seen = []
+        flushed = threading.Thread(target=lambda: seen.append(led.get_request("mine")), daemon=True)
+        flushed.start()
+        flushed.join(10)
+        assert not flushed.is_alive(), "the read waited for rows recorded after it"
+        assert seen[0]["request_id"] == "mine"
+    finally:
+        stop.set()
+        for w in writers:
+            w.join()
+        led.flush()
+
+
+def test_the_exit_flush_leaves_the_connection_open_for_threads_still_using_it(tmp_path):
+    """At exit the queue is committed, but the connection is not closed under code that may still use
+    it (a daemon thread serving a request, an exit handler that runs after the ledger's). The file alone
+    still holds every row."""
+    path = str(tmp_path / "l.db")
+    script = ("import atexit, sys\n"
+              "atexit.register(lambda: print(len(led.request_ids())))  # registered first: runs after the ledger's\n"
+              "from prefixwise.ledger import Ledger, LedgerEntry\n"
+              "led = Ledger(sys.argv[1], writer=True)\n"
+              "for i in range(5):\n"
+              "    led.record(LedgerEntry('s', 'a', 'openai', 'm', 'none', 1, 0, 0, None, request_id=f'r{i}'))\n")
+    done = _child(script, path)
+    assert done.returncode == 0 and done.stderr == "", done.stderr
+    assert done.stdout.strip() == "5"
+    shutil.copy(path, tmp_path / "copy.db")  # without its write-ahead log
+    with sqlite3.connect(path_ro(str(tmp_path / "copy.db")), uri=True) as conn:
+        assert conn.execute("SELECT COUNT(*) FROM entries").fetchone()[0] == 5
+
+
+def test_every_collector_on_one_ledger_hears_of_a_refused_row(tmp_path):
+    """A second Collector on the same Ledger does not silently take the refused-row callback over: the
+    first still counts the rows the ledger refuses (/health ingest.unwritten)."""
+    led = Ledger(str(tmp_path / "l.db"))
+    first, second = Collector(led, PriceTable.load()), Collector(led, PriceTable.load())
+    refusing(led, True)
+    first.ingest(records(["s"])[0])
+    led.flush()
+    assert first.stats["unwritten"] == 1
+
+
+def test_a_full_queue_on_a_stalled_disk_does_not_hold_the_collector_lock(tmp_path, monkeypatch):
+    """Past WRITE_QUEUE rows, `ingest` waits for the queue to be committed (backpressure), but outside
+    the collector's lock: the commit (and the sinks after it) never stall the collector's other callers."""
+    import time
+
+    import prefixwise.ledger
+
+    monkeypatch.setattr(prefixwise.ledger, "WRITE_QUEUE", 2)
+    path = str(tmp_path / "l.db")
+    c = Collector(Ledger(path), PriceTable.load())
+    recs = records(["a", "b"])
+    disk = sqlite3.connect(path, isolation_level=None)
+    disk.execute("BEGIN IMMEDIATE")  # another process holds the write lock: every commit waits
+    ingesting = threading.Thread(target=lambda: [c.ingest(r) for r in recs[:4]], daemon=True)
+    try:
+        ingesting.start()
+        time.sleep(0.5)  # the writer is stuck on its first row; the third row reaches WRITE_QUEUE
+        assert _finishes(lambda: c.stitched_opening("resp-unknown"), 3), "backpressure held the collector's lock"
+    finally:
+        disk.rollback()
+        disk.close()
+    ingesting.join(30)
+    assert len(c.ledger.request_ids()) == 4
+
+
+def test_a_row_refused_for_its_value_is_counted_once_and_not_asked_for_again(tmp_path, capsys):
+    """A row SQLite cannot store (a token count past its integer range) is refused on every attempt:
+    retrying it cannot help. It is counted and reported, and the batch answers, so an edge or the
+    record log does not send it again forever."""
+    c = Collector(Ledger(str(tmp_path / "l.db")), PriceTable.load())
+    rec = records(["s"])[0].to_dict()
+    rec["usage"] = {**rec["usage"], "input_tokens": 10**20}
+    assert c.ingest_many([rec])["accepted"] == 1
+    assert c.stats["unwritten"] == 1
+    assert f"request {rec['request_id']} not recorded" in capsys.readouterr().err
+    assert c.ingest_many([rec])["duplicates"] == 1  # sent again anyway: nothing more to try
+    assert c.stats["unwritten"] == 1

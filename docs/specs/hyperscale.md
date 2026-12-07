@@ -81,23 +81,31 @@ ledger, so `prefixwise report` did not exist across pods.
   with it. Under the lock a turn is classified, its row queued for the ledger, and its state kept;
   the disk commit is not under it. One writer thread per ledger commits the queue in order (so in
   classification order), up to 1,000 rows a transaction, then hands each committed row to the
-  sinks. A read in the same process commits what is queued first (read-your-writes); `close` and
-  the interpreter's exit drain the queue; `ingest_many` (the wire and the log) answers only once its
-  batch is committed, so an acknowledged record has its row. A row the ledger refuses is logged and
-  counted (`unwritten`), like the proxy's fail-open path, and the rows around it are kept; over the
-  wire the batch then fails, and its redelivery writes the row judged the first time. The edge asks it two things at request time (`chain_parent`: the previous turn's
+  sinks. A read in the same process commits the rows queued before it first (read-your-writes; rows
+  queued after it are not waited for); `Ledger.flush`, `Ledger.close_sinks` (the proxy's `close`),
+  `Ledger.close` and the interpreter's exit drain the queue; `ingest_many` (the wire and the log)
+  answers only once its batch is committed, so an acknowledged record has its row. Past 10,000
+  queued rows (`WRITE_QUEUE`) `ingest` commits the queue itself before it returns (backpressure),
+  after letting go of the collector's lock. A row the ledger refuses is logged and counted
+  (`unwritten`), like the proxy's fail-open path, and the rows around it are kept; over the wire,
+  if the file refused it (full, locked), the batch then fails and its redelivery writes the row
+  judged the first time; a row refused for its own value is counted and not retried. The edge asks it two things at request time (`chain_parent`: the previous turn's
   response id for the provider's diagnostics; `stitched_opening`: which conversation a stitched
   Responses turn continues); in one process those are a lock away. Measured here (`Collector.ingest` on the realistic three-turn record set, this VM): about 5,800
   records/s into a file-backed SQLite ledger (WAL, `synchronous=NORMAL`), about 170 µs per record,
   of which the ledger commit is most; one collector takes the records of some thirty 185-request/s
   edges before it is the bottleneck, and the partitioned log below is the way past that. With the
-  commit moved to the writer thread (measured on this machine, a 4-CPU container: 3,000 records of
-  1,000 three-turn sessions into a file ledger, six runs each before and after): one thread
+  commit moved to the writer thread (one manual run, by hand, in a 4-CPU cloud container on
+  2026-12-07, with a script that is not in the repository, so these figures are indicative and
+  cannot be rerun from here: 3,000 records of 1,000 three-turn sessions into a file ledger, six runs
+  each before and after): one thread
   ingesting, the time in `ingest` (the request path) went from a mean of 161-206 µs (p99 530-700 µs)
   to 66-101 µs (p99 170-440 µs), and throughput until every row is committed from 4,800-6,200 to
   7,900-11,600 records/s; eight threads at once, from 4,800-5,200 to 7,900-8,900 records/s, p99 in
   `ingest` from 19-44 ms to 6-18 ms (the GIL, shared with the writer); `ingest_many` in batches of
-  100 (the wire, waiting for its commit), from about 4,800 to 4,900-7,700 records/s.
+  100 (the wire, waiting for its commit), from about 4,800 to 4,900-7,700 records/s. Not measured:
+  lock contention under disk pressure (a disk that stalls the commits, so `ingest` reaches the
+  backpressure point), and the latency it adds.
 - **In one process** (`prefixwise serve`, `prefixwise.wrap`, the callback) the edge calls the
   collector directly. Same code, same verdicts, no configuration: the single-user product is the
   fleet product with a zero-length wire.

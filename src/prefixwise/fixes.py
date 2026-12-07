@@ -324,8 +324,9 @@ def breakpoints_paid(ledger) -> dict | None:
     the reads' saving against the writes' surcharge, in input-token equivalents. Reads of these writes
     by a client with its own markers are not credited. None when it rewrote nothing. A model from
     the multipliers above, not a bill."""
+    conn = ledger.conn  # before the lock: it commits what other Ledgers on the file have queued
     with ledger._lock:
-        rows = ledger.conn.execute(
+        rows = conn.execute(
             "SELECT cache_write_tokens, cached_tokens FROM entries "
             "WHERE fixes IS NOT NULL AND (',' || fixes || ',') LIKE '%,auto_breakpoints,%' AND error IS NULL").fetchall()
     if not rows:
@@ -349,8 +350,9 @@ def recommend(ledger) -> dict:
     prompt = total[0]["prompt_tokens"] if total else 0
     rows = {r["cause"]: r for r in metrics.query(
         ledger, ["requests", "avoidable_tokens", "avoidable_cost_usd", "requests_priced"], by="cause")}
+    conn = ledger.conn  # before the lock, as above
     with ledger._lock:
-        fixed = dict(ledger.conn.execute(
+        fixed = dict(conn.execute(
             "SELECT fixes, COUNT(*) FROM entries WHERE fixes IS NOT NULL GROUP BY fixes").fetchall())
     recs = []
     for cause, advice in FIX_ADVICE.items():

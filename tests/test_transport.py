@@ -312,7 +312,7 @@ def test_a_record_the_ledger_fails_on_is_not_a_duplicate_when_retried():
                              "prompt_tokens_details": {"cached_tokens": 0}}).to_dict()
     real = c.ledger.record
 
-    def boom(entry, at=None):
+    def boom(entry, at=None, **kw):
         raise RuntimeError("disk full")
     c.ledger.record = boom
     try:

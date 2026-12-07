@@ -185,7 +185,7 @@ def test_an_unwritable_ledger_leaves_records_unacknowledged_for_a_retry(redis_ur
     c, lc = consumer(redis_url, prefix, [0, 1, 2, 3])
     real = c.ledger.record
 
-    def boom(entry, at=None):
+    def boom(entry, at=None, **kw):
         raise RuntimeError("disk full")
     c.ledger.record = boom
     try:

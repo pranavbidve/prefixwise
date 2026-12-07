@@ -261,6 +261,7 @@ def replay(entries: list[dict], ledger_path: str, *, engine: str | None = None, 
             _run(events, entries, proxy, clock, ctxs, stats, is_responses_body, count_since)
         finally:
             proxy.close()
+            proxy.ledger.close()  # its writer's lock goes now, not when the ledger is freed
     return stats
 
 

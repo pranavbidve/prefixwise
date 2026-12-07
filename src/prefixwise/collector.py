@@ -269,7 +269,7 @@ class Collector:
         # Its own lock, taken last and holding nothing: the ledger calls in with its lock held.
         self._unwritten: OrderedDict = OrderedDict()
         self._unwritten_lock = threading.Lock()
-        ledger.on_unwritten = self._row_refused
+        ledger.add_unwritten_listener(self._row_refused)  # beside any other collector on this ledger
         # How long caches with no stated TTL have been seen to last (prefixwise.lifetime), seeded
         # from the ledger's recent turns so a restart does not forget it.
         self.lifetimes = LifetimeTracker()
@@ -311,14 +311,21 @@ class Collector:
         the ledger row). Raises on a broken record or ledger; the edge decides what that means
         for the request (the proxy fails open)."""
         with self._lock:
-            return self._ingest_locked(rec)
+            out = self._ingest_locked(rec)
+        self.ledger.throttle()  # backpressure once the lock is let go: no commit or sink runs under it
+        return out
 
     def _row_refused(self, entry: LedgerEntry, at: float, exc: Exception) -> None:
         """The ledger's writer could not commit this row (it has said so on stderr): as on the proxy's
-        fail-open path, the request is counted as not recorded. Called by the ledger, under its lock."""
+        fail-open path, the request is counted as not recorded. A row refused for the file (full, locked,
+        read-only: `sqlite3.OperationalError`) is kept for a redelivery of its record; one refused for
+        its own value (a number SQLite cannot store) would be refused every time, so it is not, and its
+        batch is not failed for it. Called by the ledger, under its lock."""
+        import sqlite3
+
         with self._unwritten_lock:
             self.stats["unwritten"] += 1
-            if entry.request_id:
+            if entry.request_id and isinstance(exc, sqlite3.OperationalError):
                 self._unwritten[entry.request_id] = (entry, at)
                 while len(self._unwritten) > UNWRITTEN_ROWS:
                     self._unwritten.popitem(last=False)
@@ -344,8 +351,9 @@ class Collector:
         and a duplicate check that only seeds the set.
 
         Answers once the batch's rows are committed, so a sender may count them as delivered (the log
-        acknowledges them); raises if the ledger refused any, and a redelivery of such a record writes
-        the row judged the first time (the conversation's state has moved on since)."""
+        acknowledges them); raises if the ledger refused any for the file (full, locked), and a
+        redelivery of such a record writes the row judged the first time (the conversation's state has
+        moved on since). A row refused for its own value is counted (`stats["unwritten"]`), not retried."""
         if not isinstance(items, list):
             raise RecordError("records must be a list")
         if len(items) > MAX_BATCH:
@@ -383,7 +391,7 @@ class Collector:
                     if again is None:
                         duplicates += 1
                         continue
-                    self.ledger.record(*again)
+                    self.ledger.record(*again, throttle=False)  # committed below, outside the lock
                     written.append(rec.request_id)
                     accepted += 1
                     continue
@@ -431,8 +439,9 @@ class Collector:
             status=rec.status, error=str(rec.error or f"http_{rec.status}")[:80], api=rec.api,
             stream=rec.stream, latency_ms=rec.latency_ms, overhead_ms=rec.overhead_ms)
         with self._lock:
-            self.ledger.record(entry)  # queued in order, as for verdicts: a redelivery is then counted once
+            self.ledger.record(entry, throttle=False)  # queued in order, as for verdicts: a redelivery is then counted once
             self.stats["failures"] += 1
+        self.ledger.throttle()
         self.metrics.observe(entry)
         return entry
 
@@ -822,7 +831,7 @@ class Collector:
         entry.lifetime_evidence = lifetime_evidence
 
         if write:  # the row first (queued): a row refused here leaves the state untouched for a redelivery
-            self.ledger.record(entry)
+            self.ledger.record(entry, throttle=False)  # the caller applies backpressure outside the lock
             if lifetime_evidence is not None:  # only once written: a replay or a redelivery is not counted twice
                 self.lifetimes.observe(provider, rec.model, gap_seconds, hit=bool(lifetime_evidence))
             self.metrics.observe(entry)
