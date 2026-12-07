@@ -11,6 +11,7 @@ import sqlite3
 import subprocess
 import sys
 import threading
+import time
 
 from test_transport import SESSION, scripted, turns
 
@@ -72,6 +73,27 @@ def test_ingest_does_not_wait_for_the_write_and_sinks_get_the_row_once_committed
     sink.release.set()
     c.ledger.close_sinks()
     assert sink.rows == ids and sink.committed == [1, 1]
+
+
+def test_a_reader_that_commits_the_queue_leaves_the_sinks_to_the_writer(tmp_path):
+    """Found flaky: a read that commits a row before the writer thread got to it handed the row to the
+    sinks on the reader's own thread, so a slow sink stalled the reader (a report, GET /requests/<id>,
+    a collector answering an edge's batch). The reader commits; the writer thread delivers."""
+    from prefixwise.ledger import LedgerEntry
+
+    path = str(tmp_path / "l.db")
+    led = Ledger(path)
+    sink = BlockedSink(path)
+    led.add_sink(sink)
+    with led._lock:  # the writer thread cannot commit yet: the read below, on this thread, commits the row
+        led.record(LedgerEntry("s", "a", "openai", "m", "none", 1, 0, 0, None, request_id="r1"))
+        started = time.monotonic()
+        assert led.get_request("r1")["cause"] == "none"
+        assert time.monotonic() - started < 2, "the read waited for a sink"
+    assert sink.rows == []
+    sink.release.set()
+    led.close_sinks()
+    assert sink.rows == ["r1"] and sink.committed == [1]
 
 
 def causes_by_session(path):
