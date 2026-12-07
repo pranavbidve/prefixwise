@@ -2023,6 +2023,29 @@ def test_a_named_row_with_no_rate_today_is_said_to_leave_the_corrected_requests_
         assert _setting_lines(capsys) == [expected]
 
 
+def test_a_named_row_looked_up_only_for_the_misnaming_advice_is_not_reported_as_an_ended_price(tmp_path, capsys,
+                                                                                               monkeypatch):
+    """The row a deployment's name matches is looked up only to word the advice: no request was priced by
+    it, so its ended rate is neither warned of on stderr nor listed in /health's expired_prices."""
+    import prefixwise.pricing as pricing
+
+    path = tmp_path / "p.json"
+    path.write_text(json.dumps({"models": {CLAUDE: {**T.models[CLAUDE], "valid_until": "2020-01-01"}}}))
+    table = PriceTable.load(str(path))
+    monkeypatch.setattr(pricing, "_EXPIRY_WARNED", pricing.WarnOnce())  # once per process: not other tests' warnings
+    entry = _foundry(Collector(Ledger(":memory:"), table), 0, CLAUDE, CLAUDE, "claude-opus-5")
+    assert entry.priced_model == "azure/us/claude-opus-5"
+    assert table.ended_rows() == {}
+    assert f"the {CLAUDE} rate ended" not in capsys.readouterr().err
+    edge = _remote_edge(f"{CLAUDE}=claude-opus-5@us", prices=str(path))
+    edge._forward = lambda *a, **k: (200, claude_reply(CLAUDE))
+    edge.handle("anthropic", {"model": CLAUDE, "max_tokens": 8, "messages": MESSAGES}, {},
+                azure=azure_route("/anthropic/v1/messages"))
+    edge.close(timeout=1)
+    assert edge.prices.ended_rows() == {}
+    assert f"the {CLAUDE} rate ended" not in capsys.readouterr().err
+
+
 def test_a_name_of_the_other_provider_s_model_is_not_warned_of(capsys):
     """A declared model must be the provider's own (`azure_pricing`): an Azure OpenAI deployment named like a
     Claude row, or a Foundry one named like a GPT row, could not be declared as that model, so the advice to

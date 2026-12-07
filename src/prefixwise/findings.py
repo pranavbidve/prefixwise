@@ -323,12 +323,15 @@ def findings(ledger, since: float | None = None, until: float | None = None,
     waste.sort(key=lambda x: -x["avoidable_tokens"])
     expected.sort(key=lambda x: (-(x["missed_cost_usd"] or 0), -(x["missed_tokens"] or 0), -x["requests"]))  # what cost most first
     table = prices or PriceTable.load(None)
-    unpriced, approximate, earlier_rate = [], [], []
+    unpriced, approximate, earlier_rate, expired = [], [], [], []
     priced_by = _priced_by(ledger, since, until)  # Azure rows: {deployment: {ids priced}}; the rest have none
     for row in metrics.query(ledger, ["requests", "requests_priced", "prompt_tokens"], by="model", **window):
         model = row["model"]
         if not model or not row["requests"]:
             continue
+        # its row's rate has ended, and a request in the window was recorded after that: it is not priced
+        if (ended := table.ended(model)) and _recorded_after(ledger, model, ended, since, until):
+            expired.append((model, ended))
         if not row["requests_priced"]:  # from the rows, as they were priced: not from today's table
             if row["prompt_tokens"]:  # (none of its responses reported usage: counted below, not a missing rate)
                 unpriced.append(model)
@@ -386,6 +389,7 @@ def findings(ledger, since: float | None = None, until: float | None = None,
             "ttl": ttl_advice(ledger, prices=table, **window),
             "unread_writes": unread_writes(ledger, **window),
             "unpriced_models": sorted(unpriced), "approximate_prices": sorted(approximate),
+            "expired_prices": sorted(expired),  # (model, valid_until) of the rows whose rate has ended
             # of those, the models today's table has a row for: these requests were not priced when recorded
             "unpriced_listed": sorted(listed := [m for m in unpriced if table.row_of(m)[1] is not None]),
             # ... and of those, the models whose unpriced requests were all recorded before the row's priced_since
@@ -396,6 +400,21 @@ def findings(ledger, since: float | None = None, until: float | None = None,
             "unexplained_share": unexplained_share(ledger, since, until),
             "observed_lifetimes": observed_lifetimes(ledger, since, until),
             "tasks": task_costs(ledger, since, until)}
+
+
+def _recorded_after(ledger, model: str, day: str, since: float | None, until: float | None) -> bool:
+    """Whether a request of `model` in the window was recorded after the date `day` (from midnight UTC
+    of the next day): one its row's rate, valid until `day`, no longer covered."""
+    from datetime import date, datetime, time, timedelta, timezone
+    cut = datetime.combine(date.fromisoformat(day) + timedelta(days=1), time(), timezone.utc).timestamp()
+    clauses, args = ["model = ?", "recorded_at >= ?"], [model, cut]
+    for col, op, val in (("recorded_at", ">=", since), ("recorded_at", "<", until)):
+        if val is not None:
+            clauses.append(f"{col} {op} ?")
+            args.append(val)
+    with ledger.reader() as conn:
+        return conn.execute("SELECT EXISTS (SELECT 1 FROM entries WHERE " + " AND ".join(clauses) + ")",
+                            args).fetchone()[0] == 1
 
 
 def _recorded_before_row(ledger, model: str, table: PriceTable, since: float | None, until: float | None) -> bool:
@@ -670,8 +689,9 @@ def render(f: dict, command: str = "serve", headline: bool = True) -> str:
 f"{n:,} request{'' if n == 1 else 's'} on {m} (recorded before the table of {since})"
                 for m, n, since in f["priced_at_an_earlier_rate"])
                 + ". Stored costs are kept as computed then.")
-        listed = set(f.get("unpriced_listed") or ())  # (a newer findings dict; an older one lists none)
-        missing = [m for m in f.get("unpriced_models") or [] if m not in listed]
+        ended = {m for m, _ in f.get("expired_prices") or ()}  # said once, by "Price ended" below
+        listed = set(f.get("unpriced_listed") or ()) - ended  # (a newer findings dict; an older one lists none)
+        missing = [m for m in f.get("unpriced_models") or [] if m not in listed and m not in ended]
         if missing:
             lines.append("Not priced: " + ", ".join(missing)
                          + " (not in the price table: `prefixwise prices` shows the table, --prices FILE adds rates).")
@@ -687,6 +707,10 @@ f"{n:,} request{'' if n == 1 else 's'} on {m} (recorded before the table of {sin
                 one = len(names) == 1
                 lines.append("Not priced: " + ", ".join(names) + " (" + why.format(
                     rows="a row for it" if one else "a row for each", the="the row" if one else "its row") + ").")
+        if f.get("expired_prices"):
+            lines.append("Price ended: " + ", ".join(f"{m} on {d}" for m, d in f["expired_prices"])
+                         + f" ({'its' if len(f['expired_prices']) == 1 else 'their'} requests since are not priced: "
+                         "update prefixwise or pass --prices FILE).")
         if f.get("no_usage_requests"):
             n = f["no_usage_requests"]
             lines.append(f"No cost for {n:,} request{'' if n == 1 else 's'} whose response{'' if n == 1 else 's'} "
@@ -812,8 +836,11 @@ def render_share(f: dict, since_label: str | None = None) -> str:
         notes.append(f"{s['requests_priced']} of {s['requests']} requests priced")
     if f.get("approximate_prices"):
         notes.append("priced at a related model's rate: " + ", ".join(f"{m} as {k}" for m, k in f["approximate_prices"]))
-    if f.get("unpriced_models"):
-        notes.append("not priced: " + ", ".join(f["unpriced_models"]))
+    ended = f.get("expired_prices") or []
+    if unpriced := [m for m in f.get("unpriced_models") or [] if m not in {e for e, _ in ended}]:
+        notes.append("not priced: " + ", ".join(unpriced))
+    if ended:
+        notes.append("price ended: " + ", ".join(f"{m} on {d}" for m, d in ended))
     if notes:
         lines.append("pricing: " + "; ".join(notes))
     if f["waste"]:

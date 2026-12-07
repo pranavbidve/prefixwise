@@ -617,7 +617,7 @@ class Collector:
             if misnamed and self._azure_warned.first(("named like", deployment)):
                 print(azure_misnamed_warning(deployment, misnamed, declared,
                                              priced=self.prices.rates_for(priced_model) is not None,
-                                             named_priced=self.prices.rates_for(misnamed) is not None),
+                                             named_priced=self.prices.has_rate(misnamed)),
                       file=sys.stderr)
         else:
             priced_model = str(priced_as(rec.model, rec.response_model, rec.vertex_location) or rec.model)

@@ -584,3 +584,55 @@ def test_comparison_id_merged_into_client_cache_options():
     finally:
         server.shutdown()
         up.server.shutdown()
+
+
+def test_health_lists_the_expired_price_rows_used(tmp_path):
+    """The stderr warning can be lost in a log: /health names the rows whose rate had ended when used."""
+    from datetime import date
+
+    prices = tmp_path / "p.json"
+    prices.write_text(json.dumps({"models": {
+        "expiry-test-health": {"input": 1.0, "cache_read": 0.1, "output": 2.0, "valid_until": "2026-11-30"}}}))
+    proxy, server, port = run_proxy(prices=str(prices))
+    proxy.prices.today = date(2026, 12, 1)
+    try:
+        assert get(port, "/health")[1]["expired_prices"] == {}
+        status, _, headers = post(port, "/v1/chat/completions", {**BODY, "model": "expiry-test-health"})
+        assert status == 200 and proxy.ledger.get_request(headers["X-Prefixwise-Request-Id"])["cost"] is None
+        assert get(port, "/health")[1]["expired_prices"] == {"expiry-test-health": "2026-11-30"}
+    finally:
+        server.shutdown()
+
+
+def test_health_answers_while_request_threads_find_expired_rows(tmp_path):
+    """Request threads record ended rows as they price (`PriceTable.expired`) while /health lists them:
+    /health gets a copy taken under the table's lock, never a dict that changes as it is read."""
+    import threading
+    from datetime import date
+
+    names = [f"expiry-race-{i}" for i in range(3000)]
+    prices = tmp_path / "p.json"
+    prices.write_text(json.dumps({"models": {n: {"input": 1.0, "cache_read": 0.1, "output": 2.0,
+                                                 "valid_until": "2026-11-30"} for n in names}}))
+    proxy, server, port = run_proxy(prices=str(prices))
+    proxy.prices.today = date(2026, 12, 1)
+    errors = []
+
+    def price(chunk):
+        for n in chunk:
+            proxy.prices.rates_for(n)
+
+    pricing = [threading.Thread(target=price, args=(names[i::4],)) for i in range(4)]
+    try:
+        for t in pricing:
+            t.start()
+        while any(t.is_alive() for t in pricing):
+            status, body = get(port, "/health")
+            if status != 200 or not isinstance(body.get("expired_prices"), dict):
+                errors.append((status, body))
+        for t in pricing:
+            t.join()
+        assert errors == []
+        assert len(get(port, "/health")[1]["expired_prices"]) == len(names)
+    finally:
+        server.shutdown()

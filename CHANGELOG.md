@@ -1,5 +1,16 @@
 # Changelog
 
+## Unreleased
+
+Fixes from an audit: a warning for price rows that have ended, and OpenAI's 12-hour cache writes priced in the unread-write surcharge.
+
+**Before you upgrade** (from 0.13.2):
+- **Costs that change:** the unread-write surcharge of an OpenAI 12-hour cache write is priced at the 12-hour rate, 1.5x input (it was priced as a 30-minute write, 0.25x). Rows already in a ledger keep the cost they were stored with.
+
+**New:**
+
+- **Price rows that have ended are said so.** A row past its `valid_until` (its requests are not priced), or ending within 14 days, is warned of on stderr once per process; `/health` lists the ended rows used (`expired_prices`), and `report` and `report --share` say "Price ended" for a model a request in the window used after its row ended.
+
 ## 0.13.2: 2026-12-05
 
 A model switch the client did not make is named, the LiteLLM callback no longer takes Bedrock's other models for Claude, OpenRouter's Claude ids and GPT-5.6 Sol are priced, vLLM's older KV events are read, and the LMCache guide covers LMCache 0.5.9's gRPC transport.

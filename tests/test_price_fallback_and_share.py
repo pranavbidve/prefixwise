@@ -49,6 +49,68 @@ def test_the_report_names_approximate_and_unpriced_models():
     assert "pricing: 1 of 2 requests priced; priced at a related model's rate: claude-opus-4-9 as claude-opus-4-8; not priced: claude-newthing-7" in share
 
 
+def test_the_report_lists_the_expired_price_rows_used(tmp_path, capsys):
+    """A dash in the cost column with the reason beside it: the row, the date it ended and the fix."""
+    from datetime import date
+
+    from prefixwise.cli import main
+    from prefixwise.ledger import Ledger, LedgerEntry
+
+    path = tmp_path / "l.db"
+    led = Ledger(str(path))
+    row = dict(session_id="s", agent_id="a", provider="openai", cause="none", prompt_tokens=1000, cached_tokens=0,
+               avoidable_tokens=0)
+    led.record(LedgerEntry(**row, model="expiry-test-report", cost=None, avoidable_cost=None, request_id="r1"))
+    led.record(LedgerEntry(**row, model="expiry-test-later", cost=None, avoidable_cost=None, request_id="r2"))
+    led.record(LedgerEntry(**row, model="gpt-5.6-luna", cost=0.001, avoidable_cost=0.0, request_id="r3"))
+    prices = tmp_path / "p.json"
+    rate = {"input": 1.0, "cache_read": 0.1, "output": 2.0}
+    prices.write_text(json.dumps({"models": {"expiry-test-report": {**rate, "valid_until": "2020-01-01"},
+                                             "expiry-test-later": {**rate, "valid_until": "2026-12-31"}}}))
+    table = PriceTable.load(str(prices))
+    table.today = date(2026, 12, 7)
+    f = findings(led, prices=table)
+    assert f["expired_prices"] == [("expiry-test-report", "2020-01-01")]  # not the one that has not ended
+    assert ("Price ended: expiry-test-report on 2020-01-01 (its requests since are not priced: update prefixwise "
+            "or pass --prices FILE).") in render(f)
+    assert main(["report", "--ledger", str(path), "--prices", str(prices)]) == 0
+    assert "Price ended: expiry-test-report on 2020-01-01" in capsys.readouterr().out
+
+
+
+def test_an_ended_row_is_listed_only_when_a_request_used_it_after_it_ended(tmp_path):
+    """Found by review: "Price ended" names the rows a request in the window was recorded on after their
+    end date (not every model whose row has ended since), says so once (not also "Not priced ... the
+    price table now has a row for it"), and the share block carries it too."""
+    from datetime import date, datetime, timezone
+
+    from prefixwise.ledger import Ledger, LedgerEntry
+
+    def at(day):
+        return datetime.fromisoformat(day).replace(tzinfo=timezone.utc).timestamp()
+
+    led = Ledger(str(tmp_path / "l.db"))
+    row = dict(session_id="s", agent_id="a", provider="openai", cause="none", prompt_tokens=1000, cached_tokens=0,
+               avoidable_tokens=0)
+    led.record(LedgerEntry(**row, model="ended-used", cost=None, avoidable_cost=None, request_id="r1"),
+               at=at("2026-12-05T12:00:00"))  # after its row ended: not priced
+    led.record(LedgerEntry(**row, model="ended-unused", cost=0.001, avoidable_cost=0.0, request_id="r2"),
+               at=at("2026-11-20T12:00:00"))  # only before its row ended: priced, nothing to say
+    led.record(LedgerEntry(**row, model="ended-unused", cost=0.001, avoidable_cost=0.0, request_id="r3"),
+               at=at("2026-11-30T23:00:00"))  # its last day still had the rate
+    prices = tmp_path / "p.json"
+    rate = {"input": 1.0, "cache_read": 0.1, "output": 2.0, "valid_until": "2026-11-30"}
+    prices.write_text(json.dumps({"models": {"ended-used": rate, "ended-unused": rate}}))
+    table = PriceTable.load(str(prices))
+    table.today = date(2026, 12, 7)
+    f = findings(led, prices=table)
+    assert f["expired_prices"] == [("ended-used", "2026-11-30")]
+    text = render(f)
+    assert "Price ended: ended-used on 2026-11-30" in text
+    assert "Not priced: ended-used" not in text and "ended-unused" not in text
+    share = render_share(f)
+    assert "price ended: ended-used on 2026-11-30" in share and "not priced: ended-used" not in share
+
 def test_share_block_has_the_numbers_and_no_text():
     # Each turn that misses writes its prefix again, as Anthropic does for a marked prompt. (A marked
     # turn that reports 0 written and 0 read is one whose markers were not honoured: the turn after
