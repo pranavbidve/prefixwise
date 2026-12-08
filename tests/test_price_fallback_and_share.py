@@ -9,6 +9,8 @@ import subprocess
 import sys
 from pathlib import Path
 
+import pytest
+
 from prefixwise.findings import findings, render, render_share
 from prefixwise.pricing import PriceTable
 from test_details import a_usage, body, proxy
@@ -110,6 +112,52 @@ def test_an_ended_row_is_listed_only_when_a_request_used_it_after_it_ended(tmp_p
     assert "Not priced: ended-used" not in text and "ended-unused" not in text
     share = render_share(f)
     assert "price ended: ended-used on 2026-11-30" in share and "not priced: ended-used" not in share
+
+@pytest.fixture
+def local_zone(monkeypatch):
+    """Set the host's time zone (TZ) for the test, and put it back after."""
+    import time
+
+    def set_zone(zone):
+        monkeypatch.setenv("TZ", zone)
+        time.tzset()
+    yield set_zone
+    monkeypatch.undo()
+    time.tzset()
+
+
+@pytest.mark.parametrize("zone,instant,after_the_switch", [
+    ("America/Los_Angeles", "2027-01-01T07:30:00", True),  # 2026-12-31 23:30 local: already 1 January in UTC
+    ("Pacific/Kiritimati", "2026-12-31T23:30:00", False),  # 2027-01-01 13:30 local: still 31 December in UTC
+])
+def test_rates_switch_at_midnight_utc_in_pricing_and_in_the_report(tmp_path, local_zone, zone, instant,
+                                                                   after_the_switch):
+    """valid_until and next are UTC dates, as the report reads them: a request priced at the old rate is never
+    reported as recorded after the row ended, nor an unpriced one as before, whatever the host's time zone."""
+    from datetime import datetime, timezone
+
+    from prefixwise.ledger import Ledger, LedgerEntry
+
+    local_zone(zone)
+    at = datetime.fromisoformat(instant).replace(tzinfo=timezone.utc).timestamp()
+    prices = tmp_path / "p.json"
+    prices.write_text(json.dumps({"models": {"ends-at-2026": {"input": 1.0, "cache_read": 0.1, "output": 2.0,
+                                                              "valid_until": "2026-12-31"}}}))
+    table = PriceTable.load(str(prices))
+    table.clock = lambda: at
+    # Gemini 3.8 Flash: 10,000 prompt tokens, 6,000 read, 1,000 output: 14,400 per 1M at the 2027 rates, 7,200 before
+    gemini = {"promptTokenCount": 10_000, "cachedContentTokenCount": 6_000, "candidatesTokenCount": 1_000}
+    assert table.request_cost("gemini-3.8-flash", "gemini", gemini) == pytest.approx(
+        0.0144 if after_the_switch else 0.0072)
+    cost = table.request_cost("ends-at-2026", "openai", {"prompt_tokens": 1000, "completion_tokens": 10})
+    assert (cost is None) is after_the_switch
+    led = Ledger(str(tmp_path / "l.db"))
+    led.record(LedgerEntry(session_id="s", agent_id="a", provider="openai", cause="none", prompt_tokens=1000,
+                           cached_tokens=0, avoidable_tokens=0, model="ends-at-2026", cost=cost,
+                           avoidable_cost=None if cost is None else 0.0, request_id="r1"), at=at)
+    reported = ("ends-at-2026", "2026-12-31") in findings(led, prices=table)["expired_prices"]
+    assert reported is after_the_switch
+
 
 def test_share_block_has_the_numbers_and_no_text():
     # Each turn that misses writes its prefix again, as Anthropic does for a marked prompt. (A marked
