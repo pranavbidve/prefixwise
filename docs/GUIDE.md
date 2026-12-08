@@ -124,13 +124,17 @@ prefixwise run -- claude                     # or any agent: your command after 
 
 ```
 20 requests, 40,000 prompt tokens, 30% served from cache. Cost $0.0666.
+Where the bill went: cache re-reads $0.0012 (2%), new input $0.0002 (<1%), cache writes $0.0650 (98%), output $0.0002 (<1%).
 Avoidable: 18,000 tokens ($0.0432), 45.0% of prompt tokens. Fix these, biggest first:
   1. The system prompt changed only in a date, time or id (5 requests, 10,000 tokens, $0.0240).
-     Fix: Move dates, times and ids out of the system prompt, to the end of the prompt or the latest user message.
+     Fix: Move dates, times and ids out of the system prompt, to the end of the prompt or the latest user message, in one fixed format (a working directory there keeps other sessions from sharing the prefix).
   2. The same tools were sent in a different order or format (4 requests, 8,000 tokens, $0.0192).
      Fix: Send tools in a fixed order with deterministic serialization (or let the proxy do it: prefixwise serve --fix canonical_tools).
      Prefixwise can do it for you: prefixwise serve --fix canonical_tools (proven)
+  (--fix works where Prefixwise forwards the requests: prefixwise serve, prefixwise run, and PREFIXWISE_FIX in the vLLM middleware. Through prefixwise.wrap or the LiteLLM callback it only records, so make the change in your own code.)
+Fixing these would take the share served from cache from 30.0% to 75.0%; the rest is new content each turn, misses with a legitimate cause and misses whose cause is not known.
 Expected misses (not waste): 4 x first request of a session or a new conversation: nothing of its own to reuse yet; 1 x switched model: each model has its own cache.
+  1 x first request of a session or a new conversation: another session had just cached the same tools and system prompt, yet nothing was read.
 Cache writes never read: 18,000 tokens were written to the cache, and the next turn of the same conversation replaced the prefix before reading them (9 requests); the write surcharge on them cost $0.0090 above sending them uncached. Fixing the misses above saves this too; it is not counted twice.
 
 Details: prefixwise report --detail   Fixes: prefixwise fixes   Data: prefixwise export
@@ -144,7 +148,7 @@ cause             requests  prompt  cached  avoidable  waste reqs  tokens/succes
 volatile_system          5  10,000    0.0%     10,000           5               -  $0.0250      $0.0240
 tool_reserialize         4   8,000    0.0%      8,000           4               -  $0.0200      $0.0192
 none                     6  12,000  100.0%          0           0               -  $0.0013      $0.0000
-first_write              4   8,000    0.0%          0           0               -  $0.0153      $0.0000
+first_write              4   8,000    0.0%          0           0               -  $0.0152      $0.0000
 model_switch             1   2,000    0.0%          0           0               -  $0.0050      $0.0000
 ```
 

@@ -78,6 +78,11 @@ def test_the_advice_says_where_a_fix_flag_works(tmp_path, capsys):
         out = capsys.readouterr().out
         assert "--fix canonical_tools" in out and out.count(FIX_WHERE) == 1
         assert "prefixwise.wrap" in FIX_WHERE and "LiteLLM" in FIX_WHERE and "your own code" in FIX_WHERE
+    # The report `prefixwise run` prints after a run: that user was behind the proxy, so no note.
+    from prefixwise.findings import findings, render
+    from prefixwise.ledger import Ledger
+    after_run = render(findings(Ledger(path)), command="run")
+    assert "prefixwise run --fix canonical_tools" in after_run and FIX_WHERE not in after_run
     # Avoidable waste with no fix to name (history_edit has none): no note.
     other = str(tmp_path / "o.db")
     proxy = PrefixwiseProxy(ledger_path=other, mock=True)
