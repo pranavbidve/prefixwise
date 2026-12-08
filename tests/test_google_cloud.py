@@ -126,6 +126,8 @@ VERTEX_PREMIUM = {"claude-fable-5-2", "claude-haiku-5-5", "claude-sonnet-5-5", "
 # The Gemini rows whose "Non-global" price on Google's Model Garden page (read 2026-11-30) is 1.1x Global.
 VERTEX_PREMIUM |= {"gemini-4-carbon", "gemini-4-argon", "gemini-4-neon", "gemini-4-hydrogen", "gemini-3.8-flash",
                    "gemini-3.6-flash", "gemini-3.5-flash-lite", "gemini-3.1-flash-lite"}
+# Vertex AI's own rows for Gemini 3.7 Flash and 3.5 Flash (same page, read 2026-12-07): Non-global 1.1x Global.
+VERTEX_PREMIUM |= {"publishers/google/models/gemini-3.7-flash", "publishers/google/models/gemini-3.5-flash"}
 
 
 def test_exactly_the_rows_google_prices_higher_off_the_global_endpoint_carry_the_premium():
