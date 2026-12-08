@@ -445,12 +445,13 @@ class Ledger:
     row to the sinks. Every read here (and `conn`, `reader()`) first commits what is queued (by any
     Ledger on the same file), so a reader in the same process sees every row recorded before it, even
     through a Ledger of its own; another process sees a row once the writer has committed it (normally
-    within a millisecond). `flush()` commits the rows queued before it now; `close_sinks()`, `close()`
-    and the interpreter's exit flush them too. A row the writer cannot commit is reported on stderr,
+    within a millisecond). `flush()` commits the rows queued before it now (`flush(sinks=True)` also
+    waits until the sinks have had them); `close_sinks()`, `close()` and the interpreter's exit flush
+    them too. A row the writer cannot commit is reported on stderr,
     counted in `write_errors` and handed to `on_unwritten(entry, at, exc)` if set and to each
     `add_unwritten_listener`; the rows around it are kept. A sink's `record` runs on the writer thread
-    (or on the thread in `close_sinks`, in `throttle` when the queue is full, or at exit), never on a
-    reader's: it must not write to this ledger."""
+    (or on the thread in `flush(sinks=True)` or `close_sinks`, in `throttle` when the queue is full, or
+    at exit), never on a reader's: it must not write to this ledger."""
 
     def __init__(self, path: str = ":memory:", writer: bool = False):
         # check_same_thread=False: the proxy serves on threads, and the writer thread commits; every
@@ -538,10 +539,7 @@ class Ledger:
 
     def close_sinks(self, timeout: float = 5.0) -> None:
         """Commit the rows still queued, let the sinks have every committed row, then close them."""
-        self.flush()
-        self._deliver()  # in this thread, unless the writer is at it
-        with self._sinks_cv:  # the writer thread's last batch may still be on its way to the sinks
-            self._sinks_cv.wait_for(lambda: not self._delivering and not self._committed, timeout)
+        self.flush(sinks=True, timeout=timeout)
         for sink in self.sinks:
             try:
                 sink.close(timeout)
@@ -620,20 +618,29 @@ class Ledger:
             except Exception as exc:  # noqa: BLE001 - the writer must outlive one bad batch
                 print(f"prefixwise: ledger writer error ({type(exc).__name__}: {exc})", file=sys.stderr, flush=True)
 
-    def flush(self) -> None:
+    def flush(self, sinks: bool = False, timeout: float = 5.0) -> bool:
         """Commit every row recorded so far, in this thread if the writer has not yet: on return, a
         read sees them, and a refused row has been counted. Rows recorded after the call began are
         not waited for, so writers that keep recording cannot hold it up. Sinks get each committed
         row after the commit, in commit order, from the writer thread while it runs: a slow sink
-        never holds up a read or the caller of `flush` (`close_sinks` waits for them)."""
-        if not self._commit_queued():
-            return
-        if self.sinks:
-            with self._queue_cv:  # the writer, if running, sees the rows: it only stops once they are handed over
-                if self._writer is not None:
-                    self._queue_cv.notify()
-                    return
-        self._deliver()  # no writer thread left to hand them over (or no sinks: the rows are let go)
+        never holds up a read or the caller of `flush`. With sinks=True, also wait (up to `timeout`
+        seconds, handing rows over in this thread unless the writer is at it) until the sinks have
+        had every committed row, and whatever they raised has been reported; returns whether they
+        had within the time (always True without sinks=True)."""
+        if self._commit_queued():
+            handed = False
+            if self.sinks and not sinks:
+                with self._queue_cv:  # the writer, if running, sees the rows: it only stops once they are handed over
+                    if self._writer is not None:
+                        self._queue_cv.notify()
+                        handed = True
+            if not handed:
+                self._deliver()  # no writer thread left to hand them over (or no sinks: the rows are let go)
+        if not sinks:
+            return True
+        self._deliver()  # rows committed by another thread, unless the writer is at them
+        with self._sinks_cv:  # the writer's last batch may still be on its way to the sinks
+            return self._sinks_cv.wait_for(lambda: not self._delivering and not self._committed, timeout)
 
     def _commit_queued(self) -> bool:
         """Commit the rows queued before the call; whether this thread committed any."""
