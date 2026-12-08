@@ -852,7 +852,7 @@ class Collector:
             task_id=rec.task_id, request_id=rec.request_id,
             completion_tokens=completion_tokens_of(provider, usage),
             fixes=",".join(rec.fixes_applied) or None,
-            cache_markers_from=rec.cache_markers_from,
+            cache_markers_from=rec.cache_markers_from, waited_on=rec.facts.waited_on,
             status=rec.status, api=rec.api, stream=rec.stream,
             uncached_tokens=parts.uncached_input,
             cache_write_tokens=parts.writes,

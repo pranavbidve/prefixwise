@@ -1,5 +1,16 @@
 # Changelog
 
+## Unreleased
+
+**Before you upgrade** (from 0.14.0):
+- **Ledger schema 13 -> 14:** one column, `waited_on`, added in place when a ledger is opened. Older rows leave it empty. **A ClickHouse table** needs it before the first row with a value arrives (docs/DATA.md has the `ALTER TABLE`); the JSONL and ClickHouse sinks send it only with a value.
+- **Records on the wire:** an edge marks what the conversation waited on as one more entry in the `volatile` list of the record's last block (`waited:<label>`), the way the instructions marker travels, never as a field of its own. A 0.14.0 collector accepts such a record and ignores the entry; a newer collector refuses one whose label is malformed, repeated or not on the last block.
+- **The ledger now holds tool names:** `waited_on` names the tool whose result a request carried (`tool:Bash`), as the model's tool call named it, never its input or output, stored and sent unkeyed (SECURITY.md). A name that is not a plain identifier (64 characters or fewer, letters, digits, `_`, `.`, `-`) is recorded as `tool`.
+
+**New:**
+
+- **Why a cache expired.** Every row now says what the conversation was waiting on before the request: a tool (by name), a message, and from Claude Code's logs a person, a parent agent, another agent or a background job. Live, it is read from the end of the request on every edge (the proxy, `prefixwise.wrap`, the LiteLLM callback; Anthropic, OpenAI chat and Responses, Gemini); text sent along with tool results (an agent's reminders) does not make it a message. A Responses request that continues a stored response does not carry the call, so its label is `tool` without a name. `prefixwise report` groups the expired-cache misses by it, with the count, what was sent again above a cache read, and the median wait, and says when a tool runs longer than the cache lasts. When expiry cost 10% of the bill or more, the "No avoidable waste" line says so. `report --json` carries it as `expiry_waits`. On our own Claude Code logs (3,452 requests, experiments/dogfood/2026-12-08-expiry-waits.md) it named a Bash call (31) or a background job (15), both a median of 7.5 minutes, behind 46 of 58 expiries: a test suite that runs just past the 5-minute cache. Not shown by `report --session` or the metrics yet.
+
 ## 0.14.0: 2026-12-08
 
 Fixes and additions from an audit of 0.13.2: ledger writes off the request path, a byte budget for the collector's snapshots and the LiteLLM callback's kept bodies, a warning for two writers on one ledger and for price rows that have ended, the byte range of a change inside a large system prompt or tool, OpenAI's 12-hour cache writes priced in the unread-write surcharge, GPT-6.2's top-level `instructions` billed uncached named as a finding, and what a history compaction cost: the tokens rewritten before the edit because of breakpoint placement, and whether it paid back. Gemini 3.8 Flash and 3.6 Flash are priced from 2027, and Vertex AI's 3.7 Flash and 3.5 Flash are priced.
