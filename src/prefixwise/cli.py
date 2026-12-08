@@ -292,7 +292,9 @@ def _report_session(led, session: str, as_json: bool, since: float | None = None
           "on the same model and conversation. The number is the block's position in the whole prompt, from 0: "
           "tools, then system, then the conversation (one position per tool, system prompt and message; "
           "tool_results[n] is a tool result). On an append-only hit it is the first block of the new turn. "
-          "One request: prefixwise request <id>")
+          "In a system prompt or tool of 2 KB or more, `@ a–b B` is where in it: the bytes of the first changed "
+          "segment, a window of up to a grain of bytes (a line, a piece of a long one, or several short lines "
+          "merged; not always the exact line). One request: prefixwise request <id>")
     return 0
 
 

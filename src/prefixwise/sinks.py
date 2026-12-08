@@ -54,11 +54,13 @@ _CLICKHOUSE_PERMANENT = {"16", "27", "47", "53", "60", "62", "81", "117", "497",
 _LATER_COLUMNS = {"cost_cache_read": 7, "cost_input": 7, "cost_cache_write": 7, "cost_output": 7,
                   "lifetime_evidence": 8,
                   "cache_age_seconds": 9, "missed_tokens": 9, "missed_cost": 9,
-                  "priced_model": 10}
+                  "priced_model": 10,
+                  "divergence_offset": 11, "divergence_span": 11}
 # ClickHouse: every later column is left out of a row while it is None.
 _CLICKHOUSE_OMIT_FROM = min(_LATER_COLUMNS.values())
 # JSONL: schema 7 to 9's keys have always been on every line, as null when empty, and a file's readers may
-# expect them, so they stay; a column from schema 10 on (priced_model, 0.12.9) is written only with a value.
+# expect them, so they stay; a column from schema 10 on (priced_model, 0.12.9; divergence_offset and
+# divergence_span, schema 11) is written only with a value.
 _JSONL_OMIT_FROM = 10
 
 

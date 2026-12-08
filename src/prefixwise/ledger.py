@@ -34,7 +34,7 @@ import weakref
 from collections import deque
 from dataclasses import astuple, dataclass, fields
 
-SCHEMA_VERSION = 10
+SCHEMA_VERSION = 11
 # Seconds the ledger's writer thread waits for another row before it ends (the next row starts it
 # again); the most rows one commit takes; and the most rows queued: past it, `record` commits the
 # queue itself (a disk that stalls slows the caller down, as before the writer, rather than fill memory).
@@ -116,6 +116,12 @@ class LedgerEntry:
     # behind the deployment) in its zone (azure/<zone>/<model id>). What the report's "priced at a related
     # model's rate" note reads for such rows. None on every other row, and on older rows.
     priced_model: str | None = None
+    # Schema 11: where inside the first changed block (divergence_role/index) the change is, when that
+    # block is a system prompt or a tool of 2 KB or more and both turns were fingerprinted by one
+    # process: the byte offset and length, in the block's canonical JSON, of the first segment that
+    # differs (prefixwise.fingerprint.segment_span). None otherwise, and on older rows.
+    divergence_offset: int | None = None
+    divergence_span: int | None = None
     schema_version: int = SCHEMA_VERSION
 
 
@@ -281,7 +287,8 @@ _MIGRATIONS = {"task_id": "TEXT", "request_id": "TEXT", "completion_tokens": "IN
                "cost_output": "REAL",  # schema 7
                "lifetime_evidence": "INTEGER",  # schema 8
                "cache_age_seconds": "REAL", "missed_tokens": "INTEGER", "missed_cost": "REAL",  # schema 9
-               "priced_model": "TEXT"}  # schema 10
+               "priced_model": "TEXT",  # schema 10
+               "divergence_offset": "INTEGER", "divergence_span": "INTEGER"}  # schema 11
 
 _COLUMNS = [f.name for f in fields(LedgerEntry)]
 
@@ -850,6 +857,9 @@ class Ledger:
             role, idx = r.get("divergence_role"), r.get("divergence_index")
             r["first_changed"] = (None if r.get("cause") in ("model_switch", "first_write") else
                                   f"{role}[{idx}]" if role and idx is not None else (role or None))
+            off, span = r.get("divergence_offset"), r.get("divergence_span")
+            if r["first_changed"] and off is not None and span is not None:
+                r["first_changed"] += f" @ {off:,}–{off + span:,} B" if span else f" @ {off:,} B"
             p = r.get("prompt_tokens") or 0
             r["hit_rate"] = (r.get("cached_tokens") or 0) / p if p else None
         if since is not None:

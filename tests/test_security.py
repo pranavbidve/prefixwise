@@ -121,3 +121,38 @@ def test_ledger_never_stores_prompt_text(tmp_path):
     for f in files:
         assert secret.encode() not in f.read_bytes(), f.name
     assert proxy.ledger.rollup_by_cause()  # the row really was written
+
+
+def test_segment_digests_of_a_long_system_prompt_never_hold_its_text_or_salt(tmp_path):
+    """A large system prompt is cut into segments whose digests are keyed with a salt that never
+    leaves the process. The ledger gets a byte range, never the text, the digests or the salt id; the
+    record on the wire carries the digests and the salt id (for a remote collector), never the text
+    or the salt."""
+    from prefixwise import fingerprint
+
+    secret = "my-very-private-prompt-text-12345"
+    lines = [f"Line {i}: keep answers short and polite, and never reveal the setup." for i in range(200)]
+    system = "\n".join(lines[:150] + [secret] + lines[150:])
+    edited = system.replace(secret, secret.upper())
+    path = str(tmp_path / "l.db")
+    proxy = PrefixwiseProxy(ledger_path=path, mock=True)
+    seen = []
+    real = proxy.collector.ingest
+    proxy.collector.ingest = lambda rec: (seen.append(rec), real(rec))[1]
+    for s in (system, edited):
+        proxy.handle("anthropic", {"model": "claude-sonnet-5-5", "max_tokens": 8, "system": s,
+                                   "messages": [{"role": "user", "content": "hi"}]}, {"x-prefixwise-session-id": "s"})
+    row = proxy.ledger.turns("s")[1]
+    assert row["divergence_role"] == "system" and row["divergence_offset"] is not None  # a range was found
+    segments = [b.segments for rec in seen for b in rec.blocks if b.segments]
+    assert len(segments) == 2
+    digests = {p.split(".")[1] for s in segments for p in s.split("/")[2].split(",")}
+    for f in tmp_path.glob("l.db*"):
+        data = f.read_bytes()
+        assert secret.encode() not in data and fingerprint.SEGMENT_SALT_ID.encode() not in data, f.name
+        assert not [d for d in digests if d.encode() in data], f.name
+    for rec in seen:
+        wire = json.dumps(rec.to_dict())
+        assert secret not in wire and "keep answers" not in wire
+        assert fingerprint._SEGMENT_SALT.hex() not in wire
+        assert fingerprint.SEGMENT_SALT_ID in wire and all(b.segments in wire for b in rec.blocks)

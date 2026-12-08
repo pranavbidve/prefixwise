@@ -1126,7 +1126,9 @@ def test_long_responses_turns_are_held_to_a_byte_budget(monkeypatch):
     sink = collector()
     responses_sessions(sink, 20)
     assert len(sink.snapshot_by_response) == len(sink.last_snapshot) == 20      # far inside the default budget
-    per_turn = len(sink.snapshot_by_response["resp_0"].blocks) * module.BLOCK_BYTES
+    blocks = sink.snapshot_by_response["resp_0"].blocks
+    per_turn = len(blocks) * module.BLOCK_BYTES + sum(len(b.segments) + module.SEGMENTS_OVERHEAD
+                                                      for b in blocks if b.segments)  # (the instructions')
     # (one turn in both maps is one turn's blocks; each snapshot's own list of them adds a little)
     monkeypatch.setattr(module, "SNAPSHOT_BYTES", int(per_turn * 12.5))
     sink = collector()
