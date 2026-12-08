@@ -84,3 +84,6 @@ exclude = ["experiments/*/results", "docs/WORKLOG.md"]
 [tool.pytest.ini_options]
 testpaths = ["tests"]
 pythonpath = ["src"]
+markers = [
+    "soak: slow, opt-in (pytest -m soak, or PREFIXWISE_TEST_SOAK=1): long sessions and concurrent agents through prefixwise collect",
+]

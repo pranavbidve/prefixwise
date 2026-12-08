@@ -939,8 +939,12 @@ def cmd_import(args) -> int:
         if not os.path.isdir(root):
             print(f"prefixwise: no {name} logs at {root} ({name} keeps them in {home}; pass --path)", file=sys.stderr)
             return 1
-        led = Ledger(path)
-        stats = (import_codex if codex else import_claude_code)(root, led, since=since)
+        led = Ledger(path, writer=True)  # it writes: warned of another writer, as a proxy is
+        try:
+            stats = (import_codex if codex else import_claude_code)(root, led, since=since)
+        finally:
+            led.close()  # the lock goes now, not when the ledger is freed
+        led = Ledger(path)  # the report below only reads
     if args.json:
         print(json.dumps(stats, indent=2))
         return 0
@@ -1028,15 +1032,16 @@ def _import_gateway(log_path: str, ledger_path: str, args, since: float | None) 
                 prices=getattr(args, "prices", None) or os.environ.get("PREFIXWISE_PRICES"), count_since=since)
     if since is not None:
         led = Ledger(ledger_path)
+        conn = led.conn  # before the lock: it commits what other Ledgers on the file have queued
         with led._lock:
             out = (before, since)
-            gone = [r[0] for r in led.conn.execute("SELECT DISTINCT task_id FROM entries WHERE id > ? AND "
-                                                  "recorded_at < ? AND task_id IS NOT NULL", out)]
-            led.conn.execute("DELETE FROM entries WHERE id > ? AND recorded_at < ?", out)
+            gone = [r[0] for r in conn.execute("SELECT DISTINCT task_id FROM entries WHERE id > ? AND "
+                                               "recorded_at < ? AND task_id IS NOT NULL", out)]
+            conn.execute("DELETE FROM entries WHERE id > ? AND recorded_at < ?", out)
             for task in gone:  # a task only the dropped requests named goes with them
-                led.conn.execute("DELETE FROM tasks WHERE task_id = ? AND NOT EXISTS "
-                                 "(SELECT 1 FROM entries WHERE task_id = ?)", (task, task))
-            led.conn.commit()
+                conn.execute("DELETE FROM tasks WHERE task_id = ? AND NOT EXISTS "
+                             "(SELECT 1 FROM entries WHERE task_id = ?)", (task, task))
+            conn.commit()
     entries = in_window
     if bad:
         print(f"prefixwise: skipped {bad} line(s) without a request body, a response or a start time", file=sys.stderr)

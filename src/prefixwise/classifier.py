@@ -330,6 +330,10 @@ CACHE_NOT_REPORTED = ("the prompt's reusable part did not change, but the server
 # A Responses turn continuing a response this proxy never saw: nothing to compare, hit or miss.
 UNSEEN_PARENT = ("previous_response_id points to a response this proxy never saw;"
                  " the cached prefix cannot be reconstructed")
+# A session's first turn on another model whose latest turn was forgotten for the snapshot budget
+# (collector.SNAPSHOT_BYTES): the session is known, but there is nothing to compare, hit or miss.
+FORGOTTEN_PARENT = ("this session's latest turn is no longer remembered here (PREFIXWISE_SNAPSHOT_BYTES), "
+                    "so there is no turn to compare this one with")
 # An Anthropic message thread's continue request whose previous response this edge never saw: the
 # request carries only its new messages, and the conversation the API rebuilt is not known.
 UNSEEN_THREAD = ("a message thread's continue request: the start of its thread was not seen here (another "

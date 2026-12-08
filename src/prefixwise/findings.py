@@ -594,14 +594,15 @@ def unexplained_share(ledger, since: float | None = None, until: float | None = 
 
     A miss is a request that got a response (no error) and a cause other than `none`. An `unknown`
     request is left out of both sides when it is not known to be a miss at all: the server reports no
-    cached-token count, the provider returned no usage, or it continues a response this proxy never
-    saw (it may well have been a hit)."""
-    from .classifier import CACHE_NOT_REPORTED, UNSEEN_PARENT
+    cached-token count, the provider returned no usage, it continues a response this proxy never saw,
+    or its session's latest turn was forgotten for the snapshot budget (it may well have been a hit)."""
+    from .classifier import CACHE_NOT_REPORTED, FORGOTTEN_PARENT, UNSEEN_PARENT
     sw = _starts_with("COALESCE(evidence, '')")
-    not_judged = f"(cause = 'unknown' AND (COALESCE(prompt_tokens, 0) <= 0 OR {sw} OR {sw}))"
+    not_judged = f"(cause = 'unknown' AND (COALESCE(prompt_tokens, 0) <= 0 OR {sw} OR {sw} OR {sw}))"
     uncached = "MAX(0, COALESCE(prompt_tokens, 0) - COALESCE(cached_tokens, 0))"
     clauses = ["error IS NULL", "cause IS NOT NULL", "cause != 'none'", f"NOT {not_judged}"]
-    args: list = [CACHE_NOT_REPORTED, CACHE_NOT_REPORTED, UNSEEN_PARENT, UNSEEN_PARENT]
+    args: list = [CACHE_NOT_REPORTED, CACHE_NOT_REPORTED, UNSEEN_PARENT, UNSEEN_PARENT,
+                  FORGOTTEN_PARENT, FORGOTTEN_PARENT]
     for col, op, val in (("recorded_at", ">=", since), ("recorded_at", "<", until)):
         if val is not None:
             clauses.append(f"{col} {op} ?")

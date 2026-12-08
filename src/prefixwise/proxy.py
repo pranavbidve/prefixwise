@@ -817,7 +817,7 @@ class PrefixwiseProxy:
                 backend = url  # an HTTP collector: the Sender builds the backend
             self.collector = RemoteCollector(Sender(backend, token or None), PriceTable.load(prices))
         else:
-            self.collector = Collector(Ledger(ledger_path), PriceTable.load(prices))
+            self.collector = Collector(Ledger(ledger_path, writer=True), PriceTable.load(prices))
         self.collect_only = False  # `prefixwise collect`: a collector with no upstream (serves /api/v1/ingest)
         self.log_consumer = None  # `prefixwise collect --log`: reads the record log into this collector
         self.spans = _spans(otel if otel is not None else os.environ.get("PREFIXWISE_OTEL"))
@@ -2740,7 +2740,9 @@ def _transport_gauges(proxy) -> dict[str, tuple[str, float]]:
             "prefixwise_ingest_duplicates_total": ("Records seen twice (retried batches), skipped.", s["duplicates"]),
             "prefixwise_ingest_rejected_total": ("Records refused as malformed.", s["rejected"]),
             "prefixwise_ingest_concurrent_total": ("Turns sent before the compared turn ended (unknown).",
-                                                   s["concurrent"])}
+                                                   s["concurrent"]),
+            "prefixwise_ingest_unwritten_total": ("Rows the ledger refused (disk full, locked): not recorded.",
+                                                  s["unwritten"])}
 
 
 def make_handler(proxy: PrefixwiseProxy):

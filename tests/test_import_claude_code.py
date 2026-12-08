@@ -160,6 +160,21 @@ def test_cli_import_prints_the_report(tmp_path):
 
 
 
+def test_import_writes_as_a_writer_and_lets_go_of_the_ledger_when_done(tmp_path, capsys):
+    from prefixwise.cli import main
+    from prefixwise.ledger import Ledger
+
+    build(tmp_path)
+    db = str(tmp_path / "x.db")
+    serving = Ledger(db, writer=True)  # a proxy already writing this file
+    assert main(["import", "claude-code", "--path", str(tmp_path), "--ledger", db, "--json"]) == 0
+    assert "is already writing" in capsys.readouterr().err  # the import is a second writer: it says so
+    serving.close()
+    assert main(["import", "claude-code", "--path", str(tmp_path), "--ledger", db, "--json"]) == 0
+    Ledger(db, writer=True)  # the import let go of the lock when it finished
+    assert "is already writing" not in capsys.readouterr().err
+
+
 def one_log(tmp_path, build_log):
     log = Log()
     build_log(log)

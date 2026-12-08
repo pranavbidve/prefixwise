@@ -7,10 +7,10 @@ from prefixwise.findings import findings, render, render_share
 from prefixwise.ledger import Ledger, LedgerEntry
 
 
-def _rec(led, cause, prompt, cached, legit=None, evidence="", avoidable=0):
+def _rec(led, cause, prompt, cached, legit=None, evidence="", avoidable=0, at=None):
     led.record(LedgerEntry(session_id="s", agent_id="a", provider="openai", model="gpt-5", cause=cause,
                            legit=legit, prompt_tokens=prompt, cached_tokens=cached, avoidable_tokens=avoidable,
-                           avoidable_cost=0.0, task_success=None, evidence=evidence))
+                           avoidable_cost=0.0, task_success=None, evidence=evidence), at=at)
 
 
 def test_share_of_misses_and_of_uncached_tokens(tmp_path):
@@ -62,6 +62,19 @@ def test_unknowns_not_known_to_be_misses_are_left_out(tmp_path):
     assert share["uncached_tokens"] == 9_900 and share["of_uncached_tokens"] == 19_900
 
 
+
+def test_a_turn_whose_parent_was_forgotten_for_the_snapshot_budget_is_left_out(tmp_path):
+    """Found by review: a session's turn whose latest turn was forgotten (PREFIXWISE_SNAPSHOT_BYTES) is
+    `unknown` with nothing to compare, hit or miss, like a turn continuing a response never seen."""
+    from prefixwise.classifier import FORGOTTEN_PARENT
+    led = Ledger(str(tmp_path / "l.db"))
+    _rec(led, "first_write", 10_000, 0, legit=True)
+    _rec(led, "unknown", 10_000, 9_900, evidence=FORGOTTEN_PARENT + "; compared with nothing")  # probably a hit
+    assert findings(led)["unexplained_share"] is None
+    _rec(led, "unknown", 10_000, 100, evidence="prefix reusable but cache_read low")  # a real one
+    share = findings(led)["unexplained_share"]
+    assert share["requests"] == 1 and share["of_misses"] == 2
+
 def test_blind_rows_are_found_with_text_appended_to_their_evidence(tmp_path):
     """Found by review: the collector appends to the evidence (an interleaved conversation, a detail),
     so the blind check must match the start, not the whole string."""
@@ -75,12 +88,10 @@ def test_blind_rows_are_found_with_text_appended_to_their_evidence(tmp_path):
 
 def test_the_window_applies_to_the_share(tmp_path):
     led = Ledger(str(tmp_path / "l.db"))
-    _rec(led, "unknown", 1_000, 0, evidence="prefix reusable but cache_read low")
-    _rec(led, "first_write", 1_000, 0, legit=True)
-    import sqlite3
-    with sqlite3.connect(str(tmp_path / "l.db")) as conn:  # place the two rows a day apart
-        conn.execute("UPDATE entries SET recorded_at = 1000 WHERE cause = 'unknown'")
-        conn.execute("UPDATE entries SET recorded_at = 90000 WHERE cause = 'first_write'")
+    # The two rows a day apart, placed as an import places them (`at`): an UPDATE on a connection of
+    # its own could run before the ledger's writer thread had committed them, and change nothing.
+    _rec(led, "unknown", 1_000, 0, evidence="prefix reusable but cache_read low", at=1000)
+    _rec(led, "first_write", 1_000, 0, legit=True, at=90000)
     assert findings(led)["unexplained_share"]["of_misses"] == 2
     assert findings(led, since=50_000)["unexplained_share"] is None
     assert findings(led, until=50_000)["unexplained_share"]["of_misses"] == 1

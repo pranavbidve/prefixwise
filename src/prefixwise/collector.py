@@ -7,8 +7,10 @@ and writes the ledger. All conversation state lives here: the lanes, the snapsho
 API stitches to, the per-session facts. The edge keeps only what a request needs on its way out.
 
 One collector serves one ledger; `ingest` is serialized by one lock, which is the ordering
-guarantee a conversation needs (turn N is recorded before turn N+1 is compared with it). It never
-sees prompt text: a record is hashes, positions and counts.
+guarantee a conversation needs (turn N is recorded before turn N+1 is compared with it). Under it a
+turn is classified, its row handed to the ledger's writer thread (`Ledger.record` queues it; the
+queue is committed in order, in batches, off the request path), then its state kept: rows are in
+classification order. It never sees prompt text: a record is hashes, positions and counts.
 """
 
 from __future__ import annotations
@@ -20,7 +22,7 @@ import threading
 import time
 from collections import OrderedDict
 
-from .classifier import (PROVIDER_SWITCHED, UNSEEN_PARENT, UNSEEN_THREAD, same_block, Classification, MissCause, RequestSnapshot, classify, first_divergence,
+from .classifier import (FORGOTTEN_PARENT, PROVIDER_SWITCHED, UNSEEN_PARENT, UNSEEN_THREAD, same_block, Classification, MissCause, RequestSnapshot, classify, first_divergence,
                          served_all)
 from .details import Facts, detail_for, last_block_marked, last_marker_shared, marked_tokens, shared_breakpoint
 from .diagnostics import AgreementScorer
@@ -35,6 +37,7 @@ from .prom import Metrics
 from .records import RecordError, TurnRecord
 
 SEEN_REQUESTS = 200_000  # request ids remembered for idempotent ingest (a retried batch adds no rows)
+UNWRITTEN_ROWS = 10_000  # rows the ledger refused, kept for a redelivery of their record (newest kept)
 # Seconds a turn may appear to have been sent before the compared turn ended and still count as
 # sequential: the two timestamps may come from different edges' clocks.
 CLOCK_SKEW = float(os.environ.get("PREFIXWISE_CLOCK_SKEW", "1.0"))
@@ -57,6 +60,17 @@ LANE_THREADS = max(1, int(os.environ.get("PREFIXWISE_LANE_THREADS", "64")))
 LANE_BLOCKS = max(0, int(os.environ.get("PREFIXWISE_LANE_BLOCKS", "16000")))
 LANE_THREADS_FLOOR = 8
 _CONVERSATION = ("messages", "tool_results", "user")
+# The snapshots kept per session (its latest turn) and per Responses id (so a later turn that names
+# it can be judged) are bounded by bytes as well as by count: without it, 10,000 long turns each could
+# take gigabytes. Estimated at BLOCK_BYTES for each distinct block they hold between them (a turn kept
+# in both, or one that continues a response and shares its blocks, counts once) and a pointer for each
+# block of each snapshot. (Measured: about 1 kB a block, this budget's own bookkeeping included, for
+# records received by `prefixwise collect`; 60 Responses turns of 101 blocks took 6.4 MB.) Past the
+# budget the least recently stored entry of either is forgotten, never the turn just stored; a turn
+# that would have been compared with a forgotten one is then `unknown`, as for a parent never seen.
+# Default 256 MB, about 270,000 blocks.
+BLOCK_BYTES = 1000
+SNAPSHOT_BYTES = max(0, int(os.environ.get("PREFIXWISE_SNAPSHOT_BYTES", str(256 * 1024 * 1024))))
 
 
 class _SessionMap(OrderedDict):
@@ -71,6 +85,71 @@ class _SessionMap(OrderedDict):
         self.move_to_end(key)
         while len(self) > self.limit:
             self.popitem(last=False)
+
+
+class _SnapshotBudget:
+    """The bytes the snapshot maps sharing it hold between them (SNAPSHOT_BYTES, above), and the
+    order their entries were stored in, so the least recently stored of any map goes first."""
+
+    def __init__(self):
+        self.order: OrderedDict = OrderedDict()  # (id(map), key) -> (map, key)
+        self.snapshots: dict[int, int] = {}  # id(snapshot) -> entries holding it
+        self.blocks: dict[int, int] = {}  # id(block) -> snapshots holding it
+        self.bytes = 0
+
+    @staticmethod
+    def _hold(counts: dict, obj, step: int) -> bool:
+        """Count one more (step 1) or one fewer (-1) holder of obj: whether it was the first or the last."""
+        n = counts.get(id(obj), 0) + step
+        if n:
+            counts[id(obj)] = n
+        else:
+            del counts[id(obj)]
+        return n == (step > 0)
+
+    def _count(self, snapshot, step: int) -> None:
+        if not self._hold(self.snapshots, snapshot, step):
+            return  # another entry holds the same snapshot
+        self.bytes += step * 8 * len(snapshot.blocks)  # its list's pointers
+        for block in snapshot.blocks:
+            if self._hold(self.blocks, block, step):
+                self.bytes += step * BLOCK_BYTES
+
+    def stored(self, snapshots: "_SnapshotMap", key, old, value) -> None:
+        if old is not None:
+            self._count(old, -1)
+        self._count(value, 1)
+        self.order[(id(snapshots), key)] = (snapshots, key)
+        self.order.move_to_end((id(snapshots), key))
+        kept = self.snapshots[id(value)]  # its entries: the turn just stored is never forgotten
+        while self.bytes > SNAPSHOT_BYTES and len(self.order) > kept:
+            where, oldest = next(iter(self.order.values()))
+            if where[oldest] is value:
+                self.order.move_to_end((id(where), oldest))
+            else:
+                self.dropped(where, oldest, OrderedDict.pop(where, oldest))
+
+    def dropped(self, snapshots: "_SnapshotMap", key, value) -> None:
+        del self.order[(id(snapshots), key)]
+        self._count(value, -1)
+
+
+class _SnapshotMap(_SessionMap):
+    """A _SessionMap of RequestSnapshots whose blocks count toward a byte budget shared with others."""
+
+    def __init__(self, limit: int, budget: _SnapshotBudget):
+        super().__init__(limit)
+        self.budget = budget
+
+    def __setitem__(self, key, value):
+        old = OrderedDict.get(self, key)
+        super().__setitem__(key, value)
+        self.budget.stored(self, key, old, value)
+
+    def popitem(self, last=True):
+        key, value = super().popitem(last)
+        self.budget.dropped(self, key, value)
+        return key, value
 
 
 class _Lane:
@@ -176,13 +255,21 @@ class Collector:
         # model_switch), when it was seen, its last response id and its request facts; per
         # Responses id, the snapshot a stitched turn continues.
         self.lane_threads: dict[tuple, _Lane] = _SessionMap(MAX_SESSIONS)
-        self.last_snapshot: dict[str, RequestSnapshot] = _SessionMap(MAX_SESSIONS)
+        snapshots = _SnapshotBudget()  # the two snapshot maps share one byte budget
+        self.last_snapshot: dict[str, RequestSnapshot] = _SnapshotMap(MAX_SESSIONS, snapshots)
         self.last_seen: dict[str, float] = _SessionMap(MAX_SESSIONS)
         self.last_response_id: dict[str, str] = _SessionMap(MAX_SESSIONS)
-        self.snapshot_by_response: dict[str, RequestSnapshot] = _SessionMap(MAX_SESSIONS)
+        self.snapshot_by_response: dict[str, RequestSnapshot] = _SnapshotMap(MAX_SESSIONS, snapshots)
         self.session_facts: dict[str, Facts] = _SessionMap(MAX_SESSIONS)
         self._seen: OrderedDict = OrderedDict()  # request ids ingested, for idempotent batches
-        self.stats = {"records": 0, "failures": 0, "duplicates": 0, "rejected": 0, "errors": 0, "concurrent": 0}
+        self.stats = {"records": 0, "failures": 0, "duplicates": 0, "rejected": 0, "errors": 0, "concurrent": 0,
+                      "unwritten": 0}
+        # Rows the ledger's writer could not commit (disk full, locked), by request id: counted, and
+        # written as they were judged if their record is delivered again (an edge's retry, the log).
+        # Its own lock, taken last and holding nothing: the ledger calls in with its lock held.
+        self._unwritten: OrderedDict = OrderedDict()
+        self._unwritten_lock = threading.Lock()
+        ledger.add_unwritten_listener(self._row_refused)  # beside any other collector on this ledger
         # How long caches with no stated TTL have been seen to last (prefixwise.lifetime), seeded
         # from the ledger's recent turns so a restart does not forget it.
         self.lifetimes = LifetimeTracker()
@@ -224,7 +311,24 @@ class Collector:
         the ledger row). Raises on a broken record or ledger; the edge decides what that means
         for the request (the proxy fails open)."""
         with self._lock:
-            return self._ingest_locked(rec)
+            out = self._ingest_locked(rec)
+        self.ledger.throttle()  # backpressure once the lock is let go: no commit or sink runs under it
+        return out
+
+    def _row_refused(self, entry: LedgerEntry, at: float, exc: Exception) -> None:
+        """The ledger's writer could not commit this row (it has said so on stderr): as on the proxy's
+        fail-open path, the request is counted as not recorded. A row refused for the file (full, locked,
+        read-only: `sqlite3.OperationalError`) is kept for a redelivery of its record; one refused for
+        its own value (a number SQLite cannot store) would be refused every time, so it is not, and its
+        batch is not failed for it. Called by the ledger, under its lock."""
+        import sqlite3
+
+        with self._unwritten_lock:
+            self.stats["unwritten"] += 1
+            if entry.request_id and isinstance(exc, sqlite3.OperationalError):
+                self._unwritten[entry.request_id] = (entry, at)
+                while len(self._unwritten) > UNWRITTEN_ROWS:
+                    self._unwritten.popitem(last=False)
 
     def seed_seen(self, request_ids) -> None:
         """Request ids already in the ledger (after a restart): their redelivery is a duplicate."""
@@ -244,13 +348,19 @@ class Collector:
 
         replay: records this collector (or its predecessor) already turned into rows, read again
         after a restart to rebuild the conversation state: no row, no metric, no agreement score,
-        and a duplicate check that only seeds the set."""
+        and a duplicate check that only seeds the set.
+
+        Answers once the batch's rows are committed, so a sender may count them as delivered (the log
+        acknowledges them); raises if the ledger refused any for the file (full, locked), and a
+        redelivery of such a record writes the row judged the first time (the conversation's state has
+        moved on since). A row refused for its own value is counted (`stats["unwritten"]`), not retried."""
         if not isinstance(items, list):
             raise RecordError("records must be a list")
         if len(items) > MAX_BATCH:
             raise RecordError(f"at most {MAX_BATCH} records per batch")
         accepted, duplicates, rejected = 0, 0, []
         replayed: set = set()
+        written: list = []  # request ids whose rows this batch handed to the ledger
         for i, item in enumerate(items):
             try:
                 rec = TurnRecord.from_dict(item)
@@ -276,7 +386,14 @@ class Collector:
                 continue
             with self._lock:
                 if rec.request_id in self._seen:
-                    duplicates += 1
+                    with self._unwritten_lock:
+                        again = self._unwritten.pop(rec.request_id, None)
+                    if again is None:
+                        duplicates += 1
+                        continue
+                    self.ledger.record(*again, throttle=False)  # committed below, outside the lock
+                    written.append(rec.request_id)
+                    accepted += 1
                     continue
                 self._seen[rec.request_id] = None
                 while len(self._seen) > SEEN_REQUESTS:
@@ -298,10 +415,17 @@ class Collector:
                     with self._lock:  # nothing written: a retry of this record must not read as a duplicate
                         self._seen.pop(rec.request_id, None)
                     raise
+            written.append(rec.request_id)
             accepted += 1
         with self._lock:
             self.stats["duplicates"] += duplicates
             self.stats["rejected"] += len(rejected)
+        if written:
+            self.ledger.flush()
+            with self._unwritten_lock:
+                refused = sum(1 for rid in written if rid in self._unwritten)
+            if refused:
+                raise RuntimeError(f"the ledger refused {refused} row(s) of this batch; send it again")
         return {"accepted": accepted, "duplicates": duplicates, "rejected": rejected}
 
     def ingest_failure(self, rec: TurnRecord) -> LedgerEntry:
@@ -315,8 +439,9 @@ class Collector:
             status=rec.status, error=str(rec.error or f"http_{rec.status}")[:80], api=rec.api,
             stream=rec.stream, latency_ms=rec.latency_ms, overhead_ms=rec.overhead_ms)
         with self._lock:
-            self.ledger.record(entry)  # the row first, as for verdicts: a redelivery is then counted once
+            self.ledger.record(entry, throttle=False)  # queued in order, as for verdicts: a redelivery is then counted once
             self.stats["failures"] += 1
+        self.ledger.throttle()
         self.metrics.observe(entry)
         return entry
 
@@ -353,9 +478,11 @@ class Collector:
         return None
 
     def _ingest_locked(self, rec: TurnRecord, write: bool = True) -> tuple[dict, LedgerEntry]:
-        """Classify against the conversation's previous turn, write the row, then commit the new
-        state. The row comes first: if the ledger refuses it, nothing has changed here, so the
-        record can be delivered again and compared with the same predecessor."""
+        """Classify against the conversation's previous turn, hand the row to the ledger's writer, then
+        commit the new state. The row comes first: rows are committed in the order they are handed
+        over, so in classification order. If `Ledger.record` raises, nothing has changed here, so the
+        record can be delivered again and compared with the same predecessor; a row the writer
+        refuses later is counted (`_row_refused`)."""
         provider, session_id, usage = rec.provider, rec.session_id, rec.usage
         prompt_tokens, cached = normalize_usage(provider, usage)
         native_reason, response_id, fps = rec.native_reason, rec.response_id, list(rec.blocks)
@@ -368,7 +495,7 @@ class Collector:
         lane = (session_id, rec.model)
         state = self.lane_threads.get(lane)
         identity = _identity(fps)
-        new_thread, interleaved, parent_facts = False, False, None
+        new_thread, interleaved, parent_facts, forgotten = False, False, None, False
         prior_latest = state.latest if state is not None else None
         prior_threads = len(state.threads) if state is not None else 0  # before this turn is added
         if state is not None:
@@ -394,11 +521,14 @@ class Collector:
             # First turn on this model: FIRST_WRITE for a new session, else
             # MODEL_SWITCH (the classifier compares models first).
             prev = self.last_snapshot.get(session_id)
+            # (a session still known whose latest turn was forgotten for the snapshot budget: nothing to compare)
+            forgotten = (not stitched and not rec.thread_start_unseen and prev is None
+                         and session_id in self.last_seen)
             gap_seconds = max(0.0, started - self.last_seen[session_id]) if session_id in self.last_seen else None
             cache_age = None  # another model's turn: no cache entry of this model to age
             concurrent = late = False
             earlier, parent_sent = None, None
-        unknown_parent = concurrent_verdict = False
+        unknown_parent, concurrent_verdict = forgotten, False
         # An Anthropic thread's continue request whose thread this edge never saw start: its blocks are
         # only its new messages. Nothing about its history is judged, and it leaves no state behind.
         unseen_thread = bool(rec.thread_start_unseen)
@@ -472,7 +602,8 @@ class Collector:
                 why = f"{point}: a rewind, a replay or a late record (when that turn was sent is not known)"
             early = classify(prev, curr, native_reason=native_reason, earlier_point=why)
         if unknown_parent:
-            result = Classification(MissCause.UNKNOWN, None, UNSEEN_PARENT, native_reason=native_reason)
+            result = Classification(MissCause.UNKNOWN, None, UNSEEN_PARENT if stitched else FORGOTTEN_PARENT,
+                                    native_reason=native_reason)
         elif unseen_thread:
             result = Classification(MissCause.UNKNOWN, None, UNSEEN_THREAD, native_reason=native_reason)
             # (compared with nothing: no gap, no age, no previous turn's figures)
@@ -699,8 +830,8 @@ class Collector:
             lifetime_evidence = None  # a changed cache key explains the cold read, not the cache's lifetime
         entry.lifetime_evidence = lifetime_evidence
 
-        if write:  # the row first: a refused row leaves the state untouched for a redelivery
-            self.ledger.record(entry)
+        if write:  # the row first (queued): a row refused here leaves the state untouched for a redelivery
+            self.ledger.record(entry, throttle=False)  # the caller applies backpressure outside the lock
             if lifetime_evidence is not None:  # only once written: a replay or a redelivery is not counted twice
                 self.lifetimes.observe(provider, rec.model, gap_seconds, hit=bool(lifetime_evidence))
             self.metrics.observe(entry)
