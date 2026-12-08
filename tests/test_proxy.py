@@ -104,7 +104,7 @@ def test_passthrough_strips_prefixwise_fields_and_sets_ids():
         assert fwd["headers"]["authorization"] == "Bearer sk-test"
         assert "x-session-id" not in fwd["headers"]  # Prefixwise sends no session key of its own
         assert fwd["headers"]["x-request-id"] == headers["X-Prefixwise-Request-Id"]
-        assert proxy.ledger.rollup_by_cause()[0]["cause"] == "first_write"
+        assert proxy.ledger.rollup_by_cause()[0]["cause"] == "none"  # (1,800 of 2,000 read: a hit)
     finally:
         server.shutdown()
         up.server.shutdown()
@@ -261,7 +261,7 @@ def test_openai_stream_relayed_usage_injected_and_hidden():
         status, row = recorded(port, headers['X-Prefixwise-Request-Id'])
         assert status == 200
         assert (row["cause"], row["prompt_tokens"], row["cached_tokens"], row["completion_tokens"],
-                row["task_id"]) == ("first_write", 2000, 1800, 2, "task-1")
+                row["task_id"]) == ("none", 2000, 1800, 2, "task-1")  # (1,800 of 2,000 read: a hit)
     finally:
         server.shutdown()
         up.server.shutdown()

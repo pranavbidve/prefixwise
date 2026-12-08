@@ -56,7 +56,11 @@ BASELINE_FILE = ".prefixwise-baseline.json"
 BASELINE_VERSION = 1
 DEFAULT_FIRST_TURN_DELAY = 1.1
 MONTH_SECONDS = 30 * 86400
-_NOT_ELIGIBLE = {"first_write", "model_switch"}  # no previous turn on this model's cache
+# A turn is eligible when it has a previous turn to reuse: an earlier row of its session on its model, and not
+# a first write or model switch (a new conversation in the session, another model). Told by the rows' order,
+# not by a cause alone: a first request that read the cache is `none`, yet has no previous turn. judge() keeps
+# this in Python; baseline_from_ledger in SQL, the same rule.
+_NOT_ELIGIBLE = {"first_write", "model_switch"}
 
 
 def parse_fail_on(value: str | None, strict: bool = False) -> tuple[str, ...]:
@@ -198,6 +202,7 @@ def judge(rows: list[dict], fail_on: tuple, allow: list[dict] | None = None, moc
     the mock refused, such as one to a path it does not serve, leaves no row)."""
     rep = Report(fail_on=fail_on, mock=mock, reached=max(len(rows), reached or 0), allow_empty=allow_empty)
     turns: dict[str, int] = {}
+    seen: set = set()  # (scenario, model) of the rows with a verdict so far: a later one has a previous turn
     for r in rows:
         scenario = str(r.get("session_id") or "default")
         turns[scenario] = turns.get(scenario, 0) + 1
@@ -205,9 +210,11 @@ def judge(rows: list[dict], fail_on: tuple, allow: list[dict] | None = None, moc
             continue  # no verdict: a failed request
         rep.requests += 1
         model = str(r.get("model") or "unknown")
-        if r["cause"] not in _NOT_ELIGIBLE:
+        lane = (scenario, model)
+        if lane in seen and r["cause"] not in _NOT_ELIGIBLE:
             rep.eligible += 1
             rep.eligible_by_model[model] = rep.eligible_by_model.get(model, 0) + 1
+        seen.add(lane)
         if r["cause"] == "volatile_system":
             rep.volatile_scenarios.add(scenario)
         if r["cause"] in fail_on:
@@ -260,10 +267,14 @@ def baseline_from_ledger(ledger, since: float | None = None, now: float | None =
         where, args = where + " AND recorded_at >= ?", [since]
     with ledger.reader() as conn:
         span = conn.execute(f"SELECT MIN(recorded_at), MAX(recorded_at) FROM entries{where}", args).fetchone()
+        # (_NOT_ELIGIBLE, in SQL: an earlier row of the session on the model, and not a first write or switch)
         rows = conn.execute(
-            f"SELECT model, provider, COUNT(*), SUM(cause NOT IN ('first_write', 'model_switch')),"
-            f" SUM(CASE WHEN cause NOT IN ('first_write', 'model_switch') THEN COALESCE(cached_tokens, 0) + COALESCE(avoidable_tokens, 0)"
-            f" ELSE 0 END) FROM entries{where} GROUP BY model, provider ORDER BY COUNT(*) DESC", args).fetchall()
+            "SELECT model, provider, COUNT(*), SUM(eligible),"
+            " SUM(CASE WHEN eligible THEN COALESCE(cached_tokens, 0) + COALESCE(avoidable_tokens, 0) ELSE 0 END)"
+            " FROM (SELECT model, provider, cached_tokens, avoidable_tokens,"
+            "  (cause NOT IN ('first_write', 'model_switch')"
+            "   AND ROW_NUMBER() OVER (PARTITION BY session_id, model ORDER BY id) > 1) AS eligible"
+            f"  FROM entries{where}) GROUP BY model, provider ORDER BY COUNT(*) DESC", args).fetchall()
     first, last = span if span else (None, None)
     seconds = max((last or 0) - (first or 0), 86400.0)  # a ledger shorter than a day is scaled as a day
     scale = MONTH_SECONDS / seconds
