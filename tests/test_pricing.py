@@ -13,10 +13,13 @@ T = PriceTable.load()
 
 
 def test_builtin_table_is_dated_and_sourced():
-    assert T.as_of == "2026-12-03"
+    assert T.as_of == "2026-12-07"
     official = {"anthropic": "platform.claude.com", "openai": "developers.openai.com", "gemini": "ai.google.dev"}
+    # Vertex AI's rows for models the Gemini API has no price for: Google Cloud's page only
+    vertex_only = {"publishers/google/models/gemini-3.7-flash", "publishers/google/models/gemini-3.5-flash"}
     for name, r in T.models.items():
-        assert official[r["provider"]] in r["source"], name  # official pages only
+        page = "cloud.google.com/vertex-ai" if name in vertex_only else official[r["provider"]]
+        assert page in r["source"], name  # official pages only
         assert all(isinstance(r[k], (int, float)) for k in ("input", "output", "cache_read")), name
 
 
@@ -101,7 +104,11 @@ def test_proxy_records_cost_and_report_shows_dollars(tmp_path, capsys):
 
 def test_prices_command(capsys):
     assert main(["prices"]) == 0
-    assert "claude-haiku-5-5" in capsys.readouterr().out
+    out = capsys.readouterr().out
+    assert "claude-haiku-5-5" in out
+    # a row with rates from the day after its end says so
+    flash = next(line for line in out.splitlines() if line.startswith("gemini-3.8-flash "))
+    assert "2026-12-31, then 1.5 / 0.15 / 7.5" in flash
 
 
 def test_openai_prices_from_official_page():
@@ -113,12 +120,102 @@ def test_openai_prices_from_official_page():
     assert T.rates_for("gpt-5.6") is None  # no plain gpt-5.6 row on the page
 
 
-def test_promotional_price_expires():
+def _dated(day) -> PriceTable:
+    """The built-in table, priced as on `day`."""
+    table = PriceTable.load("")
+    table.today = day
+    return table
+
+
+# 10,000 prompt tokens, 6,000 of them read from the cache, and 1,000 output tokens
+GEMINI_USAGE = {"promptTokenCount": 10_000, "cachedContentTokenCount": 6_000, "candidatesTokenCount": 1_000}
+
+
+@pytest.mark.parametrize("model", ["gemini-3.8-flash", "gemini-3.6-flash"])
+def test_gemini_3_8_and_3_6_flash_are_priced_at_their_2027_rates_from_1_january(model):
     from datetime import date
 
-    # gemini-3.8-flash's introductory price ends on 2026-12-31 (valid_until): unknown from the next day
-    assert T.rates_for("gemini-3.8-flash", today=date(2026, 12, 31)) is not None
-    assert T.rates_for("gemini-3.8-flash", today=date(2027, 1, 1)) is None
+    # Gemini API pricing page (read 2026-12-07), both models: $1.50 input, $0.15 cache read, $7.50 output from
+    # 2027-01-01.
+    # 4,000 x 1.50 + 6,000 x 0.15 + 1,000 x 7.50 = 14,400 per 1M
+    table = _dated(date(2027, 1, 2))
+    assert table.request_cost(model, "gemini", GEMINI_USAGE) == pytest.approx(0.0144)
+    assert table.ended(model) is None and table.ended_rows() == {}
+
+
+@pytest.mark.parametrize("model", ["gemini-3.8-flash", "gemini-3.6-flash"])
+def test_gemini_3_8_and_3_6_flash_keep_their_introductory_rates_through_2026_and_are_not_warned_of(capsys, model):
+    from datetime import date
+
+    # $0.75 input, $0.075 cache read, $3.75 output through 2026-12-31: 4,000 x 0.75 + 6,000 x 0.075 + 1,000 x 3.75
+    # = 7,200 per 1M. Its rates go on from 1 January, so the end of the introductory price is not warned of.
+    table = _dated(date(2026, 12, 30))
+    assert table.request_cost(model, "gemini", GEMINI_USAGE) == pytest.approx(0.0072)
+    assert table.expiring == {} and table.expired == {}
+    assert model not in capsys.readouterr().err
+
+
+def test_a_price_file_can_give_a_row_its_next_rates_and_a_bad_one_is_refused(tmp_path):
+    from datetime import date
+
+    path = tmp_path / "p.json"
+    row = {"input": 1.0, "cache_read": 0.1, "output": 2.0, "valid_until": "2026-12-31"}
+    path.write_text(json.dumps({"models": {"m": {**row, "next": {"valid_from": "2027-01-01", "input": 3.0,
+                                                                 "cache_read": 0.3, "output": 6.0}}}}))
+    table = PriceTable.load(str(path))
+    assert table.rates_for("m", date(2026, 12, 31))["input"] == 1.0
+    assert table.rates_for("m", date(2027, 1, 1))["input"] == 3.0
+    for bad in ({"valid_from": "2027-01-02", "input": 3.0, "cache_read": 0.3, "output": 6.0},  # a gap
+                {"input": 3.0, "cache_read": 0.3, "output": 6.0},  # no start
+                {"valid_from": "20270101", "input": 3.0, "cache_read": 0.3, "output": 6.0},  # dashes, as priced_since
+                {"valid_from": "2027-01-01", "input": -3.0, "cache_read": 0.3, "output": 6.0},
+                "2027-01-01"):
+        path.write_text(json.dumps({"models": {"m": {**row, "next": bad}}}))
+        with pytest.raises(ValueError, match="m.next"):
+            PriceTable.load(str(path))
+    no_end = {k: v for k, v in row.items() if k != "valid_until"}
+    path.write_text(json.dumps({"models": {"m": {**no_end, "next": {"valid_from": "2027-01-01", "input": 3.0,
+                                                                    "cache_read": 0.3, "output": 6.0}}}}))
+    with pytest.raises(ValueError, match="m.next"):
+        PriceTable.load(str(path))
+    # only rates (and their source and note) change at the switch: the row's own fields, and a second period,
+    # are refused rather than silently replacing the row's provider, premiums, flags or start date
+    start = {"valid_from": "2027-01-01", "input": 3.0, "cache_read": 0.3, "output": 6.0}
+    for field_name, value in (("provider", "openai"), ("vertex_premium", 1.5), ("audio_input_unpriced", True),
+                              ("priced_since", "2027-01-01"), ("valid_until", "2027-06-30"),
+                              ("next", {**start, "valid_from": "2027-07-01"})):
+        path.write_text(json.dumps({"models": {"m": {**row, "vertex_premium": 1.1,
+                                                     "next": {**start, field_name: value}}}}))
+        with pytest.raises(ValueError, match=f"m.next.*{field_name}"):
+            PriceTable.load(str(path))
+    # the built-in table passes the same checks
+    from pathlib import Path
+
+    import prefixwise
+    PriceTable.load(str(Path(prefixwise.__file__).parent / "prices.json"))
+
+
+def test_vertex_ai_prices_gemini_3_5_and_3_7_flash():
+    from datetime import date
+
+    # Vertex AI pricing page (read 2026-12-07), Standard tab. Gemini 3.5 Flash: $1.50 input, $0.15 cache read,
+    # $9.00 output on the Global endpoint, 1.1x Non-global. 4,000 x 1.50 + 6,000 x 0.15 + 1,000 x 9.00 = 15,900 per 1M
+    table = _dated(date(2027, 1, 2))
+    flash_3_5 = "locations/global/publishers/google/models/gemini-3.5-flash"
+    assert table.resolve(flash_3_5) == ("publishers/google/models/gemini-3.5-flash",
+                                        table.models["publishers/google/models/gemini-3.5-flash"], False)
+    assert table.request_cost(flash_3_5, "gemini", GEMINI_USAGE) == pytest.approx(0.0159)
+    assert table.request_cost("locations/us-central1/publishers/google/models/gemini-3.5-flash", "gemini",
+                              GEMINI_USAGE) == pytest.approx(0.01749)
+    # Gemini 3.7 Flash: $0.75 / $0.075 / $3.75 through 2026-12-31, then $1.50 / $0.15 / $7.50
+    flash_3_7 = "locations/global/publishers/google/models/gemini-3.7-flash"
+    assert table.resolve(flash_3_7)[0] == "publishers/google/models/gemini-3.7-flash"
+    assert table.request_cost(flash_3_7, "gemini", GEMINI_USAGE) == pytest.approx(0.0144)
+    assert table.request_cost("locations/eu/publishers/google/models/gemini-3.7-flash", "gemini",
+                              GEMINI_USAGE) == pytest.approx(0.01584)
+    assert _dated(date(2026, 12, 30)).request_cost(flash_3_7, "gemini", GEMINI_USAGE) == pytest.approx(0.0072)
+    # the Gemini API routes both to another model: its ids for them stay unpriced
+    assert table.rates_for("gemini-3.5-flash") is None and table.rates_for("models/gemini-3.7-flash") is None
 
 
 def test_gpt_5_6_sol_is_back_at_its_launch_price():
