@@ -198,6 +198,12 @@ def _best_parent(lane: _Lane, identity: tuple, compaction: bool = False) -> tupl
     return latest, False, bool(not compaction and system and system != theirs)
 
 
+def _instructions_model(rec: TurnRecord) -> str | None:
+    """The model whose rules place a Responses request's top-level instructions: the one that answered, or
+    on a declared Azure deployment the declared model only (the request names the deployment)."""
+    return rec.azure_model if rec.azure_zone else (rec.response_model or rec.model)
+
+
 def _age(started: float, parent, parent_done: float | None) -> float | None:
     """Seconds since the compared turn (a RequestSnapshot) was sent: the age of what it left in the
     cache. Providers count a cache entry's lifetime from the request that wrote or read it, so that
@@ -486,13 +492,12 @@ class Collector:
         compares the instructions where they are sent, before the input, so a miss's avoidable count can
         already hold them, and no token is counted twice."""
         at, was = curr.instructions_at, prev.instructions_at if prev is not None else None
-        model = rec.azure_model if rec.azure_zone else (rec.response_model or rec.model)
-        if (at is None or was is None or not curr.usage_known or curr.cached_tokens <= 0
-                or not instructions_after_input(rec.provider, model)
-                or not same_block(prev.blocks[was], curr.blocks[at])):
+        if (at is None or was is None or not curr.uncacheable_tokens or not curr.usage_known
+                or curr.cached_tokens <= 0 or not same_block(prev.blocks[was], curr.blocks[at])):
             return ""
-        estimate = instructions_tokens(curr.blocks, at, curr.prompt_tokens)
-        tokens = min(estimate or 0, curr.prompt_tokens - curr.cached_tokens - entry.avoidable_tokens)
+        model = _instructions_model(rec)
+        # (the estimate, set where the model appends the instructions after input: curr.uncacheable_tokens)
+        tokens = min(curr.uncacheable_tokens, curr.prompt_tokens - curr.cached_tokens - entry.avoidable_tokens)
         if tokens <= 0:
             return ""
         entry.instructions_uncached_tokens = tokens
@@ -615,6 +620,9 @@ class Collector:
         curr.marked_tokens = marked_tokens(facts, rec.blocks, prompt_tokens)
         if rec.api == "responses" and facts.instructions:  # their block is the first system block (fps: stitched)
             curr.instructions_at = next((i for i, b in enumerate(fps) if b.role == "system"), None)
+            if instructions_after_input(provider, _instructions_model(rec)):
+                # never cached on this model: whether the prefix was read is judged without them
+                curr.uncacheable_tokens = instructions_tokens(fps, curr.instructions_at, prompt_tokens) or 0
         curr.shared_breakpoint = not stitched and state is not None and shared_breakpoint(parent_facts, facts)
         if rec.engine_verdict is not None:
             verdict = rec.engine_verdict

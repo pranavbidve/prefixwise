@@ -280,7 +280,7 @@ def instructions_uncached(ledger, since: float | None = None, until: float | Non
     try:
         with ledger.reader() as conn:
             rows = conn.execute(sql, args).fetchall()
-    except sqlite3.OperationalError:  # a ledger from before schema 11, read as it is
+    except sqlite3.OperationalError:  # a ledger from before schema 12, read as it is
         return []
     fix = FINDING_ADVICE["instructions_uncached"]["fix"]
     return [{"model": m, "requests": n, "tokens": tok, "cost_usd": cost, "priced": priced, "fix": fix}

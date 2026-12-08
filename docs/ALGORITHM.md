@@ -570,7 +570,10 @@ The tier is in the evidence text; it is not a separate field.
   is an estimate. On the wire a record marks the instructions' block, the first system block, with
   one more string in its volatile kinds, `instructions:top-level` (the size is that block's byte
   length), the way the unspaced hash travels (section 1): a collector up to 0.13.2 accepts the record
-  and ignores the marker. Never the text.
+  and ignores the marker. Never the text. The same estimate, on these models, is left out of both
+  prompts wherever the classifier asks whether the prefix was read (`R`, the half-read rule, a turn
+  judged by its own read: `RequestSnapshot.uncacheable_tokens`), whether or not the instructions
+  changed: the provider never caches them, so a full read of the input is a hit however large they are.
 - **Avoidable dollars**: those tokens at the difference between the rate actually paid for them and
   the cache-read rate, from a dated price table (the input rate when the request's usage does not say
   what was paid). With no usage on the previous turn, nothing is avoidable: how much was reusable is

@@ -224,6 +224,10 @@ class RequestSnapshot:
     # first system block), None when it has none. Read by the collector's instructions_uncached finding,
     # never by a verdict.
     instructions_at: int | None = None
+    # Prompt tokens the provider never caches, whatever the request does: an estimate of the top-level
+    # instructions on a model that appends them after `input` (instructions_after_input), set by the
+    # collector; 0 elsewhere. Whether the prefix was read is judged against the rest (`_cacheable`).
+    uncacheable_tokens: int = 0
 
 
 @dataclass
@@ -481,7 +485,7 @@ def own_read(curr: RequestSnapshot, why: str, native_reason: str | None = None,
     against the provider's reason. `served_all_left`: the compared turn is a later turn of its own
     conversation and the cache served all that turn left of what this request repeats; that is a
     hit too, whatever share of the prompt it is."""
-    half = curr.usage_known and curr.prompt_tokens > 0 and curr.cached_tokens >= 0.5 * curr.prompt_tokens
+    half = curr.usage_known and curr.prompt_tokens > 0 and curr.cached_tokens >= 0.5 * _cacheable(curr)
     also = ("" if half or not served_all_left else
             ": under half of its prompt, but all that the compared turn left in the cache of what it repeats")
     return Classification(MissCause.NONE if half or served_all_left else MissCause.UNKNOWN, None,
@@ -490,13 +494,25 @@ def own_read(curr: RequestSnapshot, why: str, native_reason: str | None = None,
                           f"came from the cache{also}", native_reason=native_reason, score=False, own_read=True)
 
 
+def _cacheable(snap: RequestSnapshot) -> int:
+    """The part of a request's prompt the provider can cache: all of it, less what it never caches
+    (`uncacheable_tokens`: GPT-6.2+ Responses instructions, placed after the input)."""
+    return max(0, snap.prompt_tokens - snap.uncacheable_tokens)
+
+
+def _shared(prev: RequestSnapshot, curr: RequestSnapshot) -> int:
+    """The cacheable part of the previous turn's prompt (or this one's, if shorter; this one's when the
+    previous turn's usage is not known): what an append turn could read at most."""
+    return min(_cacheable(prev), _cacheable(curr)) if prev.prompt_tokens else _cacheable(curr)
+
+
 def _reusable(prev: RequestSnapshot, curr: RequestSnapshot) -> int:
     """What this turn could have read: the previous turn's prompt (or this one's, if shorter);
     on Anthropic, no more than what that turn left in the cache (what it read plus what it
     wrote, which ends at its last breakpoint), so the uncached tail after the breakpoint is
     never expected back. Other providers report no writes (or round the reads), so there the
-    whole prompt stands."""
-    reusable = min(prev.prompt_tokens, curr.prompt_tokens) if prev.prompt_tokens else curr.prompt_tokens
+    whole prompt stands. What the provider never caches is left out of both prompts (`_shared`)."""
+    reusable = _shared(prev, curr)
     held = prev.cached_tokens + prev.cache_written
     if held > 0 and (prev.provider == "anthropic" or prev.cache_written > 0):
         return min(reusable, held)
@@ -737,7 +753,7 @@ def classify(prev: RequestSnapshot | None, curr: RequestSnapshot,
         return Classification(MissCause.MODEL_SWITCH, True,
                               f"model {prev.model} -> {curr.model}", native_reason=native_reason)
     if curr.new_thread:
-        if curr.usage_known and curr.prompt_tokens > 0 and curr.cached_tokens >= curr.prompt_tokens * 0.5:
+        if curr.usage_known and curr.prompt_tokens > 0 and curr.cached_tokens >= _cacheable(curr) * 0.5:
             return Classification(MissCause.NONE, None,
                                   "a new conversation in this session, its shared prefix served from the cache",
                                   native_reason=native_reason)
@@ -881,7 +897,7 @@ def classify(prev: RequestSnapshot | None, curr: RequestSnapshot,
     # not to this turn's prompt, which includes the newly appended tail.
     # A real hit wins over every timing rule below: if the cache served
     # the prefix, it did not expire and was not evicted.
-    reusable = min(prev.prompt_tokens, curr.prompt_tokens) if prev.prompt_tokens else curr.prompt_tokens
+    reusable = _shared(prev, curr)  # (the cacheable part: GPT-6.2+ Responses instructions are never cached)
     if curr.prompt_tokens > 0 and curr.cached_tokens >= reusable * 0.5:
         return Classification(MissCause.NONE, None,
                               "a new conversation in this session, its shared prefix served from the cache"

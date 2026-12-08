@@ -96,6 +96,21 @@ def test_hits_are_not_counted_as_misses_in_the_unexplained_share():
         assert (share["requests"], share["of_misses"]) == (1, 2), model
 
 
+def test_a_full_read_of_the_input_is_a_hit_however_large_the_instructions():
+    """The instructions are never cached on these models, so whether the prefix was read is judged against
+    the cacheable part only. Instructions of about 14,399 of 18,020 prompt tokens (56,100 of 70,206 bytes),
+    the input's 3,584 tokens read: a hit and a warm read for the lifetime the ledger learns, not a
+    routing miss because 3,584 is under half of 18,000."""
+    big = "You are helpful. " * 3300  # 56,100 bytes
+    _, (_, row) = conversation("gpt-6.2-sol", instructions=big,
+                               usages=(responses_usage(18000, 0), responses_usage(18020, 3584)))
+    assert (row.cause, row.avoidable_tokens, row.lifetime_evidence) == ("none", 0, 1)
+    assert row.instructions_uncached_tokens == 14399  # 18,020 x 56,100 / 70,206
+    _, (_, old) = conversation("gpt-6.1-sol", instructions=big,
+                               usages=(responses_usage(18000, 0), responses_usage(18020, 3584)))
+    assert old.cause == "routing_miss"  # where the instructions are cached, that read is a miss
+
+
 def test_a_turn_continuing_a_stored_response_is_estimated_over_its_whole_conversation():
     """With previous_response_id the input holds only the new item, but the prompt is the whole
     conversation: the share is taken over the stitched blocks, 5,220 x 6,800 / (6,800 + 14,031 + 35)."""
