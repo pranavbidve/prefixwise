@@ -82,7 +82,9 @@ ledger, so `prefixwise report` did not exist across pods.
   the disk commit is not under it. One writer thread per ledger commits the queue in order (so in
   classification order), up to 1,000 rows a transaction, then hands each committed row to the
   sinks. A read in the same process commits the rows queued before it first (read-your-writes; rows
-  queued after it are not waited for); `Ledger.flush`, `Ledger.close_sinks` (the proxy's `close`),
+  queued after it are not waited for), and leaves the sinks to the writer thread, so a slow sink
+  never holds up a read; `Ledger.flush` (with `sinks=True`, until the sinks have had every committed
+  row), `Ledger.close_sinks` (the proxy's `close`),
   `Ledger.close` and the interpreter's exit drain the queue; `ingest_many` (the wire and the log)
   answers only once its batch is committed, so an acknowledged record has its row. Past 10,000
   queued rows (`WRITE_QUEUE`) `ingest` commits the queue itself before it returns (backpressure),

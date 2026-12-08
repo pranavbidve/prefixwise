@@ -93,6 +93,8 @@ def test_a_failing_sink_never_fails_the_ledger(capsys):
     for i in range(3):
         led.record(entry(f"r{i}"))  # must not raise
     assert led.summary()["requests"] == 3
+    # The writer thread hands rows to the sinks after the read has returned: wait for it to finish.
+    assert led.flush(sinks=True)
     assert capsys.readouterr().err.count("prefixwise:") == 1  # said once
 
 
