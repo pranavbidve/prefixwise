@@ -2,13 +2,15 @@
 
 ## Unreleased
 
-Fixes from an audit: ledger writes off the request path, a byte budget for the collector's snapshots and the LiteLLM callback's kept bodies, a warning for two writers on one ledger and for price rows that have ended, and OpenAI's 12-hour cache writes priced in the unread-write surcharge.
+Fixes from an audit: ledger writes off the request path, a byte budget for the collector's snapshots and the LiteLLM callback's kept bodies, a warning for two writers on one ledger and for price rows that have ended, and OpenAI's 12-hour cache writes priced in the unread-write surcharge. Gemini 3.8 Flash and 3.6 Flash are priced from 2027, and Vertex AI's 3.7 Flash and 3.5 Flash are priced.
 
 **Before you upgrade** (from 0.13.2):
 - **`POST /api/v1/ingest` and the record log:** a batch is answered only once its rows are committed, so it can take longer, and it answers 500 when the ledger refused a row for the file (full, locked); the edge sends the batch again, which writes the row as first judged. A row refused for its own value is counted (`ingest.unwritten` in `/health`) and not retried.
 - **A lock file beside the ledger:** a proxy, collector or `prefixwise import` writing a ledger holds `<ledger>.lock` (0600) and warns, without refusing, when another live writer holds it. Add `*.db.lock` to your ignore files if you keep ledgers in a repository.
 - **New settings:** `PREFIXWISE_SNAPSHOT_BYTES` (default 256 MB) bounds the collector's remembered turns by size; `PREFIXWISE_LITELLM_BODY_BYTES` (default 256 MB) bounds the request bodies the LiteLLM callback keeps.
 - **Costs that change:** the unread-write surcharge of an OpenAI 12-hour cache write is priced at the 12-hour rate, 1.5x input (it was priced as a 30-minute write, 0.25x). Rows already in a ledger keep the cost they were stored with.
+- **Costs that change:** Gemini 3.8 Flash and 3.6 Flash requests from 1 January 2027, and located Vertex AI requests to Gemini 3.7 Flash and 3.5 Flash, were unpriced (cost `-`) and are now priced.
+- **Price dates are UTC:** a row's `valid_until` (and its `next` rates) switch at midnight UTC, the boundary `report` already used; they followed the host's local date.
 
 **New:**
 
@@ -17,6 +19,9 @@ Fixes from an audit: ledger writes off the request path, a byte budget for the c
 - **Price rows that have ended are said so.** A row past its `valid_until` (its requests are not priced), or ending within 14 days, is warned of on stderr once per process; `/health` lists the ended rows used (`expired_prices`), and `report` and `report --share` say "Price ended" for a model a request in the window used after its row ended.
 - **Memory bounded by size.** The collector's remembered turns share a byte budget (`PREFIXWISE_SNAPSHOT_BYTES`); a turn whose session's latest turn was forgotten for it is `unknown`, not a false `first_write`, and is left out of the unexplained share. The LiteLLM callback's kept bodies have a byte cap (`PREFIXWISE_LITELLM_BODY_BYTES`).
 - **A soak test** of long sessions and concurrent agents through `prefixwise collect` (`tests/test_soak.py`, opt-in: `pytest -m soak` or `PREFIXWISE_TEST_SOAK=1`).
+- **Memory bounded by size.** The LiteLLM callback's kept bodies have a byte cap (`PREFIXWISE_LITELLM_BODY_BYTES`).
+- **Gemini 3.8 Flash and 3.6 Flash are priced from 1 January 2027** at the rates Google lists from that day ($1.50 input, $0.15 cache read, $7.50 output per 1M; Gemini API and Vertex AI pages, read 2026-12-07), where they would have been unpriced: a price row can now carry the rates that follow its `valid_until` (`next`, starting the next day), such a row's end is not warned of, and `prefixwise prices` shows them.
+- **Vertex AI's Gemini 3.7 Flash and 3.5 Flash are priced** (`publishers/google/models/gemini-3.7-flash`: $0.75 / $0.075 / $3.75 through 31 December 2026, then $1.50 / $0.15 / $7.50; `publishers/google/models/gemini-3.5-flash`: $1.50 / $0.15 / $9.00; Non-global 1.1x; Vertex AI page, read 2026-12-07); on the Gemini API, which routes them to another model, they stay unpriced.
 
 ## 0.13.2: 2026-12-05
 
