@@ -1819,7 +1819,7 @@ class PrefixwiseProxy:
         if misnamed and self._azure_warned.first(("named like", deployment)):
             print(azure_misnamed_warning(deployment, misnamed, rec.azure_model,
                                          priced=self.collector.prices.rates_for(priced) is not None,
-                                         named_priced=self.collector.prices.rates_for(misnamed) is not None),
+                                         named_priced=self.collector.prices.has_rate(misnamed)),
                   file=sys.stderr)
 
     def azure_pricing(self, deployment, provider: str, sent_model=None) -> dict:
@@ -2835,6 +2835,8 @@ def make_handler(proxy: PrefixwiseProxy):
             path, _ = route(self.path)
             if path == "/health":
                 health = {"ok": True, "mock": proxy.mock, "role": _role(proxy)}
+                # price rows this process found past their valid_until when pricing (also warned of on stderr)
+                health["expired_prices"] = proxy.prices.ended_rows()
                 if getattr(proxy.collector, "remote", False):  # counts only: no hostnames on an open endpoint
                     health["collector"] = {k: v for k, v in proxy.collector.stats().items()
                                            if k not in ("url", "last_error")}

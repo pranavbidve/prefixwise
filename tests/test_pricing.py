@@ -504,3 +504,68 @@ def test_an_azure_claude_answer_named_the_openrouter_way_keeps_its_zone_premium(
                        prices=T, provider="anthropic")
     assert T.rates_for(priced) == T.rates_for("azure/us/claude-haiku-5-5")
     assert T.rates_for(priced)["input"] == pytest.approx(T.models["claude-haiku-5-5"]["input"] * 1.1)
+
+
+def _table_with(tmp_path, rows: dict, today=None) -> PriceTable:
+    """The built-in table plus `rows` (a price file), its date pinned to `today`."""
+    path = tmp_path / "p.json"
+    path.write_text(json.dumps({"models": rows}))
+    table = PriceTable.load(str(path))
+    table.today = today
+    return table
+
+
+def _row(until: str) -> dict:
+    return {"input": 1.0, "cache_read": 0.1, "output": 2.0, "valid_until": until}
+
+
+def test_an_ended_rate_is_warned_of_once_per_model_per_process(tmp_path, capsys):
+    """A row past its valid_until still leaves the cost a dash, and says why, once per model per process:
+    the model, the end date and the fix."""
+    from datetime import date
+
+    usage = {"prompt_tokens": 1000, "completion_tokens": 10}
+    table = _table_with(tmp_path, {"expiry-test-ended": _row("2026-11-30")}, today=date(2026, 12, 1))
+    for _ in range(3):
+        assert table.request_cost("expiry-test-ended", "openai", usage) is None
+    assert table.expired == {"expiry-test-ended": "2026-11-30"}
+    err = capsys.readouterr().err
+    assert err.count("expiry-test-ended") == 1
+    assert "2026-11-30" in err and "update prefixwise or pass --prices" in err
+    # another table in the same process: recorded there too, not warned of again
+    again = _table_with(tmp_path, {"expiry-test-ended": _row("2026-11-30")}, today=date(2026, 12, 1))
+    assert again.rates_for("expiry-test-ended") is None and again.expired == {"expiry-test-ended": "2026-11-30"}
+    assert capsys.readouterr().err == ""
+    # nothing is said of an end more than 14 days away
+    far = _table_with(tmp_path, {"expiry-test-far": _row("2026-12-31")}, today=date(2026, 12, 16))
+    assert far.rates_for("expiry-test-far") is not None
+    assert far.expired == {} and far.expiring == {} and capsys.readouterr().err == ""
+
+
+def test_a_rate_ending_within_14_days_is_still_priced_and_warned_of_early(tmp_path, capsys):
+    from datetime import date
+
+    usage = {"prompt_tokens": 1000, "completion_tokens": 10}
+    rows = {"expiry-test-soon": _row("2026-12-31")}
+    for today in (date(2026, 12, 17), date(2026, 12, 31)):  # 14 days before its end, and its last day
+        table = _table_with(tmp_path, rows, today=today)
+        # 1000 x 1.0 + 10 x 2.0 per 1M
+        assert table.request_cost("expiry-test-soon", "openai", usage) == pytest.approx(1020e-6)
+        assert table.expiring == {"expiry-test-soon": "2026-12-31"} and table.expired == {}
+    err = capsys.readouterr().err
+    assert err.count("expiry-test-soon") == 1  # once per process
+    assert "2026-12-31" in err and "update prefixwise or pass --prices" in err
+    # once it has ended, that is a warning of its own
+    ended = _table_with(tmp_path, rows, today=date(2027, 1, 1))
+    assert ended.rates_for("expiry-test-soon") is None and ended.expired == {"expiry-test-soon": "2026-12-31"}
+    assert capsys.readouterr().err.count("expiry-test-soon") == 1
+
+
+def test_looking_up_a_row_on_another_date_records_nothing(tmp_path, capsys):
+    """row_of and an explicit date ask about the table, not about a request priced now."""
+    from datetime import date
+
+    table = _table_with(tmp_path, {"expiry-test-lookup": _row("2026-11-30")}, today=date(2026, 12, 1))
+    assert table.row_of("expiry-test-lookup")[0] == "expiry-test-lookup"
+    assert table.rates_for("expiry-test-lookup", today=date(2027, 1, 1)) is None
+    assert table.expired == {} and capsys.readouterr().err == ""

@@ -37,6 +37,8 @@ from __future__ import annotations
 import json
 import os
 import re
+import sys
+import threading
 from datetime import date
 from dataclasses import dataclass, field
 from importlib import resources
@@ -44,6 +46,7 @@ from importlib import resources
 from .gemini import caches_implicitly
 
 RATE_FIELDS = ("input", "output", "cache_read", "cache_write", "cache_write_5m", "cache_write_1h", "cache_write_12h")
+EXPIRY_NOTICE_DAYS = 14  # a row that ends within this many days is warned of early, still priced
 
 
 @dataclass
@@ -307,6 +310,15 @@ class PriceTable:
     sources: list[str] = field(default_factory=list)  # files the table was built from
     # `as_of` is the table's revision date (the newest read of any provider's page), stamped on
     # priced ledger rows as price_as_of; each row of the table names its own source and read date.
+    today: date | None = None  # the date rates are looked up on (None: the real date), for tests
+    # Rows with a valid_until that pricing resolved ({table id: valid_until}): past it (`expired`: the
+    # cost is unknown) or within EXPIRY_NOTICE_DAYS of it (`expiring`: still priced). Each is warned of
+    # on stderr once per process (`expiry_warning`); /health and the report list the expired ones.
+    expired: dict = field(default_factory=dict)
+    expiring: dict = field(default_factory=dict)
+    # Request threads add to the two as they price while /health reads them: changed under this lock,
+    # and read through `ended_rows()`, a copy taken under it.
+    _ends_lock: threading.Lock = field(default_factory=threading.Lock, repr=False, compare=False)
 
     @classmethod
     def load(cls, extra_path: str | None = None) -> "PriceTable":
@@ -343,7 +355,9 @@ class PriceTable:
         at or below it, else the nearest above, and `approximate` is True so the report can say so:
         a dash where the cost should be helps no one, and families keep their price across point
         releases far more often than not (family=False: no such approximation). Rates past their
-        valid_until date (promotional prices) are unknown: (None, None, False)."""
+        valid_until date (promotional prices) are unknown: (None, None, False). Looked up on the
+        table's date (`today` not given), such a row, or one that ends within EXPIRY_NOTICE_DAYS, is
+        recorded in `expired` or `expiring` and warned of."""
         if not model:
             return None, None, False
         key = model if model in self.models else None
@@ -373,9 +387,40 @@ class PriceTable:
             return None, None, False
         rates = self.models[key]
         until = rates.get("valid_until")
-        if until and (today or date.today()) > date.fromisoformat(until):
-            return None, None, False
+        if until:
+            on, end = today or self.today or date.today(), date.fromisoformat(until)
+            if today is None:
+                self._note_end(key, until, (end - on).days)
+            if on > end:
+                return None, None, False
         return key, rates, approx
+
+    def ended(self, model: str) -> str | None:
+        """The valid_until of the row `model` resolves to when that date has passed on the table's date
+        (its rate has ended: `resolve` gives none), else None. Records nothing."""
+        rates = self.resolve(model, date.min)[1]
+        until = rates.get("valid_until") if rates else None
+        return until if until and (self.today or date.today()) > date.fromisoformat(until) else None
+
+    def _note_end(self, key: str, until: str, days_left: int) -> None:
+        """Record row `key`, valid until `until`, as expired or expiring, and warn of it once per process."""
+        if days_left > EXPIRY_NOTICE_DAYS:
+            return
+        with self._ends_lock:
+            (self.expired if days_left < 0 else self.expiring)[key] = until
+        if _EXPIRY_WARNED.first((key, days_left < 0)):
+            print(expiry_warning(key, until, days_left < 0, self.as_of), file=sys.stderr, flush=True)
+
+    def has_rate(self, model: str) -> bool:
+        """Whether `model` has a rate today (`rates_for`), recording and warning of nothing: for a model
+        looked up only to word advice (the Azure misnaming check), which priced no request."""
+        return self.rates_for(model, self.today or date.today()) is not None
+
+    def ended_rows(self) -> dict:
+        """{table id: valid_until} of the rows found past their date when pricing (`expired`), sorted:
+        a copy, taken under the lock the request threads that add to it hold."""
+        with self._ends_lock:
+            return dict(sorted(self.expired.items()))
 
     def row_of(self, model: str) -> tuple[str | None, dict | None]:
         """(table id, row) a model id names: the row itself, a dated id of it (gpt-6-sol-2026-11-01,
@@ -577,10 +622,11 @@ class PriceTable:
         return max(0.0, paid - read) / 1e6
 
     def write_surcharge(self, model: str, prompt_tokens: int, write_5m: int = 0, write_1h: int = 0,
-                        cache_write: int = 0) -> float | None:
+                        cache_write: int = 0, write_12h: int = 0) -> float | None:
         """USD paid to write these tokens into the cache above sending them uncached: Anthropic
-        0.25x input for 5 minutes, 1x for 1 hour; a provider billing writes at the input rate pays
-        none. None when a needed rate is unknown."""
+        0.25x input for 5 minutes, 1x for 1 hour; OpenAI 0.25x for 30 minutes (`cache_write`), 1.5x
+        for 12 hours (`write_12h`, at the row's 12-hour rate); a provider billing writes at the input
+        rate pays none. None when a needed rate is unknown."""
         rates = self.rates_for(model)
         if rates is None:
             return None
@@ -590,7 +636,8 @@ class PriceTable:
             return None
         total = 0.0
         for n, rate in ((write_5m, r.get("cache_write_5m", r.get("cache_write"))),
-                        (write_1h, r.get("cache_write_1h")), (cache_write, _single_write_rate(r))):
+                        (write_1h, r.get("cache_write_1h")), (cache_write, _single_write_rate(r)),
+                        (write_12h, _rate_12h(r))):
             if not n:
                 continue
             if rate == "input":
@@ -768,6 +815,21 @@ class WarnOnce:
 
     def __len__(self) -> int:
         return len(self._seen)
+
+
+# Table rows warned of as expired or expiring: once per process, whichever table priced them.
+_EXPIRY_WARNED = WarnOnce()
+
+
+def expiry_warning(key: str, until: str, ended: bool, as_of: str | None) -> str:
+    """The stderr line for a row whose rate has ended (`ended`: its requests are not priced) or ends soon.
+    Prefixwise never fetches prices: the fix is a newer release or the user's own rates."""
+    table = f"price table of {as_of}" if as_of else "price table"
+    if ended:
+        what = f"the {key} rate ended on {until}, so its requests are not priced (cost -)"
+    else:
+        what = f"the {key} rate ends on {until}; from the next day its requests will not be priced"
+    return f"prefixwise: {table}: {what}: update prefixwise or pass --prices FILE with current rates"
 
 
 def azure_passed_over_warning(deployment, declared, answered) -> str:

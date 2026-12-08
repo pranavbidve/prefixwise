@@ -118,9 +118,12 @@ _WRITE_REPLACED = frozenset({"volatile_system", "system_edit", "tool_reserialize
 
 
 def unread_write(cause: str, cached_tokens: int, prev_write_5m: int, prev_write_1h: int,
-                 prev_cache_write: int, prev_cached_tokens: int = 0) -> tuple[int, int, int]:
-    """(5-minute, 1-hour, single-rate) tokens the previous turn wrote that this turn, a miss that
-    replaced the prefix, left unread; all zero when not applicable.
+                 prev_cache_write: int, prev_cached_tokens: int = 0,
+                 prev_write_12h: int = 0) -> tuple[int, int, int, int]:
+    """(5-minute, 1-hour, single-rate, 12-hour) tokens the previous turn wrote that this turn, a miss
+    that replaced the prefix, left unread; all zero when not applicable. `prev_cache_write` is a
+    single write count, OpenAI's 12-hour writes included; `prev_write_12h` is those of them its usage
+    split out (`pricing.breakdown`), returned apart so they are priced at the 12-hour rate.
 
     The previous turn wrote after what it read: its new entry spans [prev_cached_tokens,
     prev_cached_tokens + write). This turn's read, from the front of the prompt, covers the first
@@ -130,21 +133,25 @@ def unread_write(cause: str, cached_tokens: int, prev_write_5m: int, prev_write_
     hits) leaves the whole write unread: before, any read at all zeroed this (Reddit,
     Specialist-Can2889: 535k tokens written, 334k read, in one session that trims history).
     Where the two cache lifetimes both wrote, the 1-hour part comes first in the prompt (Anthropic
-    requires 1-hour breakpoints before 5-minute ones), so a partial read consumes it first."""
+    requires 1-hour breakpoints before 5-minute ones), so a partial read consumes it first. OpenAI's
+    12-hour write is taken to come before its 30-minute one, as `PriceTable.missed_cost` takes it
+    (OpenAI does not say where each falls), so a partial read consumes it first too."""
     if cause not in _WRITE_REPLACED:
-        return 0, 0, 0
+        return 0, 0, 0, 0
     total = (prev_write_5m + prev_write_1h) or prev_cache_write
     if total <= 0:
-        return 0, 0, 0
+        return 0, 0, 0, 0
     read_from_write = max(0, cached_tokens - max(0, prev_cached_tokens))
     unread = max(0, total - read_from_write)
     if unread == 0:
-        return 0, 0, 0
+        return 0, 0, 0, 0
     if prev_write_5m or prev_write_1h:
         read_1h = min(prev_write_1h, read_from_write)
         read_5m = min(prev_write_5m, read_from_write - read_1h)
-        return prev_write_5m - read_5m, prev_write_1h - read_1h, 0
-    return 0, 0, unread
+        return prev_write_5m - read_5m, prev_write_1h - read_1h, 0, 0
+    w12h = max(0, min(prev_write_12h, total))
+    unread_12h = w12h - min(w12h, read_from_write)
+    return 0, 0, unread - unread_12h, unread_12h
 
 
 def avoidable_tokens(prompt_tokens: int, cached_tokens: int, *,
