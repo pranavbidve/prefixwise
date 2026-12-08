@@ -45,7 +45,7 @@ def test_a_lone_surrogate_in_the_text_is_hashed_not_fatal():
         status, resp, _ = post(port, "/v1/chat/completions", body)
         assert status == 200 and resp == OPENAI_OK
         assert up.requests[0]["body"]["messages"][0]["content"].endswith("\ud83d")   # forwarded as sent
-        assert rows(proxy) == [(200, None, "first_write")]
+        assert rows(proxy) == [(200, None, "none")]  # (the mock read most of it: a first request that read the cache is a hit)
     finally:
         server.shutdown(); up.server.shutdown()
 
@@ -509,7 +509,7 @@ def test_ids_no_store_can_hold_do_not_cost_the_row():
         body = json.dumps(BODY).replace('"s1"', '"s\\ud83d"').replace('"a1"', '"a\\ud83d"').encode()
         assert post(port, "/v1/chat/completions", body)[0] == 200
         got = rows(proxy, "session_id, agent_id, cause")
-        assert len(got) == 1 and got[0][2] == "first_write" and got[0][0].startswith("s") and got[0][1].startswith("a")
+        assert len(got) == 1 and got[0][2] == "none" and got[0][0].startswith("s") and got[0][1].startswith("a")
     finally:
         server.shutdown(); up.server.shutdown()
 

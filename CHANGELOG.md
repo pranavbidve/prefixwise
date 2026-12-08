@@ -1,5 +1,11 @@
 # Changelog
 
+## Unreleased
+
+**Before you upgrade** (from 0.14.0):
+- **Verdicts that change:** a session's first request that read at least half of its prompt from the cache (an entry another session, an earlier run, a fork's parent or an explicit cache wrote) is `none`, where it was `first_write` (or `fork_boundary`) and counted under "Expected misses". The importers already judged it so. Rows already in a ledger keep their verdicts. `prefixwise check` and its baseline still count only turns with a previous turn as eligible.
+- **Wording that changes:** on a provider that reports no cache writes (every API but Anthropic's, as a rule), what the previous turn left in the cache is not known, and a waste verdict counts the whole previous prompt as reusable. `prefixwise report` now says those avoidable tokens are an upper bound ("Avoidable: at most ...", and "could take the share ... up to ..."). Seen live on 2026-12-08: an OpenAI-compatible API (a free NVIDIA model through OpenRouter) read 6,336 tokens on every turn of an agent whether or not it reordered its tools, so the 2,527 tokens Prefixwise called avoidable were not lost there. The verdicts do not change: the same evidence comes from a provider that reads tools first when both tool orders are warm from other sessions, where the reorder does cost the history.
+
 ## 0.14.0: 2026-12-08
 
 Fixes and additions from an audit of 0.13.2: ledger writes off the request path, a byte budget for the collector's snapshots and the LiteLLM callback's kept bodies, a warning for two writers on one ledger and for price rows that have ended, the byte range of a change inside a large system prompt or tool, OpenAI's 12-hour cache writes priced in the unread-write surcharge, GPT-6.2's top-level `instructions` billed uncached named as a finding, and what a history compaction cost: the tokens rewritten before the edit because of breakpoint placement, and whether it paid back. Gemini 3.8 Flash and 3.6 Flash are priced from 2027, and Vertex AI's 3.7 Flash and 3.5 Flash are priced.

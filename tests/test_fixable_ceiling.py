@@ -73,7 +73,8 @@ def test_the_report_names_the_causes_before_the_ceiling(tmp_path):
                            legit=False, prompt_tokens=10_000, cached_tokens=2_000, avoidable_tokens=8_000, avoidable_cost=0.01, task_success=None))
     text = render(findings(led))
     lines = text.splitlines()
-    at = next(i for i, l in enumerate(lines) if l.startswith("Fixing these would take"))
+    # ("could take ... up to": OpenAI reports no cache writes, so the figure is an upper bound)
+    at = next(i for i, l in enumerate(lines) if l.startswith("Fixing these could take"))
     assert any(l.startswith("Avoidable:") for l in lines[:at]) and any(l.startswith("  1.") for l in lines[:at])
     assert "whose cause is not known" in lines[at]
 

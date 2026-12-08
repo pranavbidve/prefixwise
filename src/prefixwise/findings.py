@@ -110,13 +110,37 @@ def hit_rate_if_fixed(s: dict) -> float | None:
 
 def ceiling_line(s: dict) -> str | None:
     """'Fixing these would take the share served from cache from 74.6% to 87.1%; ...', said after the
-    list of avoidable causes. None when there is nothing avoidable, or too little to show."""
+    list of avoidable causes ("could take ... up to", when part of it is an upper bound:
+    `avoidable_upper_bound`). None when there is nothing avoidable, or too little to show."""
     pair = from_to(s.get("cache_hit_rate"), s.get("cache_hit_rate_if_fixed"), 1) if s.get("avoidable_tokens") else None
     if pair is None:
         return None
-    return (f"Fixing these would take the share served from cache from {pair[0]} to {pair[1]}; "
+    bounded = bool((s.get("avoidable_upper_bound") or {}).get("requests"))
+    verb, upto = ("could take", "up to ") if bounded else ("would take", "")
+    return (f"Fixing these {verb} the share served from cache from {pair[0]} to {upto}{pair[1]}; "
             "the rest is new content each turn, misses with a legitimate cause and misses whose cause "
             "is not known.")
+
+
+def avoidable_upper_bound(ledger, since: float | None = None, until: float | None = None) -> dict:
+    """The avoidable tokens that are an upper bound: on a provider that reports no cache writes (every API
+    but Anthropic's, as a rule), what the previous turn left in the cache is not known, so a waste verdict
+    counts the whole previous prompt as reusable (ledger.avoidable_for_turn). A provider that keeps less (seen
+    live on 2026-12-08: an OpenAI-compatible API that read 6,336 tokens every turn, bug or no bug) would have
+    resent part of it anyway. Whether the figure was capped depends on the previous turn, as the collector
+    decides it (ledger.held_for_turn: Anthropic, or a previous turn that reported a write): here, the previous
+    row of the same session on the same model. {"requests", "tokens"}: the waste rows whose previous turn left
+    no known amount, and their tokens."""
+    where, args = metrics._where(None, since, until)
+    with ledger.reader() as conn:
+        n, tokens = conn.execute(
+            "SELECT COUNT(*), COALESCE(SUM(avoidable_tokens), 0) FROM ("
+            " SELECT avoidable_tokens, provider, recorded_at,"
+            "  LAG(cache_write_tokens) OVER (PARTITION BY session_id, model ORDER BY id) AS prev_writes"
+            " FROM entries)"
+            f"{where}{' AND' if where else ' WHERE'} avoidable_tokens > 0 AND provider != 'anthropic'"
+            " AND COALESCE(prev_writes, 0) = 0", args).fetchone()
+    return {"requests": n, "tokens": tokens}
 
 
 def share_pct(share: float, decimals: int = 0) -> str:
@@ -490,6 +514,7 @@ def findings(ledger, since: float | None = None, until: float | None = None,
                                  "missed_tokens", "missed_cost_usd",
                                  "tasks_successful", "tokens_per_successful_task")}
     summary["cache_hit_rate_if_fixed"] = hit_rate_if_fixed(summary)
+    summary["avoidable_upper_bound"] = avoidable_upper_bound(ledger, since, until)
     return {"summary": summary,
             "waste": waste, "expected": expected, "unexplained": unexplained,
             "rejected_credentials": sum(x["requests_failed"] or 0 for x in statuses if x["status"] in (401, 403)),
@@ -835,8 +860,15 @@ f"{n:,} request{'' if n == 1 else 's'} on {m} (recorded before the table of {sin
             waste_usd = ""
             if s["requests_priced"]:
                 waste_usd = f" ({_usd(s['avoidable_cost_usd'])}{', priced requests only' if partial else ''})"
-            lines.append(f"Avoidable: {_n(s['avoidable_tokens'])} tokens{waste_usd}, "
+            bound = s.get("avoidable_upper_bound") or {}
+            whole = bound.get("tokens") and bound["tokens"] >= (s["avoidable_tokens"] or 0)
+            lines.append(f"Avoidable: {'at most ' if whole else ''}{_n(s['avoidable_tokens'])} tokens{waste_usd}, "
                          f"{(s['avoidable_share'] or 0):.1%} of prompt tokens. Fix these, biggest first:")
+            if bound.get("requests"):
+                part = "All" if whole else f"{_n(bound['tokens'])} tokens"
+                lines.append(f"  ({part} of this, on providers that report no cache writes, is an upper bound: it "
+                             "assumes the provider would have kept the whole previous prompt, and one that keeps less "
+                             "would have resent part of it anyway.)")
             for i, w in enumerate(f["waste"], 1):
                 cost = f", {_usd(w['avoidable_cost_usd'])}" if w["avoidable_cost_usd"] is not None else ""
                 lines.append(f"  {i}. {w['what'].capitalize()} ({_req(w['requests'])}, "
@@ -1036,8 +1068,11 @@ def render_share(f: dict, since_label: str | None = None) -> str:
     if f["waste"]:
         w = f["waste"][0]
         cost = f" ({_usd(s['avoidable_cost_usd'])})" if s["requests_priced"] else ""
-        lines.append(f"avoidable: {_n(s['avoidable_tokens'])} tokens{cost}, {(s['avoidable_share'] or 0):.0%} of the prompt"
-                     + (", {} to {} from cache if fixed".format(*pair)
+        bound = s.get("avoidable_upper_bound") or {}  # (an upper bound in part, or whole: ceiling_line)
+        at_most = "at most " if bound.get("tokens") and bound["tokens"] >= (s["avoidable_tokens"] or 0) else ""
+        upto = "up to " if bound.get("requests") else ""
+        lines.append(f"avoidable: {at_most}{_n(s['avoidable_tokens'])} tokens{cost}, {(s['avoidable_share'] or 0):.0%} of the prompt"
+                     + (", {} to {}{} from cache if fixed".format(pair[0], upto, pair[1])
                         if (pair := from_to(s.get("cache_hit_rate"), s.get("cache_hit_rate_if_fixed"))) else ""))
         lines.append(f"top cause: {w['what']} ({_req(w['requests'])})")
         if w.get("fix"):

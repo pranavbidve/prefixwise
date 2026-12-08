@@ -248,7 +248,8 @@ named. The specification
 is [ALGORITHM.md](ALGORITHM.md); this is its outline. The
 first rule that fires wins; later ones are kept as secondary causes. In order:
 
-1. **No previous turn:** `first_write` (or `fork_boundary` for a forked session's first turn).
+1. **No previous turn:** `none` if the cache served at least half of it (an entry written before it), else
+   `first_write` (or `fork_boundary` for a forked session's first turn).
    **Another model:** `model_switch`. **A new conversation in the session** (its opening message
    matches none of the remembered conversations and its system prompt differs beyond dates and
    ids: a subagent of another type): `first_write`, or `none` if the cache served most of it. **The previous turn was too short to cache at all:** `below_min_prefix`, whatever

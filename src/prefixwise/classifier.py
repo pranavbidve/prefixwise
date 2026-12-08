@@ -494,6 +494,10 @@ def own_read(curr: RequestSnapshot, why: str, native_reason: str | None = None,
                           f"came from the cache{also}", native_reason=native_reason, score=False, own_read=True)
 
 
+# A request that read at least this share of what it could read is a hit (importers.HIT_SHARE, the same rule).
+HIT_SHARE = 0.5
+
+
 def _cacheable(snap: RequestSnapshot) -> int:
     """The part of a request's prompt the provider can cache: all of it, less what it never caches
     (`uncacheable_tokens`: GPT-6.2+ Responses instructions, placed after the input)."""
@@ -743,6 +747,14 @@ def classify(prev: RequestSnapshot | None, curr: RequestSnapshot,
     in words): the rules that need no comparison apply, then a change in the tools or the system
     prompt is named like any other, and with none it is judged by its own read."""
     if prev is None:
+        if curr.usage_known and curr.prompt_tokens > 0 and curr.cached_tokens >= _cacheable(curr) * HIT_SHARE:
+            # Nothing of its own to compare with, yet the cache held most of it: an entry written before it
+            # (another session, an earlier run, a fork's parent, another client, an explicit cache). A hit,
+            # as the importers judge it; the `check` gate does not count it as a turn with a previous turn.
+            return Classification(MissCause.NONE, None,
+                                  f"first request in this session, yet it read {curr.cached_tokens:,} of its "
+                                  f"{curr.prompt_tokens:,} prompt tokens from an entry written before it",
+                                  native_reason=native_reason)
         if curr.fork_parent_session_id:
             return Classification(MissCause.FORK_BOUNDARY, True,
                                   f"first turn of a session forked from {curr.fork_parent_session_id}",
@@ -753,7 +765,7 @@ def classify(prev: RequestSnapshot | None, curr: RequestSnapshot,
         return Classification(MissCause.MODEL_SWITCH, True,
                               f"model {prev.model} -> {curr.model}", native_reason=native_reason)
     if curr.new_thread:
-        if curr.usage_known and curr.prompt_tokens > 0 and curr.cached_tokens >= _cacheable(curr) * 0.5:
+        if curr.usage_known and curr.prompt_tokens > 0 and curr.cached_tokens >= _cacheable(curr) * HIT_SHARE:
             return Classification(MissCause.NONE, None,
                                   "a new conversation in this session, its shared prefix served from the cache",
                                   native_reason=native_reason)
