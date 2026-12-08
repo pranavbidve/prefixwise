@@ -111,10 +111,11 @@ flowchart LR
   trace is; with a remote collector they carry no verdict.
 - **The turn record** (`records.py`) is the boundary: block hashes, positions, counts, digests of the
   prompt-affecting parameters, the provider's usage, the engine join's verdict, and a large system or
-  tool block's segment digests (keyed with a salt that never leaves the edge's process). Never text.
+  tool block's segment digests (keyed with a salt that never leaves the edge's process), and what the
+  conversation waited on (a label, or a tool's name). Never text.
   It is versioned, and a collector refuses a version it does not read; a field added later rides
-  inside one an older collector already reads (`UNSPACED_TAG`, `SEGMENTS_TAG` in a block's volatile
-  kinds), so an edge can be upgraded before its collector.
+  inside one an older collector already reads (`UNSPACED_TAG`, `SEGMENTS_TAG`, `INSTRUCTIONS_TAG`,
+  `WAITED_TAG` in a block's volatile kinds), so an edge can be upgraded before its collector.
 - **The collector** (`collector.py`) owns the conversation state (lanes per session and model,
   Responses snapshots, per-session facts), compares each record with its conversation's previous
   turn, names the cause, scores it against the provider's reason, prices it and writes the ledger;
@@ -358,7 +359,8 @@ design and limits: [ENGINES.md](ENGINES.md).
   removes them if an upstream refuses them; rewrites happen only with an explicit opt-in fix.
   It sends no session-affinity header. (The opt-in `cache_key` fix sends OpenAI a `prompt_cache_key`, which
   OpenAI also routes by.)
-- **No prompt text.** Hashes (HMAC when a key is set), counts and Prefixwise's own words. One
+- **No prompt text.** Hashes (HMAC when a key is set), counts, Prefixwise's own words and the names of
+  the tools a conversation called (`waited_on`, unkeyed; never their input or output). One
   exception, in memory on the edge only: an Anthropic message thread's conversation (system prompt,
   tools, messages, replies; not `mcp_servers` or `container`), held as compact JSON so a continue
   request can be judged as the conversation it stands for, and for two minutes the turn of a continue

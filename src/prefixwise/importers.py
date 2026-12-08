@@ -59,6 +59,7 @@ from datetime import datetime
 from pathlib import Path
 
 from .classifier import WHITESPACE_NOTE, WHITESPACE_ONLY
+from .details import answered_tool
 from .diagnostics import NO_VERDICT, map_native_reason
 from .fingerprint import canonical_bytes, schema_sets, unspaced_text
 from .ledger import Ledger, LedgerEntry, avoidable_for_turn, missed_for_turn, unread_write
@@ -122,6 +123,35 @@ class _Request:
     # The same snapshot canonically, and with the whitespace inside its strings removed (_shapes): a
     # system prompt that changed in whitespace alone is still system_edit, with the whitespace_only detail.
     system_shapes: tuple[str, str] | None = None
+    # What came last before it (LedgerEntry.waited_on): "person", "parent_agent", "agent",
+    # "background_task", "tool:<name>" or "tool"; None when the log shows nothing. A label or a tool's name, never text.
+    waited: str | None = None
+
+
+def _waited(e: dict, names: dict) -> str | None:
+    """What a user entry of the log is, as a waited_on label, or None for one that is not a reason to
+    send (a reminder or other text Claude Code adds itself, `isMeta`). Told by the log's own fields:
+    `origin.kind` marks a person ("human"), a background job's notification, a parent agent's message to a
+    subagent ("coordinator") and another agent's message ("peer"); a tool result names the call it answers
+    (the call's name from `names`). A message with no origin (older logs) that is not `isMeta` is a person's."""
+    origin = e.get("origin") if isinstance(e.get("origin"), dict) else {}
+    kind = origin.get("kind")
+    if kind == "task-notification":
+        return "background_task"
+    if kind == "coordinator":
+        return "parent_agent"
+    if kind == "peer":  # another agent's message: a subagent reporting back, another session
+        return "agent"
+    if kind == "human":
+        return "person"
+    msg = e.get("message") if isinstance(e.get("message"), dict) else {}
+    content = msg.get("content")
+    tool = answered_tool(content, names)
+    if tool:
+        return tool
+    if e.get("isMeta") or origin:
+        return None
+    return "person" if content else None
 
 
 def _shapes(value) -> tuple[str, str]:
@@ -162,6 +192,8 @@ def _requests(path: Path) -> dict[str, list[_Request]]:
     inputs: dict[str, list[tuple[float, bool]]] = {}  # (stamp, is a user entry) since the stream's previous response
     system_hash: dict[str, str] = {}
     system_shapes: dict[str, tuple[str, str]] = {}
+    names: dict[str, str] = {}  # a tool call's id -> its tool's name
+    waits: dict[str, str] = {}  # per stream: what came last since its previous response (_waited)
     with open(path, encoding="utf-8", errors="replace") as fh:
         for line in fh:
             try:
@@ -173,6 +205,9 @@ def _requests(path: Path) -> dict[str, list[_Request]]:
             kind, ts, key = e.get("type"), _ts(e.get("timestamp")), _stream_key(e)
             if kind == "assistant":
                 msg = e.get("message") if isinstance(e.get("message"), dict) else {}
+                for b in msg.get("content") if isinstance(msg.get("content"), list) else ():
+                    if isinstance(b, dict) and b.get("type") == "tool_use" and b.get("id"):
+                        names[str(b["id"])] = b.get("name")
                 usage = msg.get("usage")
                 model = str(msg.get("model") or e.get("requestedModel") or "unknown")
                 if model == "<synthetic>" or e.get("isApiErrorMessage"):  # errors and interrupts, no API call
@@ -204,7 +239,7 @@ def _requests(path: Path) -> dict[str, list[_Request]]:
                 r = _Request(ids[0], sent, ts, model, usage, e.get("promptCacheRequested"),
                              e.get("version"), e.get("perTurnEffort") or e.get("effort"), system_hash.get(key),
                              str(native) if native else None, pending.pop(key, []),
-                             system_shapes=system_shapes.get(key))
+                             system_shapes=system_shapes.get(key), waited=waits.pop(key, None))
                 for i in ids:
                     by_id[i] = r
                 streams.setdefault(key, []).append(r)
@@ -219,6 +254,10 @@ def _requests(path: Path) -> dict[str, list[_Request]]:
                     pending.setdefault(key, []).append(str(att["type"]))
                 if att.get("type") in _AT_RESPONSE:
                     continue
+            elif kind == "user":
+                label = _waited(e, names)
+                if label:
+                    waits[key] = label
             elif kind == "system" and e.get("subtype") == "compact_boundary":
                 pending.setdefault(key, []).append("compact_boundary")
             if ts is not None and kind in ("user", "attachment", "system"):
@@ -475,6 +514,8 @@ def import_claude_code(root: str | os.PathLike | None = None, ledger: Ledger | N
                     cache_write_tokens=parts.writes,
                     gap_seconds=gap, evidence=f"from the log: {why}", detail=detail, native_reason=r.native,
                     cache_ttl_seconds=own_ttl,
+                    # (a subagent's own prompt is its parent's message, not a person's)
+                    waited_on="parent_agent" if subagent and r.waited == "person" else r.waited,
                     classifier_version=CLASSIFIER_VERSION)
                 entry.avoidable_cost = prices.avoidable_cost(r.model, avoidable, prompt, "anthropic", u)
                 entry.missed_tokens = missed
