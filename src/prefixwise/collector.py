@@ -517,17 +517,21 @@ class Collector:
         found = rebuild_for_turn(prev, curr, result.cause.value, [c.value for c in result.secondary])
         if found is None:
             return ""
-        overhang = found.overhang_tokens
-        if overhang is not None and result.legit is False:
-            # Waste: the cause's avoidable tokens already count what was cached and not read; the overhang is
-            # a part of them, never more
-            overhang = min(overhang, entry.avoidable_tokens)
+        overhang, rebuild = found.overhang_tokens, found.rebuild_tokens
+        waste = result.legit is False
+        if waste:
+            # The cause's avoidable tokens already count what was cached and not read: the rebuild, and the
+            # overhang within it, are a part of them, never more
+            overhang = None if overhang is None else min(overhang, entry.avoidable_tokens)
+            rebuild = None if rebuild is None else min(rebuild, entry.avoidable_tokens)
         entry.rebuild_basis = found.basis
-        entry.rebuild_overhang_tokens, entry.rebuild_tokens = overhang, found.rebuild_tokens
+        entry.rebuild_overhang_tokens, entry.rebuild_tokens = overhang, rebuild
         entry.compaction_shrink_tokens = found.shrink_tokens
-        if found.rebuild_tokens is not None:
-            entry.rebuild_cost = self.prices.missed_cost(priced_model, found.rebuild_tokens, curr.prompt_tokens,
+        if rebuild is not None:
+            entry.rebuild_cost = self.prices.missed_cost(priced_model, rebuild, curr.prompt_tokens,
                                                          curr.provider, usage)
+            if waste and entry.rebuild_cost is not None and entry.avoidable_cost is not None:
+                entry.rebuild_cost = min(entry.rebuild_cost, entry.avoidable_cost)  # (and so is its cost)
             entry.compaction_saving_cost = self.prices.read_cost(priced_model, found.shrink_tokens,
                                                                  curr.prompt_tokens)
         if found.free or not overhang:  # (free: nothing was rewritten for where a breakpoint sat)

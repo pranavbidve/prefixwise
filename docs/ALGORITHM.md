@@ -601,8 +601,8 @@ The tier is in the evidence text; it is not a separate field.
     the saving per later turn, `compaction_saving_cost`: `s` at the read rate.
   - **Overlap with the avoidable tokens.** On a wasteful cause (`history_edit`, `tool_result_mutation`)
     the avoidable tokens already count what the previous turn held and this one did not read, so `B` is
-    within them: the overhang is capped at them and shown as a part of them, and neither it nor the
-    premium is ever added to a total. On `compaction_rewrite` (legitimate, no avoidable tokens) they
+    within them: the overhang and the rebuild are capped at them, the premium at the avoidable cost,
+    and they are shown as a part of them, never added to a total. On `compaction_rewrite` (legitimate, no avoidable tokens) they
     stand alone.
   - An edit after the cache had expired (`ttl_expired` with the edit secondary) is free: no overhang
     and no premium (`B = 0`); the shrink and its saving stand.

@@ -290,12 +290,12 @@ def instructions_uncached(ledger, since: float | None = None, until: float | Non
 _SESSION_ROWS = ("id", "session_id", "provider", "model", "request_id", "cause", "legit", "cached_tokens",
                  "recorded_at", "cache_ttl_seconds", "rebuild_basis", "rebuild_overhang_tokens", "rebuild_tokens",
                  "rebuild_cost", "compaction_shrink_tokens", "compaction_saving_cost", "cache_markers_from")
-# What each figure of a history edit stands on (prefixwise.compaction): where the changed block starts and the
-# shrink are estimated from block sizes, so everything derived from them is an estimate too; the read and the
-# later turns are counted.
-_EDIT_LABELS = {"cached_tokens": "measured", "overhang_tokens": "estimate", "rebuild_tokens": "estimate",
-                "shrink_tokens": "estimate", "premium_usd": "estimate", "saving_per_turn_usd": "estimate",
-                "break_even_turns": "estimate", "later_turns": "measured"}
+# What each figure of a history edit's output stands on (prefixwise.compaction): where the changed block starts
+# and the shrink are estimated from block sizes, so everything derived from them is an estimate too; the later
+# turns that read from the cache are counted.
+_EDIT_LABELS = {"overhang_tokens": "estimate", "rebuild_tokens": "estimate", "premium_usd": "estimate",
+                "shrink_tokens": "estimate", "saving_per_turn_usd": "estimate", "break_even_turns": "estimate",
+                "later_turns": "measured", "saved_usd": "estimate", "paid_back_after": "estimate"}
 
 
 def history_edits(ledger, since: float | None = None, until: float | None = None,

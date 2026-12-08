@@ -138,10 +138,13 @@ class LedgerEntry:
     # now is), and its premium, what writing them cost above reading them (USD; 0 when the cache had expired
     # before the edit: everything was written again anyway). The shrink: how many fewer tokens every later
     # turn reads (an estimate from block sizes; 0 or less when the edit did not shorten the prompt), and what
-    # that saves per later turn at the read rate (USD). `rebuild_basis` says how they were found: "measured"
-    # (the provider's read and write counts; where the changed block starts is estimated from block sizes)
-    # or "estimate" (no write count). The report weighs them over the later turns (findings.compactions).
-    # None on every other row, and on older rows.
+    # that saves per later turn at the read rate (USD). All are estimates (where the changed block starts, and
+    # the shrink, come from block sizes); `rebuild_basis` says what the rest stands on: "measured" (the
+    # provider's read and write counts), "estimate" (no write count: what the previous turn held is taken as
+    # its whole prompt) or "unknown" (no read count: the other columns are None). On a wasteful edit the
+    # overhang, the rebuild and its cost are capped at the row's avoidable tokens and cost, of which they are a
+    # part. The report weighs them over the later turns (findings.history_edits). None on every other row, and
+    # on older rows.
     rebuild_overhang_tokens: int | None = None
     rebuild_tokens: int | None = None
     rebuild_cost: float | None = None

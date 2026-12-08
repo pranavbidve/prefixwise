@@ -299,14 +299,15 @@ def test_the_next_edit_settles_the_account_and_only_reads_of_the_cache_on_the_sa
 class OpenAICache:
     """A scripted upstream that caches as OpenAI documents it: automatically, the longest prefix seen before,
     in whole blocks of 128 tokens (1,024 at least); no cache-write count. Tokens are a quarter of each
-    message's JSON bytes."""
+    message's JSON bytes, or half for a tool's output when `dense` (code that tokenizes densely)."""
 
-    def __init__(self):
+    def __init__(self, dense: bool = False):
         self.seen: list[list[str]] = []
+        self.dense = dense
 
     def __call__(self, provider, body, request_id, session_id, client_headers, api="chat", route=None):
         msgs = [json.dumps(m) for m in body["messages"]]
-        tokens = [len(m) // 4 for m in msgs]
+        tokens = [len(m) // (2 if self.dense and m.startswith('{"role": "tool"') else 4) for m in msgs]
         same = max((next((i for i, (a, b) in enumerate(zip(old, msgs)) if a != b), min(len(old), len(msgs)))
                     for old in self.seen), default=0)
         prefix = sum(tokens[:same])
@@ -343,7 +344,10 @@ def test_where_no_breakpoints_are_visible_the_overhang_is_unknown_and_the_rest_a
     assert "rebuild overhang" not in edit.evidence
     (c,) = findings(proxy.ledger)["history_edits"]
     assert (c["basis"], c["overhang_tokens"], c["fix"]) == ("estimate", None, None)
-    assert c["labels"]["shrink_tokens"] == "estimate" and c["labels"]["cached_tokens"] == "measured"
+    labelled = {"overhang_tokens", "rebuild_tokens", "premium_usd", "shrink_tokens", "saving_per_turn_usd",
+                "break_even_turns", "later_turns", "saved_usd", "paid_back_after"}
+    assert set(c["labels"]) == labelled and labelled <= set(c)  # every figure, and only the figures output
+    assert c["labels"]["shrink_tokens"] == "estimate" and c["labels"]["later_turns"] == "measured"
     text = render(findings(proxy.ledger))
     assert "overhang unknown" in text and "cache_control breakpoint" not in text
 
@@ -459,3 +463,18 @@ def test_when_litellm_placed_the_markers_the_fix_names_its_injection_points():
     (c,) = findings(led, until=100)["history_edits"]
     assert c["markers_from"] == "litellm" and "cache_control_injection_points" in c["fix"]
     assert "cache_control_injection_points" in render(findings(led, until=100))
+
+
+def test_on_a_wasteful_edit_the_rebuild_and_its_cost_never_exceed_the_avoidable_ones():
+    """Tool output that tokenizes twice as densely as the rest: the shrink, estimated at the request's average
+    tokens per byte, comes out short, so the estimated rebuild would exceed what the cause's avoidable tokens
+    count (what the previous turn held that this one did not read, from usage). The rebuild is a part of
+    those tokens: it is capped at them, and its cost at theirs."""
+    proxy = PrefixwiseProxy(upstream_url="http://unused.invalid", api_key="k")
+    proxy._forward = OpenAICache(dense=True)
+    for n in (15, 16):
+        proxy.handle("openai", openai_body(n), S)
+    edit = proxy.handle("openai", openai_body(17, compacted=MANY), S)[1]
+    assert edit.cause == "tool_result_mutation" and edit.rebuild_basis == "estimate"
+    assert 0 < edit.rebuild_tokens == edit.avoidable_tokens  # capped
+    assert edit.rebuild_cost <= edit.avoidable_cost
