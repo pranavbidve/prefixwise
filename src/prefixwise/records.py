@@ -8,15 +8,17 @@ process (`prefixwise serve`, `prefixwise.wrap`) the edge calls the collector dir
 machines the same record travels over the wire (`prefixwise.transport`).
 
 A record never holds prompt text: blocks are hashes (`prefixwise.fingerprint`), the facts are
-hashes, positions and counts (`prefixwise.details`), the usage is the provider's token counts.
+hashes, positions and counts (`prefixwise.details`) and what the conversation waited on (a label, or a
+tool's name: WAITED_TAG), the usage is the provider's token counts.
 Request parameters that affect the prompt are carried as digests of their values (`param_fingerprint`),
 and so is `prompt_cache_key`: only equality is ever asked of them. `TurnRecord.to_dict()` /
 `from_dict()` are its wire form; `RECORD_VERSION` changes when a field's meaning does, and a
 collector refuses a version it does not know rather than guess. A collector also refuses a field it
 does not know, so a new field is left out when it holds its default (an older collector then still
 reads the record), and a block's unspaced hash, which every block carries, travels inside a field an
-older collector already reads (UNSPACED_TAG), as do a large block's segment digests (SEGMENTS_TAG) and
-the marker on a Responses request's top-level instructions (INSTRUCTIONS_TAG).
+older collector already reads (UNSPACED_TAG), as do a large block's segment digests (SEGMENTS_TAG),
+the marker on a Responses request's top-level instructions (INSTRUCTIONS_TAG) and what the conversation
+waited on (WAITED_TAG).
 """
 
 from __future__ import annotations
@@ -26,7 +28,7 @@ import hmac
 import json
 from dataclasses import asdict, dataclass, field, fields
 
-from .details import Facts
+from .details import Facts, valid_waited_on
 from .fingerprint import BlockFingerprint, segments_well_formed
 
 RECORD_VERSION = 1
@@ -51,6 +53,11 @@ SEGMENTS_TAG = "segments:"
 # Such a collector accepts the record and ignores the entry (it records no instructions_uncached finding);
 # a later one takes it back out. A marker, never text.
 INSTRUCTIONS_TAG = "instructions:top-level"
+# What the conversation waited on (Facts.waited_on, after 0.14.0) travels the same way: WAITED_TAG + the label
+# in the `volatile` list of the record's last block, never as a facts key, which a collector up to 0.14.0
+# refuses. Such a collector accepts the record and ignores the entry; a later one takes it back out. A label
+# from a fixed set or a tool's name (details.valid_waited_on), never text.
+WAITED_TAG = "waited:"
 
 # Prompt-affecting request parameters the classifier compares (RequestSnapshot.params). A change
 # in one of these re-renders the prompt without changing any block.
@@ -205,6 +212,9 @@ class TurnRecord:
         target = next((b for b in d["blocks"] if b.get("role") == "system"), None)
         if marked and self.api == "responses" and target is not None:  # (instructions have their block)
             target["volatile"] = [*target["volatile"], INSTRUCTIONS_TAG]
+        waited = d["facts"].pop("waited_on", None)  # (after 0.14.0) in `volatile`: see WAITED_TAG
+        if waited and valid_waited_on(waited) and d["blocks"]:
+            d["blocks"][-1]["volatile"] = [*d["blocks"][-1]["volatile"], WAITED_TAG + waited]
         return d
 
     @classmethod
@@ -225,6 +235,8 @@ class TurnRecord:
             raise RecordError("unknown block field: segments")  # sent in `volatile` only (SEGMENTS_TAG)
         if isinstance(d.get("facts"), dict) and "instructions" in d["facts"]:
             raise RecordError("unknown facts field: instructions")  # sent in `volatile` only (INSTRUCTIONS_TAG)
+        if isinstance(d.get("facts"), dict) and "waited_on" in d["facts"]:
+            raise RecordError("unknown facts field: waited_on")  # sent in `volatile` only (WAITED_TAG)
         try:
             blocks = [BlockFingerprint(**b) for b in d.get("blocks") or []]
             facts = Facts(**(d.get("facts") or {}))
@@ -263,6 +275,13 @@ class TurnRecord:
                                   "block of a Responses record")
             facts.instructions = True
             blocks[marks[0]].volatile = [k for k in blocks[marks[0]].volatile if k != INSTRUCTIONS_TAG]
+        waits = [(i, k) for i, b in enumerate(blocks) for k in b.volatile if k.startswith(WAITED_TAG)]
+        if waits:  # what the conversation waited on, as an edge after 0.14.0 sends it (WAITED_TAG)
+            (i, tag), = waits if len(waits) == 1 else [(None, None)]
+            if i != len(blocks) - 1 or not valid_waited_on(tag[len(WAITED_TAG):]):
+                raise RecordError("the waited-on label is malformed, repeated, or not on the last block")
+            facts.waited_on = tag[len(WAITED_TAG):]
+            blocks[i].volatile = [k for k in blocks[i].volatile if k != tag]
         if d.get("vertex_location") is not None and not isinstance(d["vertex_location"], str):
             raise RecordError("record field 'vertex_location' must be a string")
         for name in ("azure_zone", "azure_model", "azure_deployment", "cache_markers_from"):

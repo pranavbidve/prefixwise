@@ -101,6 +101,8 @@ CATALOG: tuple[Metric, ...] = (
            "last byte delivered).", percentile=("latency_ms", 0.50)),
     Metric("latency_ms_p95", "ms", "95th percentile upstream latency of requests with a verdict.",
            percentile=("latency_ms", 0.95)),
+    Metric("gap_seconds_p50", "s", "Median time since the conversation's previous response, to this request's "
+           "send (how long the cache entry had to survive).", percentile=("gap_seconds", 0.50)),
     Metric("overhead_ms_p50", "ms", "Median time Prefixwise itself added.", percentile=("overhead_ms", 0.50)),
     Metric("overhead_ms_p95", "ms", "95th percentile time Prefixwise itself added.",
            percentile=("overhead_ms", 0.95)),
@@ -126,7 +128,7 @@ DEFAULT = ("requests", "requests_failed", "prompt_tokens", "cached_tokens", "cac
 DIMENSIONS = {
     "cause": "cause", "session": "session_id", "agent": "agent_id", "model": "model",
     "provider": "provider", "task": "task_id", "api": "api", "status": "COALESCE(status, 200)", "error": "error",
-    "divergence": "divergence_role", "detail": "detail",
+    "divergence": "divergence_role", "detail": "detail", "waited_on": "waited_on",
     "day": "strftime('%Y-%m-%d', recorded_at, 'unixepoch')",
     "hour": "strftime('%Y-%m-%dT%H:00Z', recorded_at, 'unixepoch')",
 }

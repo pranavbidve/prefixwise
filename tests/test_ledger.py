@@ -72,7 +72,7 @@ def test_a_schema_10_ledger_gains_the_divergence_range_columns(tmp_path):
 
     from prefixwise.ledger import _MIGRATIONS, SCHEMA_VERSION
 
-    assert SCHEMA_VERSION == 13
+    assert SCHEMA_VERSION == 14
     path = tmp_path / "v10.db"
     conn = sqlite3.connect(path)
     conn.execute("""CREATE TABLE entries (id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -81,7 +81,8 @@ def test_a_schema_10_ledger_gains_the_divergence_range_columns(tmp_path):
         avoidable_cost REAL, task_success INTEGER, native_reason TEXT, classifier_version TEXT)""")
     for col, typ in _MIGRATIONS.items():
         if col not in ("divergence_offset", "divergence_span",  # schema 10's columns
-                       "instructions_uncached_tokens", "instructions_uncached_cost", *REBUILD_COLUMNS):
+                       "instructions_uncached_tokens", "instructions_uncached_cost", *REBUILD_COLUMNS,
+                       "waited_on"):
             conn.execute(f"ALTER TABLE entries ADD COLUMN {col} {typ}")
     conn.execute("INSERT INTO entries (session_id, cause, prompt_tokens, divergence_role, divergence_index, "
                  "schema_version, recorded_at) VALUES ('s', 'system_edit', 10, 'system', 0, 10, 1)")
@@ -92,13 +93,13 @@ def test_a_schema_10_ledger_gains_the_divergence_range_columns(tmp_path):
                      divergence_offset=28_410, divergence_span=60), at=2)
     old, new = led.turns("s")
     assert old["divergence_offset"] is None and old["first_changed"] == "system[0]"
-    assert new["schema_version"] == 13 and new["first_changed"] == "system[0] @ 28,410–28,470 B"
+    assert new["schema_version"] == 14 and new["first_changed"] == "system[0] @ 28,410–28,470 B"
 
 
 def test_a_schema_11_ledger_gains_the_instructions_uncached_columns(tmp_path):
     import sqlite3
 
-    from prefixwise.ledger import _MIGRATIONS
+    from prefixwise.ledger import _MIGRATIONS, SCHEMA_VERSION
 
     path = tmp_path / "v11.db"
     conn = sqlite3.connect(path)
@@ -108,7 +109,7 @@ def test_a_schema_11_ledger_gains_the_instructions_uncached_columns(tmp_path):
         avoidable_cost REAL, task_success INTEGER, native_reason TEXT, classifier_version TEXT)""")
     for col, typ in _MIGRATIONS.items():
         if col not in ("instructions_uncached_tokens", "instructions_uncached_cost",  # schema 11's columns
-                       *REBUILD_COLUMNS):
+                       *REBUILD_COLUMNS, "waited_on"):
             conn.execute(f"ALTER TABLE entries ADD COLUMN {col} {typ}")
     conn.execute("INSERT INTO entries (session_id, cause, prompt_tokens, schema_version, recorded_at) "
                  "VALUES ('s', 'none', 10, 11, 1)")
@@ -121,7 +122,7 @@ def test_a_schema_11_ledger_gains_the_instructions_uncached_columns(tmp_path):
     with led.reader() as c:
         rows = c.execute("SELECT schema_version, instructions_uncached_tokens, instructions_uncached_cost "
                          "FROM entries ORDER BY id").fetchall()
-    assert [tuple(r) for r in rows] == [(11, None, None), (13, 1697, 0.004)]
+    assert [tuple(r) for r in rows] == [(11, None, None), (SCHEMA_VERSION, 1697, 0.004)]
 
 
 REBUILD_COLUMNS = ("rebuild_overhang_tokens", "rebuild_tokens", "rebuild_cost", "compaction_shrink_tokens",
@@ -131,7 +132,7 @@ REBUILD_COLUMNS = ("rebuild_overhang_tokens", "rebuild_tokens", "rebuild_cost", 
 def test_a_schema_12_ledger_gains_the_rebuild_columns(tmp_path):
     import sqlite3
 
-    from prefixwise.ledger import _MIGRATIONS
+    from prefixwise.ledger import _MIGRATIONS, SCHEMA_VERSION
 
     path = tmp_path / "v12.db"
     conn = sqlite3.connect(path)
@@ -140,7 +141,7 @@ def test_a_schema_12_ledger_gains_the_rebuild_columns(tmp_path):
         prompt_tokens INTEGER, cached_tokens INTEGER, avoidable_tokens INTEGER,
         avoidable_cost REAL, task_success INTEGER, native_reason TEXT, classifier_version TEXT)""")
     for col, typ in _MIGRATIONS.items():
-        if col not in REBUILD_COLUMNS:  # schema 12's columns
+        if col not in (*REBUILD_COLUMNS, "waited_on"):  # schema 12's columns
             conn.execute(f"ALTER TABLE entries ADD COLUMN {col} {typ}")
     conn.execute("INSERT INTO entries (session_id, cause, prompt_tokens, schema_version, recorded_at) "
                  "VALUES ('s', 'tool_result_mutation', 10, 12, 1)")
@@ -154,7 +155,7 @@ def test_a_schema_12_ledger_gains_the_rebuild_columns(tmp_path):
     with led.reader() as c:
         rows = c.execute(f"SELECT schema_version, {', '.join(REBUILD_COLUMNS)} FROM entries ORDER BY id").fetchall()
     assert [tuple(r) for r in rows] == [(12, None, None, None, None, None, None, None),
-                                        (13, 2115, 15545, 0.0018, 966, 0.00001, "measured", "litellm")]
+                                        (SCHEMA_VERSION, 2115, 15545, 0.0018, 966, 0.00001, "measured", "litellm")]
 
 
 def test_rollup_by_cause():
