@@ -34,7 +34,7 @@ import weakref
 from collections import deque
 from dataclasses import astuple, dataclass, fields
 
-SCHEMA_VERSION = 13
+SCHEMA_VERSION = 14
 # Seconds the ledger's writer thread waits for another row before it ends (the next row starts it
 # again); the most rows one commit takes; and the most rows queued: past it, `record` commits the
 # queue itself (a disk that stalls slows the caller down, as before the writer, rather than fill memory).
@@ -154,6 +154,15 @@ class LedgerEntry:
     # Schema 13: who placed the request's cache markers, when not the client ("litellm": LiteLLM's
     # cache_control_injection_points, seen by the LiteLLM callback). Named in the rebuild overhang's fix.
     cache_markers_from: str | None = None
+    # Schema 14: what the conversation was waiting on before this request, from what came in since its previous
+    # response: "tool:<name>" (tool results, named by the call they answer; "tool" when the name is not known
+    # or not a plain identifier), "message" (a user message: a person, another agent or a notice, which a
+    # request does not tell apart), and from Claude Code's logs, which do, "person", "parent_agent" (a
+    # parent agent's message to a subagent), "agent" (another agent's message: a subagent reporting back) or
+    # "background_task" (a background job's notification). A label
+    # or a tool's name, never text. Says why a cache had time to expire (findings.expiry_waits). None where
+    # nothing says, and on older rows.
+    waited_on: str | None = None
     schema_version: int = SCHEMA_VERSION
 
 
@@ -324,7 +333,8 @@ _MIGRATIONS = {"task_id": "TEXT", "request_id": "TEXT", "completion_tokens": "IN
                "instructions_uncached_tokens": "INTEGER", "instructions_uncached_cost": "REAL",  # schema 12
                "rebuild_overhang_tokens": "INTEGER", "rebuild_tokens": "INTEGER", "rebuild_cost": "REAL",
                "compaction_shrink_tokens": "INTEGER", "compaction_saving_cost": "REAL",
-               "rebuild_basis": "TEXT", "cache_markers_from": "TEXT"}  # schema 13
+               "rebuild_basis": "TEXT", "cache_markers_from": "TEXT",  # schema 13
+               "waited_on": "TEXT"}  # schema 14
 
 _COLUMNS = [f.name for f in fields(LedgerEntry)]
 

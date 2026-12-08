@@ -166,6 +166,111 @@ class Facts:
     # holds their size). A model that appends them after `input` bills them uncached
     # (classifier.instructions_after_input): the collector's instructions_uncached finding.
     instructions: bool = False
+    # What the conversation was waiting on before this request (LedgerEntry.waited_on): read from its end
+    # (`waited_on`). A label or a tool's name, never text.
+    waited_on: str | None = None
+
+
+# A tool's name as a waited_on label carries it: an identifier from the tool's definition. Anything else
+# (spaces, other characters, longer) is recorded as "tool" alone, so no free text can ride in a name.
+TOOL_NAME = re.compile(r"[A-Za-z0-9_.\-]{1,64}")
+TOOL_PREFIX = "tool:"
+# Every waited_on label but "tool:<name>", and how the report says it.
+WAITED_LABELS = {"message": "the next message (a person, another agent or a notice: a request does not say which)",
+                 "tool": "a tool call",
+                 "person": "a person's message",
+                 "parent_agent": "a message from the parent agent",
+                 "agent": "a message from another agent, such as a subagent reporting back",
+                 "background_task": "a background job's notice that it finished"}
+
+
+def tool_label(name) -> str:
+    return TOOL_PREFIX + name if isinstance(name, str) and TOOL_NAME.fullmatch(name) else "tool"
+
+
+def tool_of(label) -> str | None:
+    """The tool's name in a "tool:<name>" label; None for any other label."""
+    return label[len(TOOL_PREFIX):] if isinstance(label, str) and label.startswith(TOOL_PREFIX) else None
+
+
+def is_tool_wait(label) -> bool:
+    return label == "tool" or tool_of(label) is not None
+
+
+def valid_waited_on(label) -> bool:
+    name = tool_of(label)
+    return label in WAITED_LABELS if name is None else TOOL_NAME.fullmatch(name) is not None
+
+
+def waited_plain(label) -> str:
+    """A waited_on label in the report's words."""
+    name = tool_of(label)
+    return f"a {name} tool call" if name else WAITED_LABELS.get(label, "not known")
+
+
+def answered_tool(content, names: dict) -> str | None:
+    """The label of a message's tool results (Anthropic `tool_result` blocks): the tool whose call the last
+    one answers, by its id in `names`; None when the message carries no tool result."""
+    if not isinstance(content, list):
+        return None
+    results = [b for b in content if isinstance(b, dict) and b.get("type") == "tool_result"]
+    return tool_label(names.get(results[-1].get("tool_use_id"))) if results else None
+
+
+def waited_on(provider: str, body: dict) -> str | None:
+    """What came in since the conversation's previous response, from the end of the request: tool results
+    ("tool:<name>", the name from the call the last result answers, "tool" when that call is not in the
+    request or its name is not a plain identifier) or a user message ("message": a person, another agent
+    or an automated notice; the request does not say which). Text sent with tool results (an agent's
+    reminders) does not make it a message: the results are what the turn waited for. None when the request
+    ends otherwise (an assistant prefill) or is empty."""
+    if not isinstance(body, dict):
+        return None
+    if provider == "gemini":
+        contents = gemini_field(body, "contents")
+        last = contents[-1] if isinstance(contents, list) and contents and isinstance(contents[-1], dict) else None
+        if last is None or gemini_field(last, "role", "user") not in ("user", "function"):
+            return None
+        parts = [p for p in gemini_field(last, "parts") or [] if isinstance(p, dict)]
+        answers = [gemini_field(p, "functionResponse") for p in parts if gemini_field(p, "functionResponse")]
+        if answers:
+            return tool_label(answers[-1].get("name") if isinstance(answers[-1], dict) else None)
+        return "message" if parts else None
+    items = body.get("messages")
+    if items is None:  # OpenAI Responses
+        items = body.get("input")
+        if isinstance(items, str):
+            return "message" if items else None
+    if not isinstance(items, list) or not items or not isinstance(items[-1], dict):
+        return None
+    names: dict = {}  # a tool call's id -> its name, from the calls the request carries
+    for m in items:
+        if not isinstance(m, dict):
+            continue
+        if m.get("type") in ("function_call", "custom_tool_call"):  # Responses
+            names[m.get("call_id")] = m.get("name")
+        for c in m.get("tool_calls") or []:  # OpenAI chat
+            if isinstance(c, dict):
+                names[c.get("id")] = (c.get("function") or {}).get("name") if isinstance(c.get("function"), dict) else None
+        content = m.get("content")
+        if m.get("role") == "assistant" and isinstance(content, list):  # Anthropic
+            for b in content:
+                if isinstance(b, dict) and b.get("type") == "tool_use":
+                    names[b.get("id")] = b.get("name")
+    last = items[-1]
+    kind, role = last.get("type"), last.get("role")
+    if kind in ("function_call_output", "custom_tool_call_output"):
+        return tool_label(names.get(last.get("call_id")))
+    if kind and kind.endswith("_call_output"):  # a built-in tool's (computer use, local shell)
+        return "tool"
+    if role == "tool":
+        return tool_label(names.get(last.get("tool_call_id")))
+    if role == "function":  # OpenAI chat's older function messages carry the name
+        return tool_label(last.get("name"))
+    if role != "user":
+        return None
+    content = last.get("content")
+    return answered_tool(content, names) or ("message" if content else None)
 
 
 def _digest(data: bytes, key: bytes | None, length: int) -> str:
@@ -232,6 +337,7 @@ def body_facts(provider: str, body: dict, model: str = "", credential: str = "",
     keyed, like the block hashes. rendered: the request is of a conversation that uses message
     threads, whose assistant messages are digested as rendered."""
     f = Facts(provider=provider, model=model or str(body.get("model") or ""))
+    f.waited_on = waited_on(provider, body)
     if provider == "gemini":
         # Gemini's request (prefixwise.gemini): each tool definition, the system instruction's parts and
         # `contents`. It has no cache markers and no cache key; an explicit cache is part of what a

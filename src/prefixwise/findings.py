@@ -11,6 +11,7 @@ from __future__ import annotations
 import re
 
 from . import metrics
+from .details import is_tool_wait, waited_plain
 from .fixes import DETAIL_ADVICE, FINDING_ADVICE, FIX_ADVICE, FIX_STATUS
 from .pricing import PriceTable
 
@@ -112,13 +113,37 @@ def hit_rate_if_fixed(s: dict) -> float | None:
 
 def ceiling_line(s: dict) -> str | None:
     """'Fixing these would take the share served from cache from 74.6% to 87.1%; ...', said after the
-    list of avoidable causes. None when there is nothing avoidable, or too little to show."""
+    list of avoidable causes ("could take ... up to", when part of it is an upper bound:
+    `avoidable_upper_bound`). None when there is nothing avoidable, or too little to show."""
     pair = from_to(s.get("cache_hit_rate"), s.get("cache_hit_rate_if_fixed"), 1) if s.get("avoidable_tokens") else None
     if pair is None:
         return None
-    return (f"Fixing these would take the share served from cache from {pair[0]} to {pair[1]}; "
+    bounded = bool((s.get("avoidable_upper_bound") or {}).get("requests"))
+    verb, upto = ("could take", "up to ") if bounded else ("would take", "")
+    return (f"Fixing these {verb} the share served from cache from {pair[0]} to {upto}{pair[1]}; "
             "the rest is new content each turn, misses with a legitimate cause and misses whose cause "
             "is not known.")
+
+
+def avoidable_upper_bound(ledger, since: float | None = None, until: float | None = None) -> dict:
+    """The avoidable tokens that are an upper bound: on a provider that reports no cache writes (every API
+    but Anthropic's, as a rule), what the previous turn left in the cache is not known, so a waste verdict
+    counts the whole previous prompt as reusable (ledger.avoidable_for_turn). A provider that keeps less (seen
+    live on 2026-12-08: an OpenAI-compatible API that read 6,336 tokens every turn, bug or no bug) would have
+    resent part of it anyway. Whether the figure was capped depends on the previous turn, as the collector
+    decides it (ledger.held_for_turn: Anthropic, or a previous turn that reported a write): here, the previous
+    row of the same session on the same model. {"requests", "tokens"}: the waste rows whose previous turn left
+    no known amount, and their tokens."""
+    where, args = metrics._where(None, since, until)
+    with ledger.reader() as conn:
+        n, tokens = conn.execute(
+            "SELECT COUNT(*), COALESCE(SUM(avoidable_tokens), 0) FROM ("
+            " SELECT avoidable_tokens, provider, recorded_at,"
+            "  LAG(cache_write_tokens) OVER (PARTITION BY session_id, model ORDER BY id) AS prev_writes"
+            " FROM entries)"
+            f"{where}{' AND' if where else ' WHERE'} avoidable_tokens > 0 AND provider != 'anthropic'"
+            " AND COALESCE(prev_writes, 0) = 0", args).fetchone()
+    return {"requests": n, "tokens": tokens}
 
 
 def share_pct(share: float, decimals: int = 0) -> str:
@@ -263,6 +288,27 @@ def unread_writes(ledger, since: float | None = None, until: float | None = None
         rows = conn.execute(sql, args).fetchall()
     return [{"model": m, "requests": n, "tokens": tok, "surcharge_usd": cost, "priced": priced}
             for m, n, tok, cost, priced in rows]
+
+
+def expiry_waits(ledger, since: float | None = None, until: float | None = None) -> list[dict]:
+    """The ttl_expired misses by what their conversation was waiting on (LedgerEntry.waited_on): how many,
+    what they sent again above a cache read (over the requests that carry a priced figure: `priced`), and the
+    median wait (metrics: gap_seconds_p50). Says why a cache had time to expire: a tool that runs longer
+    than the cache lasts, a person away, a background job. Empty when no expiry carries a label (a source
+    that does not record it, rows from before schema 14). Costliest first, "not known" last."""
+    import sqlite3
+    try:
+        rows = metrics.query(ledger, ["requests", "missed_cost_usd", "requests_missed_priced", "gap_seconds_p50"],
+                             by="waited_on", filters={"cause": "ttl_expired"}, since=since, until=until)
+    except sqlite3.OperationalError:  # no waited_on column: an older ledger, read as it is
+        return []
+    if not any(r["waited_on"] for r in rows):
+        return []
+    out = [{"waited_on": r["waited_on"], "what": waited_plain(r["waited_on"]), "requests": r["requests"],
+            "missed_usd": r["missed_cost_usd"], "priced": r["requests_missed_priced"] or 0,
+            "median_gap_seconds": r["gap_seconds_p50"]} for r in rows if r["requests"]]
+    out.sort(key=lambda x: (x["waited_on"] is None, -(x["missed_usd"] or 0), -x["requests"]))
+    return out
 
 
 def instructions_uncached(ledger, since: float | None = None, until: float | None = None) -> list[dict]:
@@ -492,6 +538,7 @@ def findings(ledger, since: float | None = None, until: float | None = None,
                                  "missed_tokens", "missed_cost_usd",
                                  "tasks_successful", "tokens_per_successful_task")}
     summary["cache_hit_rate_if_fixed"] = hit_rate_if_fixed(summary)
+    summary["avoidable_upper_bound"] = avoidable_upper_bound(ledger, since, until)
     return {"summary": summary,
             "waste": waste, "expected": expected, "unexplained": unexplained,
             "rejected_credentials": sum(x["requests_failed"] or 0 for x in statuses if x["status"] in (401, 403)),
@@ -501,6 +548,7 @@ def findings(ledger, since: float | None = None, until: float | None = None,
             "unread_writes": unread_writes(ledger, **window),
             "instructions_uncached": instructions_uncached(ledger, **window),
             "history_edits": history_edits(ledger, **window),
+            "expiry_waits": expiry_waits(ledger, **window),
             "unpriced_models": sorted(unpriced), "approximate_prices": sorted(approximate),
             "expired_prices": sorted(expired),  # (model, valid_until) of the rows whose rate has ended
             # of those, the models today's table has a row for: these requests were not priced when recorded
@@ -764,6 +812,28 @@ def _missed(e: dict, bill) -> str:
     return f" ({scope}{_n(tokens)} tokens the cache had held were sent again{money})"
 
 
+def _duration(seconds: float) -> str:
+    if seconds < 90:
+        return f"{seconds:.0f} s"
+    if seconds < 90 * 60:
+        return f"{seconds / 60:.1f} min"
+    return f"{seconds / 3600:.1f} h"
+
+
+def _expiry_note(f: dict, s: dict) -> str:
+    """When expiry cost a large share of the bill (10% or more), the "no avoidable waste" line says so:
+    not waste, but the first thing to look at."""
+    bill = s.get("cost_usd")
+    expired = next((e for e in f.get("expected") or [] if e.get("cause") == "ttl_expired"), None)
+    cost = (expired or {}).get("missed_cost_usd")
+    if not bill or not cost or cost < 0.1 * bill:
+        return ""
+    priced, n = expired.get("requests_missed_priced") or 0, expired.get("requests") or 0
+    scope = f" (on the {priced:,} of {n:,} with a priced figure)" if priced != n else ""
+    return (f" But the cache expired between turns often enough to cost {_share(cost, bill)} of the bill{scope}: "
+            "not waste, but the first thing to look at (below: what the conversations were waiting on).")
+
+
 def _req(n: int) -> str:
     return f"{n:,} request{'s' if n != 1 else ''}"
 
@@ -837,8 +907,15 @@ f"{n:,} request{'' if n == 1 else 's'} on {m} (recorded before the table of {sin
             waste_usd = ""
             if s["requests_priced"]:
                 waste_usd = f" ({_usd(s['avoidable_cost_usd'])}{', priced requests only' if partial else ''})"
-            lines.append(f"Avoidable: {_n(s['avoidable_tokens'])} tokens{waste_usd}, "
+            bound = s.get("avoidable_upper_bound") or {}
+            whole = bound.get("tokens") and bound["tokens"] >= (s["avoidable_tokens"] or 0)
+            lines.append(f"Avoidable: {'at most ' if whole else ''}{_n(s['avoidable_tokens'])} tokens{waste_usd}, "
                          f"{(s['avoidable_share'] or 0):.1%} of prompt tokens. Fix these, biggest first:")
+            if bound.get("requests"):
+                part = "All" if whole else f"{_n(bound['tokens'])} tokens"
+                lines.append(f"  ({part} of this, on providers that report no cache writes, is an upper bound: it "
+                             "assumes the provider would have kept the whole previous prompt, and one that keeps less "
+                             "would have resent part of it anyway.)")
             for i, w in enumerate(f["waste"], 1):
                 cost = f", {_usd(w['avoidable_cost_usd'])}" if w["avoidable_cost_usd"] is not None else ""
                 lines.append(f"  {i}. {w['what'].capitalize()} ({_req(w['requests'])}, "
@@ -856,11 +933,11 @@ f"{n:,} request{'' if n == 1 else 's'} on {m} (recorded before the table of {sin
             if ceiling:
                 lines.append(ceiling)
         elif f["unexplained"] and sum(u["requests"] for u in f["unexplained"]) > (f.get("cache_not_reported") or 0):
-            lines.append("No avoidable waste found among the misses whose cause is known.")
+            lines.append("No avoidable waste found among the misses whose cause is known." + _expiry_note(f, s))
         elif f["unexplained"]:
-            lines.append("No avoidable waste found in the prompts.")
+            lines.append("No avoidable waste found in the prompts." + _expiry_note(f, s))
         else:
-            lines.append("No avoidable waste found: every miss had a legitimate cause.")
+            lines.append("No avoidable waste found: every miss had a legitimate cause." + _expiry_note(f, s))
     blind = f.get("cache_not_reported") or 0
     if blind:
         lines.append(f"This server does not report cached tokens ({_req(blind)} with an unchanged prompt): Ollama "
@@ -887,6 +964,25 @@ f"{n:,} request{'' if n == 1 else 's'} on {m} (recorded before the table of {sin
                 lines.append(f"  {d['requests']} x {e['what'].split(':')[0]}: {d['what']}.")
                 if d["detail"] in DETAIL_FIX:
                     lines.append(f"     Fix: {DETAIL_FIX[d['detail']]}")
+    expiry_groups = f.get("expiry_waits") or []
+    if expiry_groups:
+        parts = []
+        for w in expiry_groups[:6]:
+            said = [_req(w["requests"])]
+            if w["missed_usd"]:
+                said.append(_usd(w["missed_usd"]) + (f" on the {w['priced']:,} priced" if w["priced"] != w["requests"]
+                                                      else ""))
+            if w["median_gap_seconds"] is not None:
+                said.append(f"median wait {_duration(w['median_gap_seconds'])}")
+            parts.append(f"{w['what']} ({', '.join(said)})")
+        rest = expiry_groups[6:]
+        if rest:
+            parts.append(f"{len(rest)} more ({_req(sum(w['requests'] for w in rest))}; report --json lists them)")
+        lines.append("What the conversation was waiting on when its cache expired (inferred from the requests or "
+                     "the session log; the dollars are what was sent again above a cache read): " + "; ".join(parts) + ".")
+        if any(is_tool_wait(w["waited_on"]) for w in expiry_groups):
+            lines.append("  A tool that runs longer than the cache lasts makes the turn after it miss every time: "
+                         "a shorter run, or running it while the conversation goes on, keeps the cache.")
     unread = f.get("unread_writes") or []
     if unread:
         tok = sum(u["tokens"] for u in unread)
@@ -1038,8 +1134,11 @@ def render_share(f: dict, since_label: str | None = None) -> str:
     if f["waste"]:
         w = f["waste"][0]
         cost = f" ({_usd(s['avoidable_cost_usd'])})" if s["requests_priced"] else ""
-        lines.append(f"avoidable: {_n(s['avoidable_tokens'])} tokens{cost}, {(s['avoidable_share'] or 0):.0%} of the prompt"
-                     + (", {} to {} from cache if fixed".format(*pair)
+        bound = s.get("avoidable_upper_bound") or {}  # (an upper bound in part, or whole: ceiling_line)
+        at_most = "at most " if bound.get("tokens") and bound["tokens"] >= (s["avoidable_tokens"] or 0) else ""
+        upto = "up to " if bound.get("requests") else ""
+        lines.append(f"avoidable: {at_most}{_n(s['avoidable_tokens'])} tokens{cost}, {(s['avoidable_share'] or 0):.0%} of the prompt"
+                     + (", {} to {}{} from cache if fixed".format(pair[0], upto, pair[1])
                         if (pair := from_to(s.get("cache_hit_rate"), s.get("cache_hit_rate_if_fixed"))) else ""))
         lines.append(f"top cause: {w['what']} ({_req(w['requests'])})")
         if w.get("fix"):

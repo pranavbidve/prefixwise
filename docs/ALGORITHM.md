@@ -307,7 +307,7 @@ The rules are applied in this order; the first that matches decides.
 
 | Rule | Verdict | Why it is proof |
 |---|---|---|
-| No previous turn | `first_write` (or `fork_boundary` for a declared fork) | nothing to reuse yet |
+| No previous turn | `none` if at least half its cacheable prompt was read (an entry written before it: another session, an earlier run, a fork's parent, another client, an explicit cache), else `first_write` (or `fork_boundary` for a declared fork) | nothing of its own to reuse yet; the importers judge it the same way. `prefixwise check` does not count it as a turn with a previous turn |
 | Another model | `model_switch` | each model has its own cache |
 | A new conversation in the lane | `none` if at least half its prompt was read (a shared prefix served), else `first_write` | its own previous turn does not exist |
 | The previous request was below the provider's minimum cacheable length, and nothing was read | `below_min_prefix` | nothing was cached to reuse |

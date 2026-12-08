@@ -1709,7 +1709,7 @@ def test_a_vertex_ai_gemini_call_is_priced_in_the_location_litellm_called(google
     kw = {"vertex_location": given} if given else {}
     gcall(google, f"vertex_ai/{GEMINI}", gconv(1), stream=stream, litellm_session_id="v1", **kw)
     [row] = grows(cb, 1)
-    assert row[:5] == ("gemini", "generate_content", GEMINI, "v1", "first_write") and row[9] == int(stream)
+    assert row[:5] == ("gemini", "generate_content", GEMINI, "v1", "none") and row[9] == int(stream)  # (read most: a hit)
     assert f"/locations/{location}/publishers/google/models/{GEMINI}:" in google.requests[-1][1]
     _, body, _, kw = recorded[0]
     assert (kw["vertex_location"], kw["genai_provider"]) == (location, "gcp.vertex_ai")
@@ -1736,7 +1736,7 @@ def test_an_explicit_cache_litellm_creates_is_judged_from_the_request_that_reads
     assert not {"systemInstruction", "system_instruction"} & set(sent)  # it is in the cache
     time.sleep(0.5)
     [row] = grows(cb, 1)  # the cache's creation is no row of its own
-    assert row[4:7] == ("first_write", 8_000, 6_000)
+    assert row[4:7] == ("none", 8_000, 6_000)  # (a first request that read 6,000 of 8,000 is a hit)
     _, body, response, _ = recorded[0]
     assert body == {**sent, "model": GEMINI}
     assert {k: response["usageMetadata"].get(k) for k in COUNTS} == {k: meta.get(k) for k in COUNTS}
