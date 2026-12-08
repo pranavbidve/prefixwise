@@ -486,6 +486,8 @@ GEMINI_ROWS = ("gemini-4-carbon", "gemini-4-argon", "gemini-4-neon", "gemini-4-h
                "gemini-3.1-pro-preview-customtools", "gemini-3-flash-preview", "gemini-2.5-pro", "gemini-2.5-flash",
                "gemini-2.5-flash-lite", "publishers/google/models/gemini-2.5-pro",
                "publishers/google/models/gemini-2.5-flash")
+# Vertex AI's rows for models the Gemini API routes to another model (read 2026-12-07 from Vertex AI's page only)
+VERTEX_ONLY_ROWS = ("publishers/google/models/gemini-3.7-flash", "publishers/google/models/gemini-3.5-flash")
 
 
 def test_rows_from_google_s_pages():
@@ -496,7 +498,15 @@ def test_rows_from_google_s_pages():
         assert "cloud.google.com" in r["source"]  # Vertex AI's page, checked against
         assert not any(k.startswith("cache_write") for k in r), name  # Gemini reports no write
         assert "not modelled" in r["note"] or "Implicit caching only" in r["note"]
-    assert {k for k, v in T.models.items() if v.get("provider") == "gemini"} == set(GEMINI_ROWS)
+    for name in VERTEX_ONLY_ROWS:
+        r = T.models[name]
+        assert r["provider"] == "gemini" and "not modelled" in r["note"]
+        assert r["source"].startswith("https://cloud.google.com/vertex-ai/generative-ai/pricing")
+        assert "read 2026-12-07" in r["source"]
+    for name in GEMINI_ROWS + VERTEX_ONLY_ROWS:  # rates that follow a row's end name their own page and read
+        nxt = T.models[name].get("next")
+        assert nxt is None or ("cloud.google.com" in nxt["source"] and "read 2026-12-07" in nxt["source"]), name
+    assert {k for k, v in T.models.items() if v.get("provider") == "gemini"} == set(GEMINI_ROWS + VERTEX_ONLY_ROWS)
 
 
 def test_request_cost_by_hand():
@@ -554,9 +564,9 @@ def test_what_the_rows_do_not_price_is_unknown_not_wrong():
                                                {"modality": "AUDIO", "tokenCount": 6_000}])
     assert T.request_cost("gemini-2.5-flash-lite", "gemini", audio) is None
     assert T.request_cost("gemini-3.5-flash-lite", "gemini", audio) is not None  # one price for every modality
-    # an introductory price ends: unpriced after it, until the page is read again
-    assert T.resolve("gemini-3.8-flash", today=date(2026, 12, 31))[1] is not None
-    assert T.resolve("gemini-3.8-flash", today=date(2027, 1, 1))[1] is None
+    # an introductory price ends: the rates the page lists from the next day apply
+    assert T.resolve("gemini-3.8-flash", today=date(2026, 12, 31))[1]["input"] == 0.75
+    assert T.resolve("gemini-3.8-flash", today=date(2027, 1, 1))[1]["input"] == 1.50
     # no usage at all: no cost, not $0
     assert T.request_cost(MODEL, "gemini", {}) is None
     # a Gemini call recorded in OpenAI's shape (the LiteLLM callback's rebuilt chat completion) stays
@@ -601,6 +611,15 @@ PINNED = {
     "gemini-2.5-flash-lite": (0.10, 0.40, 0.01, None, None, None, True),
     "publishers/google/models/gemini-2.5-pro": (1.25, 10.00, 0.125, (2.50, 15.00, 0.25), None, None, False),
     "publishers/google/models/gemini-2.5-flash": (0.30, 2.50, 0.03, None, None, None, True),
+    # read 2026-12-07 from Vertex AI's page
+    "publishers/google/models/gemini-3.7-flash": (0.75, 3.75, 0.075, None, 1.1, "2026-12-31", False),  # introductory
+    "publishers/google/models/gemini-3.5-flash": (1.50, 9.00, 0.15, None, 1.1, None, False),
+}
+# The rates that follow a row's valid_until (its `next`), read 2026-12-07: (valid_from, input, output, cache read)
+PINNED_NEXT = {
+    "gemini-3.8-flash": ("2027-01-01", 1.50, 7.50, 0.15),
+    "gemini-3.6-flash": ("2027-01-01", 1.50, 7.50, 0.15),
+    "publishers/google/models/gemini-3.7-flash": ("2027-01-01", 1.50, 7.50, 0.15),
 }
 
 
@@ -614,10 +633,15 @@ def test_every_gemini_row_is_pinned(name):
         None if long is None else (200_000, *long))
     assert r.get("vertex_premium") == premium and r.get("valid_until") == until
     assert bool(r.get("audio_input_unpriced")) is audio
+    nxt = r.get("next")
+    assert (None if nxt is None else (nxt["valid_from"], nxt["input"], nxt["output"], nxt["cache_read"])) == (
+        PINNED_NEXT.get(name))
+    assert nxt is None or not (set(nxt) & {"long_prompt", "next", "valid_until"})  # no tier or end of their own
 
 
 def test_the_pinned_table_is_the_whole_table():
-    assert set(PINNED) == set(GEMINI_ROWS) == {k for k, v in T.models.items() if v.get("provider") == "gemini"}
+    assert set(PINNED) == set(GEMINI_ROWS + VERTEX_ONLY_ROWS) == {
+        k for k, v in T.models.items() if v.get("provider") == "gemini"}
 
 
 def test_a_read_above_the_prompt_is_clamped():
