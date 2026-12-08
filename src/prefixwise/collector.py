@@ -26,6 +26,7 @@ from .classifier import (FORGOTTEN_PARENT, PROVIDER_SWITCHED, UNSEEN_PARENT, UNS
                          instructions_after_input, served_all)
 from .details import (Facts, detail_for, instructions_tokens, last_block_marked, last_marker_shared, marked_tokens,
                       shared_breakpoint)
+from .compaction import rebuild_for_turn
 from .diagnostics import AgreementScorer
 from .ledger import Ledger, LedgerEntry, avoidable_for_turn, held_for_turn, missed_for_turn, unread_write
 from .lifetime import LEDGER_SQL, LifetimeTracker
@@ -508,6 +509,43 @@ class Collector:
                 "times its prompt tokens). They are the previous turn's, so as a leading developer message in "
                 "input they would have been read from the cache")
 
+    def _rebuild(self, entry: LedgerEntry, result: Classification, prev: RequestSnapshot | None,
+                 curr: RequestSnapshot, priced_model: str, usage: dict) -> str:
+        """What a history edit cost (prefixwise.compaction): fills the entry's rebuild columns and returns
+        the evidence note, or "" when the turn is no edit or no figure would be true. The premium is what
+        writing the rebuilt tokens cost above reading them, at what this request wrote (`missed_cost`)."""
+        found = rebuild_for_turn(prev, curr, result.cause.value, [c.value for c in result.secondary])
+        if found is None:
+            return ""
+        overhang, rebuild = found.overhang_tokens, found.rebuild_tokens
+        waste = result.legit is False
+        if waste:
+            # The cause's avoidable tokens already count what was cached and not read: the rebuild, and the
+            # overhang within it, are a part of them, never more
+            overhang = None if overhang is None else min(overhang, entry.avoidable_tokens)
+            rebuild = None if rebuild is None else min(rebuild, entry.avoidable_tokens)
+        entry.rebuild_basis = found.basis
+        entry.rebuild_overhang_tokens, entry.rebuild_tokens = overhang, rebuild
+        entry.compaction_shrink_tokens = found.shrink_tokens
+        if rebuild is not None:
+            entry.rebuild_cost = self.prices.missed_cost(priced_model, rebuild, curr.prompt_tokens,
+                                                         curr.provider, usage)
+            if waste and entry.rebuild_cost is not None and entry.avoidable_cost is not None:
+                entry.rebuild_cost = min(entry.rebuild_cost, entry.avoidable_cost)  # (and so is its cost)
+            entry.compaction_saving_cost = self.prices.read_cost(priced_model, found.shrink_tokens,
+                                                                 curr.prompt_tokens)
+        if found.free or not overhang:  # (free: nothing was rewritten for where a breakpoint sat)
+            return ""
+        how = ("an estimate: the read and write counts are the provider's, where the changed block starts is "
+               "estimated from block sizes" if found.basis == "measured" else
+               "an estimate: the provider reported no cache writes, and where the changed block starts is "
+               "estimated from block sizes")
+        part = " (part of this request's avoidable tokens, not added to them)" if result.legit is False else ""
+        return (f"rebuild overhang: the cache was read up to {curr.cached_tokens:,} tokens, the last cached point "
+                f"at or before the first changed block, so about {overhang:,} unchanged tokens between it and "
+                f"the change were written again{part} ({how}). A breakpoint just before the part that changes, "
+                "or the edit made after the cache has expired, would not rewrite them")
+
     def _declared(self, rec: TurnRecord) -> str | None:
         """The model a record says is declared behind its Azure deployment, when this collector's price
         table names it (exact, dated or cloud id: `PriceTable.row_of`), as an edge checks at startup. A
@@ -814,6 +852,7 @@ class Collector:
             task_id=rec.task_id, request_id=rec.request_id,
             completion_tokens=completion_tokens_of(provider, usage),
             fixes=",".join(rec.fixes_applied) or None,
+            cache_markers_from=rec.cache_markers_from,
             status=rec.status, api=rec.api, stream=rec.stream,
             uncached_tokens=parts.uncached_input,
             cache_write_tokens=parts.writes,
@@ -861,8 +900,12 @@ class Collector:
         note = "" if undetailed else self._instructions_uncached(entry, rec, prev, curr, priced_model, usage)
         if note:  # (a finding beside the verdict, which stays as it is)
             result.evidence = entry.evidence = f"{entry.evidence}; {note}"
+        note = "" if undetailed else self._rebuild(entry, result, prev, curr, priced_model, usage)
+        if note:  # (what the edit cost, beside the verdict)
+            result.evidence = entry.evidence = f"{entry.evidence}; {note}"
         if entry.cost is None:  # no rates, or no usage: nothing about this request has a dollar figure
             entry.avoidable_cost = entry.missed_cost = entry.instructions_uncached_cost = None
+            entry.rebuild_cost = entry.compaction_saving_cost = None
         # The previous turn's cache write, left unread: only when that turn is this conversation's
         # own: the same opening message, its own interleaved turn, or a compaction (which rewrites
         # the opening) while no other conversation shares the lane. Not another conversation this

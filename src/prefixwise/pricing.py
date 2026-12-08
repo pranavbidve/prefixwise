@@ -629,6 +629,15 @@ class PriceTable:
             left, cost = left - take, cost + take * max(0.0, rate - read)
         return round((cost + left * max(0.0, fresh - read)) / 1e6, 8)
 
+    def read_cost(self, model: str, tokens: int, prompt_tokens: int) -> float | None:
+        """USD to read `tokens` from the cache (the rate for a prompt of `prompt_tokens`); None when the
+        rate is not known."""
+        rates = self.rates_for(model)
+        read = self._tier(rates, prompt_tokens).get("cache_read") if rates else None
+        if not isinstance(read, (int, float)):
+            return None
+        return round(max(0, tokens) * read / 1e6, 8)
+
     def miss_rate(self, model: str, provider: str | None, prompt_tokens: int) -> float | None:
         """USD per token a miss costs above a hit for prefix tokens that are sent again: the rate
         paid to resend them (on Anthropic the 5-minute cache-write rate, as they are written again;

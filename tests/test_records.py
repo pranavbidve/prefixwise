@@ -213,3 +213,15 @@ def test_segment_digests_grow_a_record_by_a_bounded_amount():
 
     assert growth(LONG_SYSTEM[:30_000]) <= 3_500
     assert growth("Be concise and kind. " * 50_000) <= 6_000  # ~1 MB
+
+
+def test_who_placed_the_cache_markers_travels_only_when_known():
+    """`cache_markers_from` ("litellm") survives the wire; a record without it carries no key, so a 0.13.2
+    collector still reads it (it refuses a record that carries one: upgrade the collector first)."""
+    rec = _long_record()
+    assert "cache_markers_from" not in rec.to_dict()
+    _records_0_13_2().TurnRecord.from_dict(json.loads(json.dumps(rec.to_dict())))
+    rec.cache_markers_from = "litellm"
+    assert TurnRecord.from_dict(json.loads(json.dumps(rec.to_dict()))).cache_markers_from == "litellm"
+    with pytest.raises(RecordError):
+        TurnRecord.from_dict({**rec.to_dict(), "cache_markers_from": 1})

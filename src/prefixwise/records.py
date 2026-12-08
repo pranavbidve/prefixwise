@@ -124,6 +124,10 @@ class TurnRecord:
     ttl_seconds: float | None = None  # the cache lifetime that applies to this request
     facts: Facts = field(default_factory=Facts)  # positions, per-message hashes, write counts
     fixes_applied: list[str] = field(default_factory=list)
+    # Who placed the request's cache markers, where that is known and is not the client: "litellm" when
+    # the LiteLLM callback saw markers in the body LiteLLM sent and none in the caller's messages (its
+    # cache_control_injection_points). None otherwise. Named in the rebuild overhang's fix.
+    cache_markers_from: str | None = None
     sent_at: float = 0.0  # unix time the request was sent (the gap is measured to it)
     # -- the engine join, when the edge subscribes to KV events ------------------------------
     engine: str | None = None  # vllm | sglang | None
@@ -179,6 +183,8 @@ class TurnRecord:
             d.pop("thread_start_unseen", None)
         if d.get("fallback_from") is None:
             d.pop("fallback_from", None)
+        if d.get("cache_markers_from") is None:  # likewise (after 0.13.2): only the LiteLLM callback sets it
+            d.pop("cache_markers_from", None)
         if d.get("vertex_location") is None:  # likewise (after 0.12.8): only Google Cloud requests carry it
             d.pop("vertex_location", None)
         for name in ("azure_zone", "azure_model", "azure_deployment"):  # likewise: only declared Azure deployments
@@ -259,7 +265,7 @@ class TurnRecord:
             blocks[marks[0]].volatile = [k for k in blocks[marks[0]].volatile if k != INSTRUCTIONS_TAG]
         if d.get("vertex_location") is not None and not isinstance(d["vertex_location"], str):
             raise RecordError("record field 'vertex_location' must be a string")
-        for name in ("azure_zone", "azure_model", "azure_deployment"):
+        for name in ("azure_zone", "azure_model", "azure_deployment", "cache_markers_from"):
             if d.get(name) is not None and not isinstance(d[name], str):
                 raise RecordError(f"record field {name!r} must be a string")
         rest = {k: v for k, v in d.items() if k not in ("blocks", "facts")}

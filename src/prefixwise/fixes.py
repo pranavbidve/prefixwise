@@ -304,6 +304,17 @@ FINDING_ADVICE: dict[str, dict] = {
                "message at the beginning of input. Those models append top-level instructions after input and "
                "bill them uncached on every request, even on a cache hit; keep top-level instructions for "
                "guidance that changes per request."},
+    "rebuild_overhang": {
+        "toggle": None,
+        "fix": "Put a cache_control breakpoint just before the part that gets compacted, and keep it there on "
+               "every turn so its entry is written and then read; or compact only after the cache has expired (an "
+               "idle gap past its lifetime), when the rebuild costs nothing extra. A provider rebuilds its cache "
+               "from the last cached point at or before the first changed block, not from the change: with "
+               "breakpoints only on the system prompt and the last message, an edit more than 20 positions back "
+               "(Anthropic's lookback window) rewrites everything after the system prompt.",
+        # (added to the fix when LiteLLM placed the markers: prefixwise.litellm_callback)
+        "litellm": " LiteLLM placed these markers (cache_control_injection_points): add an injection point on "
+                   "the message just before the part that gets compacted (location \"message\" with its index)."},
 }
 
 

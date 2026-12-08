@@ -34,7 +34,7 @@ import weakref
 from collections import deque
 from dataclasses import astuple, dataclass, fields
 
-SCHEMA_VERSION = 12
+SCHEMA_VERSION = 13
 # Seconds the ledger's writer thread waits for another row before it ends (the next row starts it
 # again); the most rows one commit takes; and the most rows queued: past it, `record` commits the
 # queue itself (a disk that stalls slows the caller down, as before the writer, rather than fill memory).
@@ -131,6 +131,29 @@ class LedgerEntry:
     # `avoidable_*`, which belong to the cause. None on every other row, and on older rows.
     instructions_uncached_tokens: int | None = None
     instructions_uncached_cost: float | None = None
+    # Schema 13: what a history edit cost (prefixwise.compaction), on the edit's own row. The rebuild
+    # overhang: tokens before the first changed block that were written to the cache again instead of read,
+    # because no cached point sat closer to the change (a breakpoint's placement). The rebuild: every token
+    # of what the previous turn had cached that was written again (the overhang, then the edited part as it
+    # now is), and its premium, what writing them cost above reading them (USD; 0 when the cache had expired
+    # before the edit: everything was written again anyway). The shrink: how many fewer tokens every later
+    # turn reads (an estimate from block sizes; 0 or less when the edit did not shorten the prompt), and what
+    # that saves per later turn at the read rate (USD). All are estimates (where the changed block starts, and
+    # the shrink, come from block sizes); `rebuild_basis` says what the rest stands on: "measured" (the
+    # provider's read and write counts), "estimate" (no write count: what the previous turn held is taken as
+    # its whole prompt) or "unknown" (no read count: the other columns are None). On a wasteful edit the
+    # overhang, the rebuild and its cost are capped at the row's avoidable tokens and cost, of which they are a
+    # part. The report weighs them over the later turns (findings.history_edits). None on every other row, and
+    # on older rows.
+    rebuild_overhang_tokens: int | None = None
+    rebuild_tokens: int | None = None
+    rebuild_cost: float | None = None
+    compaction_shrink_tokens: int | None = None
+    compaction_saving_cost: float | None = None
+    rebuild_basis: str | None = None
+    # Schema 13: who placed the request's cache markers, when not the client ("litellm": LiteLLM's
+    # cache_control_injection_points, seen by the LiteLLM callback). Named in the rebuild overhang's fix.
+    cache_markers_from: str | None = None
     schema_version: int = SCHEMA_VERSION
 
 
@@ -298,7 +321,10 @@ _MIGRATIONS = {"task_id": "TEXT", "request_id": "TEXT", "completion_tokens": "IN
                "cache_age_seconds": "REAL", "missed_tokens": "INTEGER", "missed_cost": "REAL",  # schema 9
                "priced_model": "TEXT",  # schema 10
                "divergence_offset": "INTEGER", "divergence_span": "INTEGER",  # schema 11
-               "instructions_uncached_tokens": "INTEGER", "instructions_uncached_cost": "REAL"}  # schema 12
+               "instructions_uncached_tokens": "INTEGER", "instructions_uncached_cost": "REAL",  # schema 12
+               "rebuild_overhang_tokens": "INTEGER", "rebuild_tokens": "INTEGER", "rebuild_cost": "REAL",
+               "compaction_shrink_tokens": "INTEGER", "compaction_saving_cost": "REAL",
+               "rebuild_basis": "TEXT", "cache_markers_from": "TEXT"}  # schema 13
 
 _COLUMNS = [f.name for f in fields(LedgerEntry)]
 

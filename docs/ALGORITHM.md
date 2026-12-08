@@ -574,6 +574,50 @@ The tier is in the evidence text; it is not a separate field.
   prompts wherever the classifier asks whether the prefix was read (`R`, the half-read rule, a turn
   judged by its own read: `RequestSnapshot.uncacheable_tokens`), whether or not the instructions
   changed: the provider never caches them, so a full read of the input is a hit however large they are.
+- **What a history edit cost: the rebuild overhang and the payback** (`prefixwise.compaction`; its own
+  columns). A provider rebuilds its cache from the last cached point at or before the first changed
+  block (the last breakpoint there whose entry an earlier turn wrote, or one its lookback found:
+  Anthropic's prompt-caching page (platform.claude.com, read 2026-12-08): "The lookback window is 20 blocks. The system checks at most 20 positions for each breakpoint, counting the breakpoint itself as the first", a run of consecutive `tool_use` or `tool_result` blocks counting as one position, and "The lookback can only find entries that earlier requests already wrote"), not from the change. On a row whose cause is `history_edit`, `compaction_rewrite` or
+  `tool_result_mutation`, with usage:
+  - `E`, where the first changed block starts: the share of this request's bytes before it (blocks in
+    prefix order, compared as the classifier compares them) times its prompt tokens. An estimate, as
+    the marked part in 2.2 is (none over `TEXT_BYTES_PER_TOKEN` bytes a token).
+  - the read `r = cached_curr`: where the rebuild started, measured. With no cached-token count on
+    either turn, nothing below is figured (`rebuild_basis` `unknown`). An estimate from the breakpoint
+    positions the request carried is not made: the record counts them in lookback positions, not
+    blocks, and Prefixwise knows of no provider that takes breakpoints and reports no read count.
+  - `H`, what the previous turn held: its read plus its write where its usage and this request's report
+    a write count (`rebuild_basis` `measured`); otherwise its whole prompt (`estimate`).
+  - the shrink `s`: the bytes of the previous turn's blocks from the change on, less those of the same
+    part of this request, times this request's tokens per byte. An estimate. The same part ends where
+    the longest run of the previous turn's last blocks ends in this request, in order (the earliest on a
+    tie), so a message the harness repeats every turn ("continue") is not taken for the end; with no
+    such run, after as many blocks as the previous turn had.
+  - the rebuild `B = min(H - max(s, 0) - r, write_curr)` (no cap without a write count): every token of
+    what was cached that was written again. The overhang `min(max(0, E - r), B)`, only where the request
+    carries `cache_control` (elsewhere an automatic cache stops where Prefixwise cannot see: unknown):
+    the unchanged tokens before the change that were written again because no cached point sat closer.
+    Its premium, `rebuild_cost`: `B` at what the request wrote above the read rate (as `missed_cost`);
+    the saving per later turn, `compaction_saving_cost`: `s` at the read rate.
+  - **Overlap with the avoidable tokens.** On a wasteful cause (`history_edit`, `tool_result_mutation`)
+    the avoidable tokens already count what the previous turn held and this one did not read, so `B` is
+    within them: the overhang and the rebuild are capped at them, the premium at the avoidable cost,
+    and they are shown as a part of them, never added to a total. On `compaction_rewrite` (legitimate, no avoidable tokens) they
+    stand alone.
+  - An edit after the cache had expired (`ttl_expired` with the edit secondary) is free: no overhang
+    and no premium (`B = 0`); the shrink and its saving stand.
+
+  Every figure but the read and the count of later turns is an estimate; the report's JSON labels each.
+  The report settles each edit over the later rows of its session on its model, in time order: each
+  that read from the cache adds the saving; it has paid back once they reach the premium (at once, after
+  0 turns, when the premium is 0; never when the saving is 0). The account closes at the next history
+  edit or expiry, or once the cache has expired after the last of those rows: past its stated lifetime
+  (`cache_ttl_seconds`), or with none stated, past the shortest gap after which this ledger has seen the
+  cache expire (`prefixwise.lifetime`, `cold_from`). Short of the premium it is then "not paid back";
+  within the lifetime stated, or seen to hold, "pending"; otherwise "unknown". An edit that did not
+  shorten the prompt has nothing to pay it back ("no shrink"); a row with no session id has no later
+  turns known to be its own ("unknown"). Known limits: another conversation of the session on the same
+  model (a subagent) counts as a later turn; the turns are counted, not the tokens each would have read.
 - **Avoidable dollars**: those tokens at the difference between the rate actually paid for them and
   the cache-read rate, from a dated price table (the input rate when the request's usage does not say
   what was paid). With no usage on the previous turn, nothing is avoidable: how much was reusable is
