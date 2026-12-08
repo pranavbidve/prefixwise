@@ -574,6 +574,35 @@ The tier is in the evidence text; it is not a separate field.
   prompts wherever the classifier asks whether the prefix was read (`R`, the half-read rule, a turn
   judged by its own read: `RequestSnapshot.uncacheable_tokens`), whether or not the instructions
   changed: the provider never caches them, so a full read of the input is a hit however large they are.
+- **What a history edit cost: the rebuild overhang and the payback** (`prefixwise.compaction`; beside
+  the verdict, never in `avoidable_*`). A provider rebuilds its cache from the last cached point at or
+  before the first changed block (the last breakpoint there whose entry an earlier turn wrote, or one
+  its lookback found: Anthropic checks 20 positions back from each breakpoint), not from the change. On
+  a row whose cause is `history_edit`, `compaction_rewrite` or `tool_result_mutation`, with usage:
+  - `E`, where the first changed block starts: the share of this request's bytes before it (blocks in
+    prefix order, compared as the classifier compares them) times its prompt tokens. An estimate, as
+    the marked part in 2.2 is (none over `TEXT_BYTES_PER_TOKEN` bytes a token).
+  - the read `r = cached_curr`: where the rebuild started, measured.
+  - `H`, what the previous turn held: its read plus its write where its usage and this request's report
+    a write count (`rebuild_basis` `measured`); otherwise its whole prompt (`estimate`).
+  - the shrink `s`: the bytes of the previous turn's blocks from the change on, less those of the same
+    part of this request (up to the previous turn's last block where this request still has it, else as
+    many blocks as the previous turn had), times this request's tokens per byte. An estimate.
+  - the rebuild `B = min(H - max(s, 0) - r, write_curr)` (no cap without a write count): every token of
+    what was cached that was written again. The overhang `min(max(0, E - r), B)`: the unchanged tokens
+    before the change that were written again because no cached point sat closer. Its premium,
+    `rebuild_cost`: `B` at what the request wrote above the read rate (as `missed_cost`); the saving per
+    later turn, `compaction_saving_cost`: `s` at the read rate.
+  - An edit after the cache had expired (`ttl_expired` with the edit secondary) is free: no overhang
+    and no premium (`B = 0`); the shrink and its saving stand.
+
+  The report settles each edit over the later rows of its session on its model, in time order: each
+  that read from the cache adds the saving; it has paid back once they reach the premium. The account
+  closes at the next history edit or expiry, or once the cache has expired after the session's last
+  turn (its `cache_ttl_seconds`, else 300 s, before the report's time): then short of the premium is
+  "not paid back"; before that, "pending". An edit that did not shorten the prompt has nothing to pay
+  it back ("no shrink"). Known limits: another conversation of the session on the same model (a
+  subagent) counts as a later turn; the turns are counted, not the tokens each would have read.
 - **Avoidable dollars**: those tokens at the difference between the rate actually paid for them and
   the cache-read rate, from a dated price table (the input rate when the request's usage does not say
   what was paid). With no usage on the previous turn, nothing is avoidable: how much was reusable is

@@ -167,3 +167,24 @@ def test_ledger_never_stores_responses_instructions(tmp_path):
     for f in tmp_path.glob("l.db*"):
         assert secret.encode() not in f.read_bytes(), f.name
     assert proxy.ledger.rollup_by_cause()
+
+
+def test_ledger_never_stores_a_compacted_history(tmp_path):
+    """A compaction's rebuild figures come from block sizes and usage: the ledger and its report hold no
+    text of the history, before or after the compaction."""
+    from test_compaction_cost import S, AnthropicCache, body
+
+    from prefixwise.findings import findings, render
+
+    path = str(tmp_path / "l.db")
+    proxy = PrefixwiseProxy(ledger_path=path)
+    proxy._forward = AnthropicCache()
+    for n, compacted in ((15, ()), (16, ()), (17, (3,)), (18, (3,))):
+        entry = proxy.handle("anthropic", body(n, compacted=compacted), S)[1]
+    proxy.ledger.flush()
+    assert proxy.ledger.turns("s")[2]["rebuild_overhang_tokens"] > 0 and entry.cause == "none"
+    text = render(findings(proxy.ledger)) + json.dumps(findings(proxy.ledger))
+    for secret in ("def handler(request)", "tool output cleared", "Fix the failing test", "src/h3.py"):
+        assert secret not in text
+        for f in tmp_path.glob("l.db*"):
+            assert secret.encode() not in f.read_bytes(), f.name

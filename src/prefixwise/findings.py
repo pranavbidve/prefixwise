@@ -287,6 +287,64 @@ def instructions_uncached(ledger, since: float | None = None, until: float | Non
             for m, n, tok, cost, priced in rows]
 
 
+_SESSION_ROWS = ("id", "session_id", "model", "request_id", "cause", "secondary_causes", "cached_tokens",
+                 "recorded_at", "cache_ttl_seconds", "rebuild_basis", "rebuild_overhang_tokens", "rebuild_tokens",
+                 "rebuild_cost", "compaction_shrink_tokens", "compaction_saving_cost")
+
+
+def compactions(ledger, since: float | None = None, until: float | None = None,
+                now: float | None = None) -> list[dict]:
+    """Each history edit (prefixwise.compaction) recorded in the window, in time order: its session and turn
+    there, its cause (`ttl_expired` when the cache had expired before it), the rebuild overhang (tokens
+    before the first changed block written again instead of read), the whole rebuild and its premium, the
+    shrink and what it saves per later turn, how they were found (`basis`: measured or estimate), and
+    whether it paid back over the later turns of its session on its model (compaction.settle; `now`, or
+    `until`, or the time of the call, says whether the cache has expired since the last of them). Never
+    prompt text: counts the edge recorded."""
+    import sqlite3
+    import time
+
+    from .compaction import settle
+
+    clauses, args = ["rebuild_basis IS NOT NULL", "error IS NULL"], []
+    for col, op, val in (("recorded_at", ">=", since), ("recorded_at", "<", until)):
+        if val is not None:
+            clauses.append(f"{col} {op} ?")
+            args.append(val)
+    later = "error IS NULL" + (" AND recorded_at < ?" if until is not None else "")
+    sql = (f"SELECT {', '.join(_SESSION_ROWS)} FROM entries WHERE {later} AND session_id IN "
+           f"(SELECT session_id FROM entries WHERE {' AND '.join(clauses)}) "
+           "ORDER BY recorded_at IS NULL, recorded_at, id")
+    try:
+        with ledger.reader() as conn:
+            rows = [dict(zip(_SESSION_ROWS, r)) for r in
+                    conn.execute(sql, ([until] if until is not None else []) + args).fetchall()]
+    except sqlite3.OperationalError:  # a ledger from before schema 13, read as it is
+        return []
+    now = now if now is not None else until if until is not None else time.time()
+    fix = FINDING_ADVICE["rebuild_overhang"]["fix"]
+    turns: dict = {}
+    lanes: dict = {}  # (session, model) -> its rows, in time order
+    for r in rows:
+        lanes.setdefault((r["session_id"], r["model"]), []).append(r)
+    at: dict = {}
+    out = []
+    for r in rows:
+        lane = (r["session_id"], r["model"])
+        turns[r["session_id"]] = turns.get(r["session_id"], 0) + 1
+        at[lane] = at.get(lane, -1) + 1
+        if r["rebuild_basis"] is None or (since is not None and (r["recorded_at"] or 0) < since):
+            continue
+        after = lanes[lane][at[lane] + 1:]
+        out.append({"session": r["session_id"], "model": r["model"], "request_id": r["request_id"],
+                    "turn": turns[r["session_id"]], "cause": r["cause"],
+                    "overhang_tokens": r["rebuild_overhang_tokens"], "rebuild_tokens": r["rebuild_tokens"],
+                    "premium_usd": r["rebuild_cost"], "shrink_tokens": r["compaction_shrink_tokens"],
+                    "saving_per_turn_usd": r["compaction_saving_cost"], "basis": r["rebuild_basis"],
+                    **settle(r, after, now), "fix": fix})
+    return out
+
+
 _AZURE_PRICED = re.compile(r"^azure/(?:global|us|eu|apac)/")
 
 
@@ -413,6 +471,7 @@ def findings(ledger, since: float | None = None, until: float | None = None,
             "ttl": ttl_advice(ledger, prices=table, **window),
             "unread_writes": unread_writes(ledger, **window),
             "instructions_uncached": instructions_uncached(ledger, **window),
+            "compactions": compactions(ledger, **window),
             "unpriced_models": sorted(unpriced), "approximate_prices": sorted(approximate),
             "expired_prices": sorted(expired),  # (model, valid_until) of the rows whose rate has ended
             # of those, the models today's table has a row for: these requests were not priced when recorded
@@ -817,6 +876,43 @@ f"{n:,} request{'' if n == 1 else 's'} on {m} (recorded before the table of {sin
                      + ("" if len(priced) == len(found) else ", priced models only"))
         lines.append(line + ". Avoidable, beside the causes above, never counted in them.")
         lines.append(f"  Fix: {found[0]['fix']}")
+    over = [c for c in f.get("compactions") or [] if c["overhang_tokens"]]
+    if over:
+        tok = sum(c["overhang_tokens"] for c in over)
+        how = ("measured: the cache read and write counts; where each changed block starts is estimated from block "
+               "sizes" if all(c["basis"] == "measured" for c in over) else
+               "an estimate where the provider reported no cache writes")
+        lines.append(f"History edits that rewrote what was cached before the change: {_req(len(over))} wrote again "
+                     f"about {_n(tok)} unchanged tokens before the first changed block (the rebuild overhang), "
+                     f"because the last cached point sat further back ({how}).")
+        lines.append(f"  Fix: {over[0]['fix']}")
+    shrunk =[c for c in f.get("compactions") or [] if c["status"] not in ("no shrink", None)]
+    if shrunk:
+        lines.append(f"Compactions (history edits that shortened the prompt), weighed over the later turns of their "
+                     f"session: the one-time rebuild at the cache-write rate against reading fewer tokens on every "
+                     f"later turn (the shrink, estimated from block sizes):")
+        for c in shrunk[:5]:
+            where = f"  {c['session']} turn {c['turn']}: "
+            if c["status"] == "free":
+                lines.append(f"{where}free: made after the cache had expired, so it rewrote nothing extra; reads "
+                             f"about {_n(c['shrink_tokens'])} fewer tokens on every later turn")
+                continue
+            head = (f"{where}rewrote about {_n(c['rebuild_tokens'])} tokens"
+                    + (f" ({_n(c['overhang_tokens'])} of them before the change)" if c["overhang_tokens"] else "")
+                    + f" to read about {_n(c['shrink_tokens'])} fewer on every later turn")
+            if c["status"] == "unpriced":
+                lines.append(f"{head}; not priced (no rates for {c['model']})")
+                continue
+            cost = (f" ({_usd(c['premium_usd'])} once, {_small(c['saving_per_turn_usd'])} saved a turn, "
+                    f"break-even after {c['break_even_turns']} later turns)")
+            n = c["paid_back_after"]
+            verdict = (f"paid back after {n} later turn{'' if n == 1 else 's'}" if c["status"] == "paid back" else
+                       f"not paid back: {c['later_turns']} later turn{'' if c['later_turns'] == 1 else 's'} read "
+                       "from the cache before it expired or was rebuilt" if c["status"] == "not paid back" else
+                       f"not settled yet: {c['later_turns']} later turn{'' if c['later_turns'] == 1 else 's'} so far")
+            lines.append(f"{head}{cost}: {verdict}")
+        if len(shrunk) > 5:
+            lines.append(f"  ... and {len(shrunk) - 5} more (prefixwise report --json)")
     for t in f.get("ttl") or []:
         n = t["misses"]
         head = (f"{n} {t['model']} request{'s' if n != 1 else ''} missed because the 5-minute cache had expired, "
