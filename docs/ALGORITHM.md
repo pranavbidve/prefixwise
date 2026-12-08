@@ -555,6 +555,25 @@ The tier is in the evidence text; it is not a separate field.
   exception: an Anthropic
   breakpoint left early (2.3) counts the stable part it left uncached, `min(prompt_prev, prompt_curr)
   - cached_curr`, since that part is exactly what a later breakpoint would have cached.
+- **A finding beside the verdict, `instructions_uncached`** (never a cause; the verdict and its
+  avoidable tokens stay as they are). OpenAI's Responses API on a model that appends top-level
+  `instructions` after `input` (GPT-6.2 and later, by OpenAI's prompt-caching guide, read 2026-12-07:
+  `classifier.INSTRUCTIONS_AFTER_INPUT`; on a declared Azure deployment, the declared model only) bills
+  them uncached on every request. When the request's instructions block is the same as the compared
+  turn's and the request read something of its prefix (so a leading `developer` message would have
+  been read), the collector records an estimate of their tokens in `instructions_uncached_tokens`:
+  their block's share of the request's bytes times its prompt tokens (over the stitched conversation
+  for a turn that continues a stored response; no estimate over `TEXT_BYTES_PER_TOKEN` bytes a token,
+  as for the marked part in 2.2), capped at `prompt_curr - cached_curr - avoidable`, so no token is
+  counted twice: on these models the instructions are compared where they are sent, before the
+  input, and a miss's `R` can already hold them. The evidence names the finding and says the figure
+  is an estimate. On the wire a record marks the instructions' block, the first system block, with
+  one more string in its volatile kinds, `instructions:top-level` (the size is that block's byte
+  length), the way the unspaced hash travels (section 1): a collector up to 0.13.2 accepts the record
+  and ignores the marker. Never the text. The same estimate, on these models, is left out of both
+  prompts wherever the classifier asks whether the prefix was read (`R`, the half-read rule, a turn
+  judged by its own read: `RequestSnapshot.uncacheable_tokens`), whether or not the instructions
+  changed: the provider never caches them, so a full read of the input is a hit however large they are.
 - **Avoidable dollars**: those tokens at the difference between the rate actually paid for them and
   the cache-read rate, from a dated price table (the input rate when the request's usage does not say
   what was paid). With no usage on the previous turn, nothing is avoidable: how much was reusable is

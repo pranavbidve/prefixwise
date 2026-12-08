@@ -122,10 +122,12 @@ FIRST_DDL = {"session_id", "agent_id", "provider", "model", "cause", "prompt_tok
 # Added to the DDL later, each with the schema that added it.
 LATER = {"cost_cache_read": 7, "cost_input": 7, "cost_cache_write": 7, "cost_output": 7, "lifetime_evidence": 8,
          "cache_age_seconds": 9, "missed_tokens": 9, "missed_cost": 9, "priced_model": 10,
-         "divergence_offset": 11, "divergence_span": 11}
+         "divergence_offset": 11, "divergence_span": 11,
+         "instructions_uncached_tokens": 12, "instructions_uncached_cost": 12}
 SET = {"cost_cache_read": 0.5, "cost_input": 0.25, "cost_cache_write": 0.125, "cost_output": 0.0625,
        "lifetime_evidence": 0, "cache_age_seconds": 12.5, "missed_tokens": 900, "missed_cost": 0.003,
-       "priced_model": "azure/eu/gpt-6-sol", "divergence_offset": 28_410, "divergence_span": 60}
+       "priced_model": "azure/eu/gpt-6-sol", "divergence_offset": 28_410, "divergence_span": 60,
+       "instructions_uncached_tokens": 1697, "instructions_uncached_cost": 0.004}
 
 
 def _ddl_text():
@@ -171,7 +173,8 @@ def test_a_clickhouse_row_leaves_out_each_later_column_while_it_is_empty():
     # A zero is a value, not an empty column: 0, 0.0, False and "" are sent (False as 0, like every boolean)
     zeros = {"cost_cache_read": 0.0, "cost_input": 0.0, "cost_cache_write": 0.0, "cost_output": 0.0,
              "lifetime_evidence": False, "cache_age_seconds": 0.0, "missed_tokens": 0, "missed_cost": 0.0,
-             "priced_model": "", "divergence_offset": 0, "divergence_span": 0}
+             "priced_model": "", "divergence_offset": 0, "divergence_span": 0,
+             "instructions_uncached_tokens": 0, "instructions_uncached_cost": 0.0}
     zero = entry("zero")
     for k, v in zeros.items():
         setattr(zero, k, v)

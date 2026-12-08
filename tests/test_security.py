@@ -156,3 +156,14 @@ def test_segment_digests_of_a_long_system_prompt_never_hold_its_text_or_salt(tmp
         assert secret not in wire and "keep answers" not in wire
         assert fingerprint._SEGMENT_SALT.hex() not in wire
         assert fingerprint.SEGMENT_SALT_ID in wire and all(b.segments in wire for b in rec.blocks)
+def test_ledger_never_stores_responses_instructions(tmp_path):
+    """The record carries the instructions' size (for the instructions_uncached estimate), not their text."""
+    path = str(tmp_path / "l.db")
+    proxy = PrefixwiseProxy(ledger_path=path, mock=True)
+    secret = "my-very-private-instructions-67890"
+    body = {"model": "gpt-6.2-sol", "instructions": f"Always {secret}. " * 50, "input": "hi"}
+    for _ in range(2):
+        proxy.handle("openai", body, {"x-prefixwise-session-id": "s"}, api="responses")
+    for f in tmp_path.glob("l.db*"):
+        assert secret.encode() not in f.read_bytes(), f.name
+    assert proxy.ledger.rollup_by_cause()

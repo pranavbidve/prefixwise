@@ -197,7 +197,7 @@ def cmd_fixes(args) -> int:
         print("No avoidable waste with a known fix in this ledger.")
     for i, r in enumerate(recs, 1):
         toggle = f"   proxy can apply it: prefixwise serve --fix {r['proxy_toggle']}" if r["proxy_toggle"] else ""
-        print(f"{i}. {r['cause']}: {_fmt_int(r['predicted_savings_tokens'])} avoidable tokens "
+        print(f"{i}. {r['cause'] or r['finding']}: {_fmt_int(r['predicted_savings_tokens'])} avoidable tokens "
               f"({_fmt_pct(r['share_of_prompt_tokens'])} of prompt tokens) over {r['requests']} "
               f"request{'s' if r['requests'] != 1 else ''}")
         if r["predicted_savings_usd"] is not None:

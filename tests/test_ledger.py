@@ -72,7 +72,7 @@ def test_a_schema_10_ledger_gains_the_divergence_range_columns(tmp_path):
 
     from prefixwise.ledger import _MIGRATIONS, SCHEMA_VERSION
 
-    assert SCHEMA_VERSION == 11
+    assert SCHEMA_VERSION == 12
     path = tmp_path / "v10.db"
     conn = sqlite3.connect(path)
     conn.execute("""CREATE TABLE entries (id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -80,7 +80,8 @@ def test_a_schema_10_ledger_gains_the_divergence_range_columns(tmp_path):
         prompt_tokens INTEGER, cached_tokens INTEGER, avoidable_tokens INTEGER,
         avoidable_cost REAL, task_success INTEGER, native_reason TEXT, classifier_version TEXT)""")
     for col, typ in _MIGRATIONS.items():
-        if col not in ("divergence_offset", "divergence_span"):  # schema 10's columns
+        if col not in ("divergence_offset", "divergence_span",  # schema 10's columns
+                       "instructions_uncached_tokens", "instructions_uncached_cost"):
             conn.execute(f"ALTER TABLE entries ADD COLUMN {col} {typ}")
     conn.execute("INSERT INTO entries (session_id, cause, prompt_tokens, divergence_role, divergence_index, "
                  "schema_version, recorded_at) VALUES ('s', 'system_edit', 10, 'system', 0, 10, 1)")
@@ -91,7 +92,35 @@ def test_a_schema_10_ledger_gains_the_divergence_range_columns(tmp_path):
                      divergence_offset=28_410, divergence_span=60), at=2)
     old, new = led.turns("s")
     assert old["divergence_offset"] is None and old["first_changed"] == "system[0]"
-    assert new["schema_version"] == 11 and new["first_changed"] == "system[0] @ 28,410–28,470 B"
+    assert new["schema_version"] == 12 and new["first_changed"] == "system[0] @ 28,410–28,470 B"
+
+
+def test_a_schema_11_ledger_gains_the_instructions_uncached_columns(tmp_path):
+    import sqlite3
+
+    from prefixwise.ledger import _MIGRATIONS
+
+    path = tmp_path / "v11.db"
+    conn = sqlite3.connect(path)
+    conn.execute("""CREATE TABLE entries (id INTEGER PRIMARY KEY AUTOINCREMENT,
+        session_id TEXT, agent_id TEXT, provider TEXT, model TEXT, cause TEXT, legit INTEGER,
+        prompt_tokens INTEGER, cached_tokens INTEGER, avoidable_tokens INTEGER,
+        avoidable_cost REAL, task_success INTEGER, native_reason TEXT, classifier_version TEXT)""")
+    for col, typ in _MIGRATIONS.items():
+        if col not in ("instructions_uncached_tokens", "instructions_uncached_cost"):  # schema 11's columns
+            conn.execute(f"ALTER TABLE entries ADD COLUMN {col} {typ}")
+    conn.execute("INSERT INTO entries (session_id, cause, prompt_tokens, schema_version, recorded_at) "
+                 "VALUES ('s', 'none', 10, 11, 1)")
+    conn.commit()
+    conn.close()
+    led = Ledger(str(path))
+    led.record(entry(session_id="s", cause="none", instructions_uncached_tokens=1697,
+                     instructions_uncached_cost=0.004), at=2)
+    led.flush()
+    with led.reader() as c:
+        rows = c.execute("SELECT schema_version, instructions_uncached_tokens, instructions_uncached_cost "
+                         "FROM entries ORDER BY id").fetchall()
+    assert [tuple(r) for r in rows] == [(11, None, None), (12, 1697, 0.004)]
 
 
 def test_rollup_by_cause():

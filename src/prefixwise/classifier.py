@@ -95,6 +95,31 @@ def openai_model(model: str) -> bool:
     return bool(_OPENAI_MODEL.match((model or "").lower()))
 
 
+# Responses API: model families that append a request's top-level `instructions` after `input`, outside the
+# cached prefix, and bill them at the uncached input rate on every request, hit or miss. Family -> the first
+# (major, minor) version it applies to. OpenAI's prompt-caching guide (developers.openai.com, read
+# 2026-12-07): "In the Responses API, models starting with GPT-6.2 append top-level `instructions` after
+# `input`"; it does not say how earlier models place them, so nothing is claimed for those. Read by the
+# collector for the instructions_uncached finding, never by a verdict.
+INSTRUCTIONS_AFTER_INPUT: dict[str, tuple[int, int]] = {"gpt": (6, 2)}
+# An OpenAI model id's family and version: route and fine-tune prefixes as in _OPENAI_MODEL, then
+# `<family>-<major>[.<minor>]` with a one-digit major (gpt-6.2-sol, gpt-6.2-sol-2026-11-01, gpt-7). A dash
+# never starts a minor (in gpt-6-sol-2026-11-01 it starts a name or a date), and a run of digits is not a
+# version read without its dot (gpt-52-mini, as an Azure deployment may spell GPT-5.2, is no version here).
+_OPENAI_VERSION = re.compile(r"^(?:[\w.-]+/)*(?:ft:)?(?P<family>[a-z]+)-(?P<major>\d)(?:\.(?P<minor>\d+))?(?=$|[-:])")
+
+
+def instructions_after_input(provider: str, model: str | None) -> bool:
+    """On this provider and model, the Responses API appends top-level `instructions` after `input` and
+    bills them uncached on every request (INSTRUCTIONS_AFTER_INPUT). OpenAI model ids only: another API
+    in OpenAI's shape places and caches them by its own rules."""
+    if provider != "openai" or not model or not openai_model(model):
+        return False
+    m = _OPENAI_VERSION.match(model.lower())
+    first = INSTRUCTIONS_AFTER_INPUT.get(m.group("family")) if m else None
+    return first is not None and (int(m.group("major")), int(m.group("minor") or 0)) >= first
+
+
 def anthropic_min_prefix(model: str) -> int:
     """The model's minimum cacheable prefix (table above). A model not in it gets
     the lowest known minimum, so "below the minimum" is claimed only when no
@@ -195,6 +220,14 @@ class RequestSnapshot:
     # Gemini: the request resumes a generation that stopped (`continuationToken`), with its contents
     # sent again by design: never a retry.
     continuation: bool = False
+    # OpenAI Responses: the index in `blocks` of the request's top-level `instructions` (their block is the
+    # first system block), None when it has none. Read by the collector's instructions_uncached finding,
+    # never by a verdict.
+    instructions_at: int | None = None
+    # Prompt tokens the provider never caches, whatever the request does: an estimate of the top-level
+    # instructions on a model that appends them after `input` (instructions_after_input), set by the
+    # collector; 0 elsewhere. Whether the prefix was read is judged against the rest (`_cacheable`).
+    uncacheable_tokens: int = 0
 
 
 @dataclass
@@ -452,7 +485,7 @@ def own_read(curr: RequestSnapshot, why: str, native_reason: str | None = None,
     against the provider's reason. `served_all_left`: the compared turn is a later turn of its own
     conversation and the cache served all that turn left of what this request repeats; that is a
     hit too, whatever share of the prompt it is."""
-    half = curr.usage_known and curr.prompt_tokens > 0 and curr.cached_tokens >= 0.5 * curr.prompt_tokens
+    half = curr.usage_known and curr.prompt_tokens > 0 and curr.cached_tokens >= 0.5 * _cacheable(curr)
     also = ("" if half or not served_all_left else
             ": under half of its prompt, but all that the compared turn left in the cache of what it repeats")
     return Classification(MissCause.NONE if half or served_all_left else MissCause.UNKNOWN, None,
@@ -461,13 +494,25 @@ def own_read(curr: RequestSnapshot, why: str, native_reason: str | None = None,
                           f"came from the cache{also}", native_reason=native_reason, score=False, own_read=True)
 
 
+def _cacheable(snap: RequestSnapshot) -> int:
+    """The part of a request's prompt the provider can cache: all of it, less what it never caches
+    (`uncacheable_tokens`: GPT-6.2+ Responses instructions, placed after the input)."""
+    return max(0, snap.prompt_tokens - snap.uncacheable_tokens)
+
+
+def _shared(prev: RequestSnapshot, curr: RequestSnapshot) -> int:
+    """The cacheable part of the previous turn's prompt (or this one's, if shorter; this one's when the
+    previous turn's usage is not known): what an append turn could read at most."""
+    return min(_cacheable(prev), _cacheable(curr)) if prev.prompt_tokens else _cacheable(curr)
+
+
 def _reusable(prev: RequestSnapshot, curr: RequestSnapshot) -> int:
     """What this turn could have read: the previous turn's prompt (or this one's, if shorter);
     on Anthropic, no more than what that turn left in the cache (what it read plus what it
     wrote, which ends at its last breakpoint), so the uncached tail after the breakpoint is
     never expected back. Other providers report no writes (or round the reads), so there the
-    whole prompt stands."""
-    reusable = min(prev.prompt_tokens, curr.prompt_tokens) if prev.prompt_tokens else curr.prompt_tokens
+    whole prompt stands. What the provider never caches is left out of both prompts (`_shared`)."""
+    reusable = _shared(prev, curr)
     held = prev.cached_tokens + prev.cache_written
     if held > 0 and (prev.provider == "anthropic" or prev.cache_written > 0):
         return min(reusable, held)
@@ -708,7 +753,7 @@ def classify(prev: RequestSnapshot | None, curr: RequestSnapshot,
         return Classification(MissCause.MODEL_SWITCH, True,
                               f"model {prev.model} -> {curr.model}", native_reason=native_reason)
     if curr.new_thread:
-        if curr.usage_known and curr.prompt_tokens > 0 and curr.cached_tokens >= curr.prompt_tokens * 0.5:
+        if curr.usage_known and curr.prompt_tokens > 0 and curr.cached_tokens >= _cacheable(curr) * 0.5:
             return Classification(MissCause.NONE, None,
                                   "a new conversation in this session, its shared prefix served from the cache",
                                   native_reason=native_reason)
@@ -852,7 +897,7 @@ def classify(prev: RequestSnapshot | None, curr: RequestSnapshot,
     # not to this turn's prompt, which includes the newly appended tail.
     # A real hit wins over every timing rule below: if the cache served
     # the prefix, it did not expire and was not evicted.
-    reusable = min(prev.prompt_tokens, curr.prompt_tokens) if prev.prompt_tokens else curr.prompt_tokens
+    reusable = _shared(prev, curr)  # (the cacheable part: GPT-6.2+ Responses instructions are never cached)
     if curr.prompt_tokens > 0 and curr.cached_tokens >= reusable * 0.5:
         return Classification(MissCause.NONE, None,
                               "a new conversation in this session, its shared prefix served from the cache"

@@ -23,8 +23,9 @@ import time
 from collections import OrderedDict
 
 from .classifier import (FORGOTTEN_PARENT, PROVIDER_SWITCHED, UNSEEN_PARENT, UNSEEN_THREAD, same_block, Classification, MissCause, RequestSnapshot, classify, first_divergence,
-                         served_all)
-from .details import Facts, detail_for, last_block_marked, last_marker_shared, marked_tokens, shared_breakpoint
+                         instructions_after_input, served_all)
+from .details import (Facts, detail_for, instructions_tokens, last_block_marked, last_marker_shared, marked_tokens,
+                      shared_breakpoint)
 from .diagnostics import AgreementScorer
 from .ledger import Ledger, LedgerEntry, avoidable_for_turn, held_for_turn, missed_for_turn, unread_write
 from .lifetime import LEDGER_SQL, LifetimeTracker
@@ -195,6 +196,12 @@ def _best_parent(lane: _Lane, identity: tuple, compaction: bool = False) -> tupl
         return mine, True, False
     theirs = _identity(latest[0].blocks)[1]
     return latest, False, bool(not compaction and system and system != theirs)
+
+
+def _instructions_model(rec: TurnRecord) -> str | None:
+    """The model whose rules place a Responses request's top-level instructions: the one that answered, or
+    on a declared Azure deployment the declared model only (the request names the deployment)."""
+    return rec.azure_model if rec.azure_zone else (rec.response_model or rec.model)
 
 
 def _age(started: float, parent, parent_done: float | None) -> float | None:
@@ -470,6 +477,37 @@ class Collector:
         carried = prior_system[sum(1 for b in head if b.role == "system"):]
         return head + carried + old_msgs + new_msgs, prior
 
+    def _instructions_uncached(self, entry: LedgerEntry, rec: TurnRecord, prev: RequestSnapshot | None,
+                               curr: RequestSnapshot, priced_model: str, usage: dict) -> str:
+        """The instructions_uncached finding, beside the verdict (never a cause): fills the entry's
+        instructions_uncached_tokens and _cost and returns the evidence note, or "" when it does not apply.
+
+        OpenAI's Responses API on a model that appends top-level `instructions` after `input`
+        (classifier.instructions_after_input) bills them uncached on every request. Claimed only when a
+        leading developer message would have been read from the cache instead: the request's instructions
+        are the compared turn's (the same block), and this request read something of its prefix. The model
+        is the one that answered, or on a declared Azure deployment the declared model only (the request
+        names the deployment). The tokens are an estimate (details.instructions_tokens), never more than
+        the request's uncached tokens less the cause's own avoidable tokens: on these models the classifier
+        compares the instructions where they are sent, before the input, so a miss's avoidable count can
+        already hold them, and no token is counted twice."""
+        at, was = curr.instructions_at, prev.instructions_at if prev is not None else None
+        if (at is None or was is None or not curr.uncacheable_tokens or not curr.usage_known
+                or curr.cached_tokens <= 0 or not same_block(prev.blocks[was], curr.blocks[at])):
+            return ""
+        model = _instructions_model(rec)
+        # (the estimate, set where the model appends the instructions after input: curr.uncacheable_tokens)
+        tokens = min(curr.uncacheable_tokens, curr.prompt_tokens - curr.cached_tokens - entry.avoidable_tokens)
+        if tokens <= 0:
+            return ""
+        entry.instructions_uncached_tokens = tokens
+        entry.instructions_uncached_cost = self.prices.avoidable_cost(priced_model, tokens, curr.prompt_tokens,
+                                                                      rec.provider, usage)
+        return (f"also (instructions_uncached): the top-level instructions, which {model} appends after input, "
+                f"were billed uncached: about {tokens:,} tokens (an estimate: their share of the request's bytes "
+                "times its prompt tokens). They are the previous turn's, so as a leading developer message in "
+                "input they would have been read from the cache")
+
     def _declared(self, rec: TurnRecord) -> str | None:
         """The model a record says is declared behind its Azure deployment, when this collector's price
         table names it (exact, dated or cloud id: `PriceTable.row_of`), as an edge checks at startup. A
@@ -580,6 +618,11 @@ class Collector:
         facts = rec.facts
         curr.last_block_marked = last_block_marked(facts)
         curr.marked_tokens = marked_tokens(facts, rec.blocks, prompt_tokens)
+        if rec.api == "responses" and facts.instructions:  # their block is the first system block (fps: stitched)
+            curr.instructions_at = next((i for i, b in enumerate(fps) if b.role == "system"), None)
+            if instructions_after_input(provider, _instructions_model(rec)):
+                # never cached on this model: whether the prefix was read is judged without them
+                curr.uncacheable_tokens = instructions_tokens(fps, curr.instructions_at, prompt_tokens) or 0
         curr.shared_breakpoint = not stitched and state is not None and shared_breakpoint(parent_facts, facts)
         if rec.engine_verdict is not None:
             verdict = rec.engine_verdict
@@ -815,8 +858,11 @@ class Collector:
         if entry.missed_tokens is not None:
             entry.missed_cost = self.prices.missed_cost(priced_model, entry.missed_tokens, prompt_tokens,
                                                         provider, usage)
+        note = "" if undetailed else self._instructions_uncached(entry, rec, prev, curr, priced_model, usage)
+        if note:  # (a finding beside the verdict, which stays as it is)
+            result.evidence = entry.evidence = f"{entry.evidence}; {note}"
         if entry.cost is None:  # no rates, or no usage: nothing about this request has a dollar figure
-            entry.avoidable_cost = entry.missed_cost = None
+            entry.avoidable_cost = entry.missed_cost = entry.instructions_uncached_cost = None
         # The previous turn's cache write, left unread: only when that turn is this conversation's
         # own: the same opening message, its own interleaved turn, or a compaction (which rewrites
         # the opening) while no other conversation shares the lane. Not another conversation this

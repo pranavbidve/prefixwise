@@ -83,6 +83,20 @@ CATALOG: tuple[Metric, ...] = (
            f"SUM(CASE WHEN {OK} AND missed_tokens IS NOT NULL THEN 1 ELSE 0 END)"),
     Metric("requests_missed_priced", "{request}", "Of those, the ones with a missed_cost.",
            f"SUM(CASE WHEN {OK} AND missed_cost IS NOT NULL THEN 1 ELSE 0 END)"),
+    Metric("instructions_uncached_tokens", "{token}", "OpenAI Responses, GPT-6.2 and later: an estimate of the "
+           "top-level instructions' tokens billed uncached on requests whose instructions were the previous turn's "
+           "and whose prefix was read, which a leading developer message would have read from the cache. A finding "
+           "beside the verdict: avoidable, but not in avoidable_tokens, which belong to the causes. Requests with "
+           "the finding only (requests_instructions_uncached).",
+           f"SUM(CASE WHEN {OK} THEN instructions_uncached_tokens END)"),
+    Metric("instructions_uncached_cost_usd", "USD", "What those tokens cost above reading them from the cache "
+           "(priced requests only: requests_instructions_uncached_priced).",
+           f"SUM(CASE WHEN {OK} THEN instructions_uncached_cost END)"),
+    Metric("requests_instructions_uncached", "{request}", "Requests that carry an instructions_uncached_tokens "
+           "figure.", f"SUM(CASE WHEN {OK} AND instructions_uncached_tokens IS NOT NULL THEN 1 ELSE 0 END)"),
+    Metric("requests_instructions_uncached_priced", "{request}", "Of those, the ones with an "
+           "instructions_uncached_cost.",
+           f"SUM(CASE WHEN {OK} AND instructions_uncached_cost IS NOT NULL THEN 1 ELSE 0 END)"),
     Metric("latency_ms_p50", "ms", "Median upstream latency of requests with a verdict (streams: to the "
            "last byte delivered).", percentile=("latency_ms", 0.50)),
     Metric("latency_ms_p95", "ms", "95th percentile upstream latency of requests with a verdict.",
