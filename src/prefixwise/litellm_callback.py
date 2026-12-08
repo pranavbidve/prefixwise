@@ -78,6 +78,7 @@ from __future__ import annotations
 import asyncio
 import hashlib
 import json
+import os
 import re
 import sys
 import threading
@@ -111,9 +112,14 @@ ORDER_MAX_CALLS = 10_000
 _REDACTED = "redacted-by-litellm"  # what LiteLLM logs in place of messages with logging turned off
 # A sync stream's success callback carries no sent body; the one LiteLLM logged before the call is
 # kept until the stream ends, for every stream, and let go when it is recorded or fails, or
-# ORDER_FORGET_SECONDS after it was sent (a stream abandoned unread sends no callback). At most this
-# many are kept; past that the oldest is let go, and its stream is classified from LiteLLM's messages.
+# ORDER_FORGET_SECONDS after it was sent (a stream abandoned unread sends no callback; checked whenever
+# a call is sent). At most this many are kept, and at most this many bytes of them counted as compact
+# JSON (the parsed bodies can take more memory than that); past either the oldest is let go, and a body
+# larger than the byte cap by itself is not kept. A stream whose body is not kept is classified from
+# LiteLLM's messages; a Messages API call's goes unrecorded unless its success callback still carries the
+# body. These caps apply to each callback.
 STREAM_BODIES_MAX = 256
+STREAM_BODIES_BYTES = max(0, int(os.environ.get("PREFIXWISE_LITELLM_BODY_BYTES", str(256 * 1024 * 1024))))
 # LiteLLM's Anthropic Messages API (`litellm.anthropic.messages`, the proxy server's /v1/messages, the
 # route Claude Code uses): its sent body is logged before the call and cleared by the success callback,
 # streamed or not, so it is kept like a stream's.
@@ -628,7 +634,9 @@ class PrefixwiseCallback(_Base):
         self._warned_stream_usage = False
         self._warned_gemini: set = set()  # the reasons a Gemini call went unrecorded, each warned of once
         self._warned_other: set = set()  # the same, for other calls left unrecorded (_not_recorded)
-        self._stream_bodies: OrderedDict = OrderedDict()  # call id -> the body logged before a stream
+        # call id -> (the body logged before a stream, when it was sent, its size in bytes of JSON)
+        self._stream_bodies: OrderedDict = OrderedDict()
+        self._stream_bytes = 0  # the sizes of the kept bodies, added up
         # conversation -> OrderedDict(call id -> when it became due, or None), in send order
         self._turns: dict = {}
         self._key: OrderedDict = OrderedDict()  # call id -> (conversation, send time), oldest first
@@ -638,14 +646,20 @@ class PrefixwiseCallback(_Base):
     def log_pre_api_call(self, model, messages, kwargs):
         key, call = _conversation(model, messages, kwargs), kwargs.get("litellm_call_id")
         now = time.monotonic()
+        with self._order:
+            self._sweep_bodies(now)
         if call and (kwargs.get("stream") or kwargs.get("call_type") in _MESSAGES_CALLS):
             body = _sent_body((kwargs.get("additional_args") or {}).get("complete_input_dict"))
+            size = len(json.dumps(body, separators=(",", ":"), default=str)) if body is not None else 0
             with self._order:
-                self._sweep_bodies(now)
                 if body is not None:
-                    self._stream_bodies[call] = (body, now)
-                    while len(self._stream_bodies) > STREAM_BODIES_MAX:
-                        self._stream_bodies.popitem(last=False)
+                    self._let_go(call)
+                    if size <= STREAM_BODIES_BYTES:  # larger than the cap by itself: not kept
+                        self._stream_bodies[call] = (body, now, size)
+                        self._stream_bytes += size
+                    while (len(self._stream_bodies) > STREAM_BODIES_MAX
+                           or self._stream_bytes > STREAM_BODIES_BYTES):
+                        self._let_go(next(iter(self._stream_bodies)))
         if key is None or not call:
             return
         with self._order:
@@ -695,7 +709,7 @@ class PrefixwiseCallback(_Base):
 
     def _drop(self, call) -> None:
         """Caller holds _order."""
-        self._stream_bodies.pop(call, None)
+        self._let_go(call)
         entry = self._key.pop(call, None)
         if entry is not None:
             turns = self._turns.get(entry[0])
@@ -723,7 +737,13 @@ class PrefixwiseCallback(_Base):
         holds _order."""
         stale = now - ORDER_FORGET_SECONDS
         while self._stream_bodies and next(iter(self._stream_bodies.values()))[1] < stale:
-            self._stream_bodies.popitem(last=False)
+            self._let_go(next(iter(self._stream_bodies)))
+
+    def _let_go(self, call) -> None:
+        """Let go of the body kept for this call, if any. Caller holds _order."""
+        kept = self._stream_bodies.pop(call, None)
+        if kept is not None:
+            self._stream_bytes -= kept[2]
 
     def _done(self, kwargs) -> None:
         with self._order:

@@ -559,10 +559,15 @@ def test_kept_stream_bodies_are_let_go_after_the_forget_time():
     c.log_pre_api_call("gpt-5.6", body["messages"], {"litellm_call_id": "old", "stream": True, "call_type": "completion",
                                                      "additional_args": {"complete_input_dict": body}})
     assert "old" in c._stream_bodies  # kept although the call has no session
-    c._stream_bodies["old"] = (body, time.monotonic() - mod.ORDER_FORGET_SECONDS - 1)
+    _, _, size = c._stream_bodies["old"]
+    c._stream_bodies["old"] = (body, time.monotonic() - mod.ORDER_FORGET_SECONDS - 1, size)
     c.log_pre_api_call("gpt-5.6", body["messages"], {"litellm_call_id": "new", "stream": True, "call_type": "completion",
                                                      "additional_args": {"complete_input_dict": body}})
     assert list(c._stream_bodies) == ["new"]
+    c._stream_bodies["new"] = (body, time.monotonic() - mod.ORDER_FORGET_SECONDS - 1, c._stream_bodies["new"][2])
+    c.log_pre_api_call("gpt-5.6", body["messages"], {"litellm_call_id": "plain", "call_type": "completion",
+                                                     "additional_args": {"complete_input_dict": body}})
+    assert not c._stream_bodies  # any later call lets it go, streamed or not
 
 
 def test_the_estimate_check_never_reaches_the_network(monkeypatch):
@@ -1021,6 +1026,63 @@ def test_a_failed_messages_api_call_lets_its_body_go():
     c.log_pre_api_call("claude-haiku-5-5", [], _messages_kw(sent={"model": "m", "messages": []}))
     c.log_failure_event(_messages_kw(), None, None, None)
     assert not c._stream_bodies and not c._key
+
+
+def _kept_stream_kw(call, sent=None):
+    msgs = [{"role": "system", "content": SYSTEM}, {"role": "user", "content": "hi"}]
+    return {**_kw(call, msgs), "stream": True, "additional_args": {"complete_input_dict": sent or {}}}
+
+
+@pytest.mark.parametrize("hook", ["log_success_event", "async_log_success_event",
+                                  "log_failure_event", "async_log_failure_event"])
+@pytest.mark.parametrize("kw", [_kept_stream_kw, _messages_kw], ids=["stream", "messages_api"])
+def test_no_request_body_is_kept_once_its_call_is_recorded_or_fails(kw, hook):
+    """SECURITY.md: the body LiteLLM sent is held until LiteLLM reports the call finished, not after."""
+    c = PrefixwiseCallback(recorder=_Spy())
+    sent = {"model": "gpt-5.6", "messages": [{"role": "user", "content": "secret prompt text"}]}
+    c.log_pre_api_call("gpt-5.6", sent["messages"], kw("c1", sent=sent))
+    assert "c1" in c._stream_bodies
+    result = getattr(c, hook)(kw("c1"), _resp(1800, 0), None, None)
+    if asyncio.iscoroutine(result):
+        asyncio.run(result)
+    assert not c._stream_bodies and not c._key
+
+
+def test_kept_bodies_are_capped_in_bytes_oldest_first(monkeypatch):
+    """A few huge requests in flight cannot take unbounded memory: past the byte cap the oldest kept
+    body is let go, and a body larger than the cap by itself is not kept."""
+    import prefixwise.litellm_callback as mod
+    body = {"model": "gpt-5.6", "messages": [{"role": "user", "content": "x" * 1000}]}
+    monkeypatch.setattr(mod, "STREAM_BODIES_BYTES", 2500)  # room for two of these bodies, not three
+    c = PrefixwiseCallback(recorder=_Spy())
+    for call in ("b1", "b2", "b3"):
+        c.log_pre_api_call("gpt-5.6", body["messages"], _kept_stream_kw(call, sent=body))
+    assert list(c._stream_bodies) == ["b2", "b3"]
+    huge = {"model": "gpt-5.6", "messages": [{"role": "user", "content": "x" * 3000}]}
+    c.log_pre_api_call("gpt-5.6", huge["messages"], _kept_stream_kw("huge", sent=huge))
+    assert list(c._stream_bodies) == ["b2", "b3"]
+    c.log_failure_event(_kept_stream_kw("b2"), None, None, None)
+    for call in ("b4", "b5"):  # the bytes let go are counted as free again
+        c.log_pre_api_call("gpt-5.6", body["messages"], _kept_stream_kw(call, sent=body))
+    assert list(c._stream_bodies) == ["b4", "b5"]
+
+
+def test_the_body_byte_cap_comes_from_the_environment():
+    # Read in a fresh interpreter: reloading the module here would redefine PrefixwiseCallback, and the
+    # instance LiteLLM already holds (old class) would then go unrecognised by other modules' fixtures.
+    import os
+    import subprocess
+    import sys
+
+    import prefixwise.litellm_callback as mod
+    assert mod.STREAM_BODIES_BYTES == 256 * 1024 * 1024
+    src = os.path.dirname(os.path.dirname(mod.__file__))
+    env = {**os.environ, "PREFIXWISE_LITELLM_BODY_BYTES": "1000000",
+           "PYTHONPATH": os.pathsep.join(filter(None, [src, os.environ.get("PYTHONPATH")]))}
+    read = ("import sys; sys.modules['litellm'] = None; import prefixwise.litellm_callback as m; "
+            "print(m.STREAM_BODIES_BYTES)")  # litellm blocked: the constant is all this needs
+    out = subprocess.run([sys.executable, "-c", read], env=env, capture_output=True, text=True, timeout=60)
+    assert out.stdout.strip() == "1000000", out.stderr
 
 
 async def _messages(base, session, turns, stream=False, model="anthropic/claude-haiku-5-5"):
