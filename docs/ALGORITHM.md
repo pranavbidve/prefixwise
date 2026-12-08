@@ -458,6 +458,8 @@ and nothing is cached until the markers are there too.
 | Engine evidence: the block where the read stopped was removed | `evicted`, confirmed |
 | Engine evidence: another cache served this request while the previous one still held the prefix | `routing_miss`, confirmed |
 | An OpenAI-compatible API that is not OpenAI, prompt under 1,024 tokens | `unknown` (its minimum is not known) |
+| An OpenAI-compatible API that is not OpenAI, the previous prompt under 1,024 tokens, and nothing read | `unknown`: the previous request may have been below the API's minimum, so nothing may have been cached for this one |
+| An OpenAI-compatible API that is not OpenAI, every read seen on the model a multiple of one step (the greatest common divisor of at least 3 reads, with two different values), the previous prompt shorter than one step, and nothing read | `below_min_prefix`, detail `read_step_inferred`: a cache that stores whole blocks of that step held none of it. Learned per provider and model by the collector, from the most recent 20,000 ledger rows at start and live after, like observed lifetimes. Not the smallest read: that is only an upper bound on the minimum (an app whose prompts are all long reads large amounts from a provider whose minimum is small), and equal reads say nothing of the step. Never applied to a change (section 2.2). Seen in a validation run (2026-12-08): a provider that read only 2,112 or 4,224 tokens, after prompts of 1,420 and 1,656 tokens |
 | Identical bytes within 60 seconds, less than half read | `retry_replay` |
 | Behind an engine, events show the stop block still resident in the cache that served it | `unknown`: not an eviction (the token prefix changed, e.g. template rendering) |
 | Behind several caches without deciding events | `unknown` |
@@ -703,7 +705,9 @@ Anthropic's request shape, and the Anthropic early-breakpoint case (each has han
 - **Thresholds.** "At least half of `R` read" separates a hit from a miss where the evidence is only
   usage; the read slack absorbs block rounding. A read between the two is a partial hit.
 - **Inferred causes can be wrong.** `routing_miss` on a hosted API and `evicted` behind one engine
-  without events are the best fit, marked inferred; events or diagnostics confirm them.
+  without events are the best fit, marked inferred; events or diagnostics confirm them. So is a
+  `below_min_prefix` with the detail `read_step_inferred`: the step is what the reads seen share, which a
+  provider whose reads happened to share a larger divisor would overstate (more reads shrink it).
 - **A conversation is known by its opening message, and a lane remembers 64 of them.** A request
   finds its previous turn by its opening message, per session and model. When it finds none, and its
   system prompt is the lane's, it is compared with the lane's latest turn:

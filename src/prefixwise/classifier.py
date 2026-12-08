@@ -208,6 +208,9 @@ class RequestSnapshot:
     # What this ledger has seen of the cache's lifetime on this provider and model
     # (prefixwise.lifetime.Observed), used only when no TTL is known for the request.
     observed_lifetime: object | None = None
+    # The step this provider has been seen to read its cache in on this model (prefixwise.lifetime.ReadStep),
+    # learned where its minimum is not known.
+    observed_read_step: object | None = None
     breakpoint_after_volatile: bool = False
     min_prefix_tokens: int | None = None
     # Gemini: the model the response says answered (`modelVersion`), when it names one. A deprecated id
@@ -257,6 +260,8 @@ class Classification:
 # a formatter or a serializer re-formatted it. The cause stays what the change is, since the model sees
 # other bytes and the cache misses from there; the detail says what to fix.
 WHITESPACE_ONLY = "whitespace_only"
+# The detail of a below_min_prefix inferred from the step the provider reads in (observed_read_step).
+READ_STEP_INFERRED = "read_step_inferred"
 # The detail of a model_switch the client did not make: the same model id answered by another model (#259).
 PROVIDER_SWITCHED = "provider_switched"
 WHITESPACE_NOTE = "only whitespace changed (a formatter or serializer re-formatting it?)"
@@ -372,6 +377,13 @@ FORGOTTEN_PARENT = ("this session's latest turn is no longer remembered here (PR
 UNSEEN_THREAD = ("a message thread's continue request: the start of its thread was not seen here (another "
                  "process, a restart, or a thread evicted from memory), so the conversation it continues is "
                  "not known and nothing about its history is judged")
+
+
+def unknown_minimum(snap: RequestSnapshot) -> bool:
+    """An API in OpenAI's shape that is not OpenAI (DeepSeek, OpenRouter's models, a gateway), not a self-hosted
+    engine, with no minimum the request states: its minimum cacheable length is not known here."""
+    return (snap.provider == "openai" and not snap.engine and snap.min_prefix_tokens is None
+            and not openai_model(snap.model))
 
 
 def _min_prefix(curr: RequestSnapshot) -> int | None:
@@ -979,8 +991,7 @@ def classify(prev: RequestSnapshot | None, curr: RequestSnapshot,
                               "Route each session to the same cache",
                               secondary, native_reason)
 
-    if (curr.provider == "openai" and not curr.engine and curr.min_prefix_tokens is None
-            and not openai_model(curr.model) and 0 < curr.prompt_tokens < OPENAI_MIN_PREFIX):
+    if unknown_minimum(curr) and 0 < curr.prompt_tokens < OPENAI_MIN_PREFIX:
         # Another API in OpenAI's shape (DeepSeek, Tencent, a gateway) caches by its own minimum, unknown here:
         # a short prompt that missed may simply be below it, so no retry, routing miss or minimum is claimed (live: DeepSeek cached nothing of a 239-token prompt
         # repeated three times).
@@ -988,6 +999,26 @@ def classify(prev: RequestSnapshot | None, curr: RequestSnapshot,
                               f"a {curr.prompt_tokens}-token prompt on an OpenAI-compatible API whose minimum "
                               "cacheable length is not known: it may be below that minimum",
                               secondary, native_reason)
+    if unknown_minimum(curr) and curr.cached_tokens == 0 and 0 < prev.prompt_tokens < OPENAI_MIN_PREFIX:
+        # The same for the previous request: if it was below the API's minimum, nothing was written for this
+        # one to read (validation, 2026-12-08: turns of 729 and 730 tokens on a free NVIDIA model, then zero reads).
+        return Classification(MissCause.UNKNOWN, None,
+                              f"the previous request was {prev.prompt_tokens:,} tokens, on an OpenAI-compatible API "
+                              "whose minimum cacheable length is not known: it may have been below that minimum, so "
+                              "nothing may have been cached for this request to read",
+                              secondary, native_reason)
+    step = curr.observed_read_step
+    if (step is not None and unknown_minimum(curr) and curr.cached_tokens == 0
+            and 0 < prev.prompt_tokens < step.tokens):
+        # The provider reads in whole steps of `step.tokens` on this model, as far as this ledger has seen: a
+        # previous request shorter than one step left nothing it could read (validation, 2026-12-08: a
+        # provider that read only 2,112 or 4,224 tokens, after prompts of 1,420 and 1,656).
+        return Classification(MissCause.BELOW_MIN_PREFIX, None,
+                              f"inferred: this provider has only been seen to read its cache in steps of "
+                              f"{step.tokens:,} tokens on this model (the greatest common divisor of {step.reads:,} "
+                              f"reads); the previous request, {prev.prompt_tokens:,} tokens, is shorter than one "
+                              "step, so none of it could have been cached: no routing miss is claimed",
+                              secondary, native_reason, detail=READ_STEP_INFERRED)
     # Identical replay within a short window is a retry, not a cache miss.
     if prev.blocks and curr.blocks and \
        [b.raw for b in prev.blocks] == [b.raw for b in curr.blocks] and \

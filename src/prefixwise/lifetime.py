@@ -31,8 +31,9 @@ can overstate the lifetime; the MIN_EVIDENCE-th longest hit, not the longest, li
 """
 from __future__ import annotations
 
+import math
 import threading
-from collections import defaultdict, deque
+from collections import OrderedDict, defaultdict, deque
 from dataclasses import dataclass
 
 MIN_EVIDENCE = 5        # turns on each side before a window is claimed
@@ -107,6 +108,66 @@ class LifetimeTracker:
         """Rows of (provider, model, gap_seconds, hit) from the ledger, oldest first."""
         for provider, model, gap, hit in rows:
             self.observe(provider, model, gap, bool(hit))
+
+
+# -- the step a provider reads its cache in --------------------------------------------------------------
+#
+# A provider that caches in blocks reads whole blocks: every cached-token count it reports is a multiple of
+# its block. The greatest common divisor of the reads seen is that block, or a multiple of it (more reads
+# shrink it toward the block). A prompt shorter than one block cannot have had any of it cached. Learned
+# where the provider's minimum is not known (the collector decides which reads it is given). Seen in a
+# validation run (2026-12-08): a free NVIDIA model on OpenRouter read 2,112 or 4,224 tokens, never anything else.
+#
+# Not the smallest read: that is only an upper bound on the minimum (an app whose prompts are all long reads
+# large amounts from a provider whose minimum is small). Equal reads say nothing of the step, so it is
+# trusted only after MIN_STEP_READS reads with at least two different values.
+
+MIN_STEP_READS = 3
+STEP_KEYS = 4096  # (provider, model) pairs kept, least recently seen dropped first
+
+
+@dataclass(frozen=True)
+class ReadStep:
+    tokens: int  # the greatest common divisor of the reads
+    reads: int
+
+
+class ReadStepTracker:
+    """Per (provider, model), the greatest common divisor of the reads seen and how many, in memory, bounded.
+    Thread-safe; seeded from the ledger when a collector starts."""
+
+    def __init__(self):
+        self._steps: OrderedDict = OrderedDict()  # key -> [gcd, reads, first read, varied]
+        self._lock = threading.Lock()
+
+    def observe(self, provider: str, model: str, read: int) -> None:
+        if not read or read <= 0:
+            return
+        key = (provider, model)
+        with self._lock:
+            got = self._steps.pop(key, None)
+            if got is None:
+                got = [read, 0, read, False]
+            got[0], got[1], got[3] = math.gcd(got[0], read), got[1] + 1, got[3] or read != got[2]
+            self._steps[key] = got
+            if len(self._steps) > STEP_KEYS:
+                self._steps.popitem(last=False)
+
+    def estimate(self, provider: str, model: str) -> ReadStep | None:
+        with self._lock:
+            got = self._steps.get((provider, model))
+        if got is None or got[1] < MIN_STEP_READS or not got[3]:
+            return None
+        return ReadStep(got[0], got[1])
+
+    def seed(self, rows) -> None:
+        """Rows of (provider, model, cached_tokens) from the ledger, oldest first."""
+        for provider, model, read in rows:
+            self.observe(provider, model, read)
+
+
+# The reads a collector learns the step from at start (the caller keeps only those it learns from).
+READ_SQL = "SELECT provider, model, cached_tokens FROM entries WHERE cached_tokens > 0 AND error IS NULL "
 
 
 # The rows the collector marked as evidence (ledger column lifetime_evidence, schema 8): 1 a hit

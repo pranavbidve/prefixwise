@@ -45,6 +45,8 @@ CAUSE_PLAIN = {
 # The why behind a cause (prefixwise.details), in words, with what to do where it is clear.
 DETAIL_PLAIN = {
     "ttl_shortened": "asked for a 1-hour cache but the entry was kept for 5 minutes",
+    "read_step_inferred": "inferred: shorter than one step of the cache, which this provider has only been seen to "
+                          "read in whole steps on that model, its minimum not being known",
     "lookback_exceeded": "more than 20 content blocks since the last cached point; add a breakpoint at the "
                          "start of each turn",
     "markers_ignored": "cache_control was sent but nothing was cached; check that no gateway strips the markers",
