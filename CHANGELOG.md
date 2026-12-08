@@ -1,5 +1,13 @@
 # Changelog
 
+## Unreleased
+
+**Before you upgrade** (from 0.14.0):
+- **Verdicts that change:** on an OpenAI-compatible API whose minimum cacheable length Prefixwise does not know (not OpenAI's own models), a request that read nothing after a previous request under 1,024 tokens is `unknown` ("may have been below the API's minimum"), and after a previous request shorter than one step of the provider's cache is `below_min_prefix` with the detail `read_step_inferred`. Both were `routing_miss`. Neither is waste, before or after. Rows already in a ledger keep their verdicts. A change (a reordered tool, an edited message) is never judged this way.
+
+**New:**
+- **The collector learns the step a provider reads its cache in**, where its minimum is not known: the greatest common divisor of the reads it reports, trusted after at least 3 reads with two different values (equal reads say nothing of the step), seeded from the most recent 20,000 ledger rows at start like observed cache lifetimes. Not the smallest read, which is only an upper bound on a minimum. From a validation run on 2026-12-08: our coding agent through a Prefixwise sidecar and collector (containers) to a free NVIDIA model on OpenRouter, which read only 2,112 or 4,224 tokens; four turns that read nothing after prompts of 729 to 1,656 tokens were called routing misses.
+
 ## 0.14.0: 2026-12-08
 
 Fixes and additions from an audit of 0.13.2: ledger writes off the request path, a byte budget for the collector's snapshots and the LiteLLM callback's kept bodies, a warning for two writers on one ledger and for price rows that have ended, the byte range of a change inside a large system prompt or tool, OpenAI's 12-hour cache writes priced in the unread-write surcharge, GPT-6.2's top-level `instructions` billed uncached named as a finding, and what a history compaction cost: the tokens rewritten before the edit because of breakpoint placement, and whether it paid back. Gemini 3.8 Flash and 3.6 Flash are priced from 2027, and Vertex AI's 3.7 Flash and 3.5 Flash are priced.

@@ -23,13 +23,13 @@ import time
 from collections import OrderedDict
 
 from .classifier import (FORGOTTEN_PARENT, PROVIDER_SWITCHED, UNSEEN_PARENT, UNSEEN_THREAD, same_block, Classification, MissCause, RequestSnapshot, classify, first_divergence,
-                         instructions_after_input, served_all)
+                         instructions_after_input, openai_model, served_all, unknown_minimum)
 from .details import (Facts, detail_for, instructions_tokens, last_block_marked, last_marker_shared, marked_tokens,
                       shared_breakpoint)
 from .compaction import rebuild_for_turn
 from .diagnostics import AgreementScorer
 from .ledger import Ledger, LedgerEntry, avoidable_for_turn, held_for_turn, missed_for_turn, unread_write
-from .lifetime import LEDGER_SQL, LifetimeTracker
+from .lifetime import LEDGER_SQL, READ_SQL, LifetimeTracker, ReadStepTracker
 from .gemini import caches_implicitly as gemini_caches_implicitly
 from .pricing import (PriceTable, WarnOnce, azure_misnamed_warning, azure_passed_over_warning,
                       azure_priced_as, azure_substitution_warning, azure_zone, breakdown,
@@ -294,6 +294,18 @@ class Collector:
             self.lifetimes.seed(reversed(rows))
         except Exception as exc:  # noqa: BLE001 - start with nothing learned, and say so
             print(f"prefixwise: cache lifetimes not loaded from the ledger ({type(exc).__name__}: {exc})",
+                  file=sys.stderr)
+        # The step each provider reads its cache in, where its minimum is not known (prefixwise.lifetime
+        # ReadStepTracker), seeded from the same recent turns. (The ledger does not say which rows came from a
+        # self-hosted engine: one in the seed can only make the step smaller, so the rule fires less.)
+        self.read_steps = ReadStepTracker()
+        try:
+            with ledger.reader() as conn:
+                rows = conn.execute(READ_SQL + "AND provider = 'openai' ORDER BY id DESC LIMIT ?",
+                                    (SEED_ROWS,)).fetchall()
+            self.read_steps.seed(r for r in reversed(rows) if not openai_model(r[1]))
+        except Exception as exc:  # noqa: BLE001 - start with nothing learned, and say so
+            print(f"prefixwise: read steps not loaded from the ledger ({type(exc).__name__}: {exc})",
                   file=sys.stderr)
 
     # -- what the edge asks before a request goes out -----------------------------------------
@@ -638,6 +650,8 @@ class Collector:
                                ttl_seconds=rec.ttl_seconds, fork_parent_session_id=rec.fork_of,
                                session_id=session_id)
         curr.engine = rec.engine is not None
+        if unknown_minimum(curr):  # (before any verdict: an earlier point of the conversation is judged with it too)
+            curr.observed_read_step = self.read_steps.estimate(provider, rec.model)
         curr.engine_caches = rec.engine_caches
         curr.block_size = rec.engine_block
         # (Gemini: by the model that answered, `modelVersion`, where the response names one)
@@ -931,6 +945,8 @@ class Collector:
             self.ledger.record(entry, throttle=False)  # the caller applies backpressure outside the lock
             if lifetime_evidence is not None:  # only once written: a replay or a redelivery is not counted twice
                 self.lifetimes.observe(provider, rec.model, gap_seconds, hit=bool(lifetime_evidence))
+            if cached > 0 and not entry.error and unknown_minimum(curr):  # (likewise only once written)
+                self.read_steps.observe(provider, rec.model, cached)
             self.metrics.observe(entry)
             self.stats["records"] += 1
             if concurrent_verdict:

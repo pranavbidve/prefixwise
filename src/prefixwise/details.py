@@ -20,6 +20,10 @@ extended-thinking docs (Nov 2026), Claude Code / Codex / opencode / LiteLLM issu
                      22 positions past that write (20 per the docs, plus a margin for
                      how blocks are counted). Promotes routing_miss/unknown to
                      breakpoint_misplaced: an earlier breakpoint fixes it.
+  read_step_inferred (set by the classifier) below_min_prefix where the provider's minimum is not known: every
+                     read seen on the model is a multiple of one step (the greatest common divisor of at least
+                     3 reads, with two different values), and the previous request was shorter than one step,
+                     so none of it could have been cached. Inferred from the reads, not stated by the provider.
   host_restored      a hit (none) behind one self-hosted engine with KV events, where blocks of
                      the previous request that this read covered had been removed from the
                      GPU: the prefix came back from a host or offload tier (vLLM CPU offload,
