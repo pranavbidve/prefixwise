@@ -1,8 +1,8 @@
 # Changelog
 
-## Unreleased
+## 0.14.0: 2026-12-08
 
-Fixes from an audit: ledger writes off the request path, a byte budget for the collector's snapshots and the LiteLLM callback's kept bodies, a warning for two writers on one ledger and for price rows that have ended, the byte range of a change inside a large system prompt or tool, and OpenAI's 12-hour cache writes priced in the unread-write surcharge. Gemini 3.8 Flash and 3.6 Flash are priced from 2027, and Vertex AI's 3.7 Flash and 3.5 Flash are priced.
+Fixes and additions from an audit of 0.13.2: ledger writes off the request path, a byte budget for the collector's snapshots and the LiteLLM callback's kept bodies, a warning for two writers on one ledger and for price rows that have ended, the byte range of a change inside a large system prompt or tool, OpenAI's 12-hour cache writes priced in the unread-write surcharge, GPT-6.2's top-level `instructions` billed uncached named as a finding, and what a history compaction cost: the tokens rewritten before the edit because of breakpoint placement, and whether it paid back. Gemini 3.8 Flash and 3.6 Flash are priced from 2027, and Vertex AI's 3.7 Flash and 3.5 Flash are priced.
 
 **Before you upgrade** (from 0.13.2):
 - **Ledger schema 10 -> 11:** two columns, `divergence_offset` and `divergence_span`, added when a ledger is opened (docs/DATA.md has the `ALTER` for a ClickHouse table). Older rows keep empty values.
