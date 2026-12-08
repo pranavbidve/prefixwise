@@ -125,7 +125,7 @@ def test_a_schema_11_ledger_gains_the_instructions_uncached_columns(tmp_path):
 
 
 REBUILD_COLUMNS = ("rebuild_overhang_tokens", "rebuild_tokens", "rebuild_cost", "compaction_shrink_tokens",
-                   "compaction_saving_cost", "rebuild_basis")
+                   "compaction_saving_cost", "rebuild_basis", "cache_markers_from")
 
 
 def test_a_schema_12_ledger_gains_the_rebuild_columns(tmp_path):
@@ -149,12 +149,12 @@ def test_a_schema_12_ledger_gains_the_rebuild_columns(tmp_path):
     led = Ledger(str(path))
     led.record(entry(session_id="s", cause="tool_result_mutation", rebuild_overhang_tokens=2115,
                      rebuild_tokens=15545, rebuild_cost=0.0018, compaction_shrink_tokens=966,
-                     compaction_saving_cost=0.00001, rebuild_basis="measured"), at=2)
+                     compaction_saving_cost=0.00001, rebuild_basis="measured", cache_markers_from="litellm"), at=2)
     led.flush()
     with led.reader() as c:
         rows = c.execute(f"SELECT schema_version, {', '.join(REBUILD_COLUMNS)} FROM entries ORDER BY id").fetchall()
-    assert [tuple(r) for r in rows] == [(12, None, None, None, None, None, None),
-                                        (13, 2115, 15545, 0.0018, 966, 0.00001, "measured")]
+    assert [tuple(r) for r in rows] == [(12, None, None, None, None, None, None, None),
+                                        (13, 2115, 15545, 0.0018, 966, 0.00001, "measured", "litellm")]
 
 
 def test_rollup_by_cause():

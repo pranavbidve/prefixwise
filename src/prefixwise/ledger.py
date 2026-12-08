@@ -148,6 +148,9 @@ class LedgerEntry:
     compaction_shrink_tokens: int | None = None
     compaction_saving_cost: float | None = None
     rebuild_basis: str | None = None
+    # Schema 13: who placed the request's cache markers, when not the client ("litellm": LiteLLM's
+    # cache_control_injection_points, seen by the LiteLLM callback). Named in the rebuild overhang's fix.
+    cache_markers_from: str | None = None
     schema_version: int = SCHEMA_VERSION
 
 
@@ -318,7 +321,7 @@ _MIGRATIONS = {"task_id": "TEXT", "request_id": "TEXT", "completion_tokens": "IN
                "instructions_uncached_tokens": "INTEGER", "instructions_uncached_cost": "REAL",  # schema 12
                "rebuild_overhang_tokens": "INTEGER", "rebuild_tokens": "INTEGER", "rebuild_cost": "REAL",
                "compaction_shrink_tokens": "INTEGER", "compaction_saving_cost": "REAL",
-               "rebuild_basis": "TEXT"}  # schema 13
+               "rebuild_basis": "TEXT", "cache_markers_from": "TEXT"}  # schema 13
 
 _COLUMNS = [f.name for f in fields(LedgerEntry)]
 

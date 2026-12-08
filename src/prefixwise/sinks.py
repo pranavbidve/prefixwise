@@ -58,7 +58,8 @@ _LATER_COLUMNS = {"cost_cache_read": 7, "cost_input": 7, "cost_cache_write": 7, 
                   "divergence_offset": 11, "divergence_span": 11,
                   "instructions_uncached_tokens": 12, "instructions_uncached_cost": 12,
                   "rebuild_overhang_tokens": 13, "rebuild_tokens": 13, "rebuild_cost": 13,
-                  "compaction_shrink_tokens": 13, "compaction_saving_cost": 13, "rebuild_basis": 13}
+                  "compaction_shrink_tokens": 13, "compaction_saving_cost": 13, "rebuild_basis": 13,
+                  "cache_markers_from": 13}
 # ClickHouse: every later column is left out of a row while it is None.
 _CLICKHOUSE_OMIT_FROM = min(_LATER_COLUMNS.values())
 # JSONL: schema 7 to 9's keys have always been on every line, as null when empty, and a file's readers may

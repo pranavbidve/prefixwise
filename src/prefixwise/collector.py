@@ -517,20 +517,30 @@ class Collector:
         found = rebuild_for_turn(prev, curr, result.cause.value, [c.value for c in result.secondary])
         if found is None:
             return ""
+        overhang = found.overhang_tokens
+        if overhang is not None and result.legit is False:
+            # Waste: the cause's avoidable tokens already count what was cached and not read; the overhang is
+            # a part of them, never more
+            overhang = min(overhang, entry.avoidable_tokens)
         entry.rebuild_basis = found.basis
-        entry.rebuild_overhang_tokens, entry.rebuild_tokens = found.overhang_tokens, found.rebuild_tokens
+        entry.rebuild_overhang_tokens, entry.rebuild_tokens = overhang, found.rebuild_tokens
         entry.compaction_shrink_tokens = found.shrink_tokens
-        entry.rebuild_cost = self.prices.missed_cost(priced_model, found.rebuild_tokens, curr.prompt_tokens,
-                                                     curr.provider, usage)
-        entry.compaction_saving_cost = self.prices.read_cost(priced_model, found.shrink_tokens, curr.prompt_tokens)
-        if found.free or not found.overhang_tokens:  # (free: nothing was rewritten for where a breakpoint sat)
+        if found.rebuild_tokens is not None:
+            entry.rebuild_cost = self.prices.missed_cost(priced_model, found.rebuild_tokens, curr.prompt_tokens,
+                                                         curr.provider, usage)
+            entry.compaction_saving_cost = self.prices.read_cost(priced_model, found.shrink_tokens,
+                                                                 curr.prompt_tokens)
+        if found.free or not overhang:  # (free: nothing was rewritten for where a breakpoint sat)
             return ""
-        how = ("the read and write counts are the provider's; where the changed block starts is estimated from "
-               "block sizes" if found.basis == "measured" else "an estimate: the provider reported no cache writes")
+        how = ("an estimate: the read and write counts are the provider's, where the changed block starts is "
+               "estimated from block sizes" if found.basis == "measured" else
+               "an estimate: the provider reported no cache writes, and where the changed block starts is "
+               "estimated from block sizes")
+        part = " (part of this request's avoidable tokens, not added to them)" if result.legit is False else ""
         return (f"rebuild overhang: the cache was read up to {curr.cached_tokens:,} tokens, the last cached point "
-                f"at or before the first changed block, so about {found.overhang_tokens:,} unchanged tokens "
-                f"between it and the change were written again ({how}). A breakpoint just before the part that "
-                "changes, or the edit made after the cache has expired, would not rewrite them")
+                f"at or before the first changed block, so about {overhang:,} unchanged tokens between it and "
+                f"the change were written again{part} ({how}). A breakpoint just before the part that changes, "
+                "or the edit made after the cache has expired, would not rewrite them")
 
     def _declared(self, rec: TurnRecord) -> str | None:
         """The model a record says is declared behind its Azure deployment, when this collector's price
@@ -838,6 +848,7 @@ class Collector:
             task_id=rec.task_id, request_id=rec.request_id,
             completion_tokens=completion_tokens_of(provider, usage),
             fixes=",".join(rec.fixes_applied) or None,
+            cache_markers_from=rec.cache_markers_from,
             status=rec.status, api=rec.api, stream=rec.stream,
             uncached_tokens=parts.uncached_input,
             cache_write_tokens=parts.writes,

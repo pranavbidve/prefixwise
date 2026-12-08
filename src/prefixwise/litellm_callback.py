@@ -87,6 +87,7 @@ import urllib.parse
 from collections import OrderedDict
 
 from .converse import _anthropic_from_converse, _converse_blocks, _is_anthropic_body, _marked  # noqa: F401
+from .fingerprint import cache_markers
 from .gemini import base_model as gemini_base_model, field as gemini_field, is_gemini_body
 from .otel import provider_name
 from .sdk import Recorder
@@ -415,6 +416,19 @@ def _fetches_image(messages) -> bool:
         return False
 
     return any(isinstance(m, dict) and walk(m.get("content")) for m in messages or [])
+
+
+def _markers_injected(kwargs, sent) -> bool:
+    """LiteLLM placed the cache markers of the body it sent (its cache_control_injection_points): that body
+    carries markers, and either LiteLLM names its cache-control hook as the call's prompt integration
+    (`prompt_integration`, LiteLLM 1.112.2: the hook also replaces the `messages` callbacks get with the
+    marked ones, so they cannot be compared), or the caller's messages, system prompt and tools carry
+    none. Markers the caller placed, with no hook named, say nothing."""
+    if not isinstance(sent, dict) or not cache_markers(sent):
+        return False
+    if kwargs.get("prompt_integration") == "AnthropicCacheControlHook":
+        return True
+    return not cache_markers([kwargs.get("messages"), kwargs.get("system"), kwargs.get("tools")])
 
 
 def _text(content) -> str:
@@ -898,7 +912,8 @@ class PrefixwiseCallback(_Base):
                 payload = {"id": response.get("id"), "model": returned, "usage": shaped}
                 if isinstance(response.get("content"), list):  # a message thread's reply joins its conversation
                     payload["content"] = response["content"]
-                self.recorder.record("anthropic", body, payload, **common)
+                extra = {"cache_markers_from": "litellm"} if _markers_injected(kwargs, sent) else {}
+                self.recorder.record("anthropic", body, payload, **common, **extra)
             elif responses:  # OpenAI's Responses API, as LiteLLM sent it
                 body = dict(sent)
                 body.setdefault("model", model)

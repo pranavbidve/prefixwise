@@ -273,6 +273,41 @@ def test_the_body_litellm_sent_is_what_is_classified():
     assert provider == "anthropic" and body == sent  # injected breakpoints and every parameter included
 
 
+def test_markers_in_the_body_litellm_sent_and_none_in_the_callers_request_are_litellms():
+    """LiteLLM's cache_control_injection_points place markers after the caller's request: the body it sent
+    has them, the caller's messages have none. Then the record says LiteLLM placed them; markers the caller
+    placed (or a body without any) say nothing."""
+    sent = {"model": "claude-haiku-5-5", "system": [{"type": "text", "text": "s", "cache_control": {"type": "ephemeral"}}],
+            "messages": [{"role": "user", "content": [{"type": "text", "text": "hi"}]}]}
+    plain = [{"role": "system", "content": "s"}, {"role": "user", "content": "hi"}]
+    own = [{"role": "system", "content": [{"type": "text", "text": "s", "cache_control": {"type": "ephemeral"}}]},
+           {"role": "user", "content": "hi"}]
+    hook = {"prompt_integration": "AnthropicCacheControlHook"}  # (LiteLLM names its hook, and hands on marked messages)
+    got = []
+    for messages, body, extra in ((plain, sent, {}), (own, sent, {}),
+                                  (plain, {**sent, "system": [{"type": "text", "text": "s"}]}, {}), (own, sent, hook)):
+        spy = _Spy()
+        PrefixwiseCallback(recorder=spy)._record(_kwargs(messages=messages, additional_args={"complete_input_dict": body},
+                                                         **extra),
+                                                 _response({"prompt_tokens": 10, "completion_tokens": 1}), None, None)
+        got.append(spy.calls[0][3].get("cache_markers_from"))
+    assert got == ["litellm", None, None, "litellm"]
+
+
+def test_litellms_injected_breakpoints_are_named_on_the_row(base, cb):
+    """With real LiteLLM and its cache_control_injection_points: the row records who placed the markers."""
+    call(base, "anthropic/claude-haiku-5-5", [{"role": "system", "content": SYSTEM + "injected"},
+                                              {"role": "user", "content": "hi"}],
+         cache_control_injection_points=[{"location": "message", "role": "system"}], litellm_session_id="inj")
+    call(base, "anthropic/claude-haiku-5-5",
+         [{"role": "system", "content": [{"type": "text", "text": SYSTEM + "own", "cache_control": {"type": "ephemeral"}}]},
+          {"role": "user", "content": "hi"}], litellm_session_id="own")
+    rows(cb, 2)
+    with cb.recorder.ledger.reader() as c:
+        got = dict(c.execute("SELECT session_id, cache_markers_from FROM entries").fetchall())
+    assert got == {"inj": "litellm", "own": None}
+
+
 def test_claude_on_bedrock_is_classified_by_anthropics_rules():
     spy = _Spy()
     c = PrefixwiseCallback(recorder=spy)

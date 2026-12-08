@@ -10,10 +10,21 @@ On the turn whose cause is a history edit (`history_edit`, `compaction_rewrite`,
 (never prompt text):
 
 - the rebuild overhang: tokens before the first changed block that were written again instead of
-  read, because no cached point sat closer to the change;
+  read, because no cached point sat closer to the change. Only where the request carries breakpoints
+  (cache_control): an automatic cache (OpenAI, Gemini) stops where Prefixwise cannot see, so there it
+  is unknown;
 - the rebuild: every token of what the previous turn had cached that was written again (the overhang,
   then the edited part as it now is);
 - the shrink: how much smaller the prompt is after the edit, which every later turn reads less of.
+
+Every one of them is an estimate: where the changed block starts, and the shrink, come from the
+blocks' sizes. `basis` says what the rest stands on: `measured` (the provider's read and write counts),
+`estimate` (a read count but no write count: what the previous turn held is taken to be its whole
+prompt) or `unknown` (no read count: where the rebuild started is not known, and nothing is figured).
+
+On a wasteful edit (`history_edit`, `tool_result_mutation`) the rebuild is also what the cause's
+avoidable tokens count: the collector caps the overhang at them, and the report shows it as a part of
+them, never added to them.
 
 `settle` then weighs, over the later turns of the session, the saving per turn (shrink x read rate)
 against the one-time premium (rebuild x (write rate - read rate)). An edit made after the cache had
@@ -29,20 +40,18 @@ from .classifier import RequestSnapshot, same_block
 from .details import TEXT_BYTES_PER_TOKEN  # (more bytes a token means images or documents: no estimate)
 
 EDIT_CAUSES = ("history_edit", "compaction_rewrite", "tool_result_mutation")
-# How the figures were found: the read and write come from the provider's usage (what the cache held
-# before is the previous turn's read plus write), or, without a write count, what it held is taken to be
-# the previous turn's whole prompt. Where the changed block starts, and the shrink, are estimated from
-# block sizes either way.
-MEASURED, ESTIMATE = "measured", "estimate"
+MEASURED, ESTIMATE, UNKNOWN = "measured", "estimate", "unknown"
 
 
 @dataclass
 class Rebuild:
-    overhang_tokens: int | None  # None when free: nothing was rewritten because of where breakpoints sat
-    rebuild_tokens: int
+    # None: unknown (no breakpoints visible, or no read count), or nothing rewritten for where a
+    # breakpoint sat (`free`)
+    overhang_tokens: int | None
+    rebuild_tokens: int | None  # None: unknown (no read count)
     shrink_tokens: int
     basis: str
-    free: bool = False
+    free: bool = False  # the cache had expired before the edit: no overhang and no premium
 
 
 def _first_changed(prev: list, curr: list) -> int | None:
@@ -53,15 +62,26 @@ def _first_changed(prev: list, curr: list) -> int | None:
     return len(curr) if len(prev) > len(curr) else None
 
 
+def _run(prev: list, curr: list, end: int, most: int) -> int:
+    """How many of the previous turn's last blocks, in order, this request has just before `end`."""
+    t = 0
+    while t < most and prev[-1 - t].role == curr[end - 1 - t].role and same_block(prev[-1 - t], curr[end - 1 - t]):
+        t += 1
+    return t
+
+
 def _old_end(prev: list, curr: list, k: int) -> int:
-    """Where the previous turn's content ends in this request (the blocks after it are new): just after
-    the previous turn's last block, where this request still has it after the change; otherwise as many
-    blocks as the previous turn had (an edit that shortened blocks in place, the last one among them)."""
-    last = prev[-1]
-    for j in range(len(curr) - 1, k - 1, -1):
-        if curr[j].role == last.role and same_block(curr[j], last):
-            return j + 1
-    return min(len(curr), len(prev))
+    """Where the previous turn's content ends in this request (the blocks after it are new): the place
+    after the change where the longest run of the previous turn's last blocks ends, in their order (a
+    message the harness repeats every turn, "continue", matches the new end too, but only as a run of one);
+    the earliest such place on a tie. With none (the previous turn's last block was itself edited), as many
+    blocks as the previous turn had."""
+    best, at = 0, min(len(curr), len(prev))
+    for end in range(k + 1, len(curr) + 1):
+        t = _run(prev, curr, end, min(end - k, len(prev) - k))
+        if t > best:
+            best, at = t, end
+    return at
 
 
 def rebuild_for_turn(prev: RequestSnapshot | None, curr: RequestSnapshot, cause: str,
@@ -79,10 +99,11 @@ def rebuild_for_turn(prev: RequestSnapshot | None, curr: RequestSnapshot, cause:
     if k is None or not 0 < total <= TEXT_BYTES_PER_TOKEN * curr.prompt_tokens:
         return None
     per_byte = curr.prompt_tokens / total
-    at = int(sum(b.byte_length for b in curr.blocks[:k]) * per_byte)  # where the changed block starts
     end = _old_end(prev.blocks, curr.blocks, k)
     shrink = int((sum(b.byte_length for b in prev.blocks[k:]) - sum(b.byte_length for b in curr.blocks[k:end]))
                  * per_byte)
+    if not (prev.cache_reported and curr.cache_reported):
+        return Rebuild(None, None, shrink, UNKNOWN)
     measured = prev.write_reported and curr.write_reported
     basis = MEASURED if measured else ESTIMATE
     if free:
@@ -92,34 +113,48 @@ def rebuild_for_turn(prev: RequestSnapshot | None, curr: RequestSnapshot, cause:
     rebuild = max(0, held - max(0, shrink) - read)
     if measured:
         rebuild = min(rebuild, curr.cache_written)
-    overhang = min(max(0, at - read), rebuild)
-    return Rebuild(overhang, rebuild, shrink, basis)
+    if not curr.has_breakpoint:
+        return Rebuild(None, rebuild, shrink, basis)
+    at = int(sum(b.byte_length for b in curr.blocks[:k]) * per_byte)  # where the changed block starts
+    return Rebuild(min(max(0, at - read), rebuild), rebuild, shrink, basis)
 
 
-DEFAULT_TTL_SECONDS = 300.0  # a row that states no cache lifetime: Anthropic's default
-
-
-def settle(edit: dict, later: list[dict], now: float) -> dict:
+def settle(edit: dict, later: list[dict], now: float, observed=None) -> dict:
     """Did the edit on row `edit` pay for itself? Weighed over `later`, the later rows of its session on its
     model in time order (each with cause, cached_tokens, recorded_at and cache_ttl_seconds): every later
     turn that read from the cache saves `compaction_saving_cost` (the shrink at the read rate), against the
-    edit's one-time `rebuild_cost`. The run ends, and the account is settled, at the next history edit or
-    expiry, or once the cache has expired after the session's last turn (`now` past its lifetime).
+    edit's one-time `rebuild_cost`. A premium of 0 is paid back at once (after 0 later turns).
+
+    The run ends, and the account is settled, at the next history edit or expiry; or once the cache has
+    expired after the last of those turns: past its stated lifetime (`cache_ttl_seconds`) before `now`, or,
+    with none stated (OpenAI, Gemini), past the gap after which this ledger has seen it expire
+    (`observed`, prefixwise.lifetime.Observed: `cold_from`). Within the lifetime stated, or the one seen
+    to hold (`alive_up_to`), it is pending; otherwise whether it expired is not known.
 
     `status`: "free" (the cache had expired before the edit: no premium), "paid back" (after
     `paid_back_after` later turns), "not paid back" (settled short of it), "pending" (not settled yet),
-    "no shrink" (the edit did not shorten the prompt: nothing pays it back) or "unpriced"."""
+    "unknown" (not known whether the cache has expired since; or no read count), "no shrink" (the edit did
+    not shorten the prompt: nothing pays it back) or "unpriced". `break_even_turns`: the later turns the
+    premium takes to pay back at the saving per turn; None when the saving is 0 (it never does)."""
     premium, saving = edit.get("rebuild_cost"), edit.get("compaction_saving_cost")
     free = edit.get("cause") == "ttl_expired"
     out = {"status": None, "later_turns": 0, "paid_back_after": None, "saved_usd": None,
            "break_even_turns": None}
+    if edit.get("rebuild_basis") == UNKNOWN:
+        out["status"] = UNKNOWN
+        return out
     if (edit.get("compaction_shrink_tokens") or 0) <= 0:
         out["status"] = "no shrink"
         return out
     if premium is None or saving is None:
         out["status"] = "unpriced"
         return out
-    out["break_even_turns"] = 0 if free or not premium else math.ceil(premium / saving) if saving > 0 else None
+    if free or premium <= 0:
+        out["break_even_turns"] = 0
+    elif saving > 0:
+        out["break_even_turns"] = math.ceil(premium / saving)
+    if not free and premium <= 0:
+        out["paid_back_after"] = 0
     saved, turns, settled = 0.0, 0, False
     last = edit
     for row in later:
@@ -131,12 +166,26 @@ def settle(edit: dict, later: list[dict], now: float) -> dict:
             continue
         turns += 1
         saved += saving
-        if out["paid_back_after"] is None and saved >= premium:
+        if not free and out["paid_back_after"] is None and saving > 0 and saved >= premium:
             out["paid_back_after"] = turns
-    if not settled:
-        ttl = last.get("cache_ttl_seconds") or DEFAULT_TTL_SECONDS
-        settled = last.get("recorded_at") is not None and now - last["recorded_at"] > ttl
     out["later_turns"], out["saved_usd"] = turns, round(saved, 8)
+    expired = settled or _expired_since(last, now, observed)
     out["status"] = ("free" if free else "paid back" if out["paid_back_after"] is not None
-                     else "not paid back" if settled else "pending")
+                     else "not paid back" if expired else "pending" if expired is False else UNKNOWN)
     return out
+
+
+def _expired_since(last: dict, now: float, observed) -> bool | None:
+    """Has the cache expired since the row `last`? True, False, or None when that is not known."""
+    at = last.get("recorded_at")
+    if at is None:
+        return None
+    idle, ttl = now - at, last.get("cache_ttl_seconds")
+    if ttl:
+        return idle > ttl
+    cold, alive = getattr(observed, "cold_from", None), getattr(observed, "alive_up_to", None)
+    if cold is not None and idle >= cold:
+        return True
+    if alive is not None and idle <= alive:
+        return False
+    return None

@@ -81,10 +81,11 @@ def mark(block: dict) -> dict:
     return {**block, "cache_control": {"type": "ephemeral"}}
 
 
-def history(rounds: int, compacted: tuple = (), before: int | None = None) -> list[dict]:
+def history(rounds: int, compacted: tuple = (), before: int | None = None, nudge: bool = False) -> list[dict]:
     """A coding agent's conversation after `rounds` tool calls, its last block marked (the moving
     breakpoint). `compacted`: the tool results (1-based) shortened to a stub. `before`: also mark the
-    tool call just before that tool result, the breakpoint placed before the part that gets compacted."""
+    tool call just before that tool result, the breakpoint placed before the part that gets compacted.
+    `nudge`: the harness sends the same "continue" message after every tool result."""
     msgs = [{"role": "user", "content": [{"type": "text", "text": "Fix the failing test in the handlers."}]}]
     for i in range(1, rounds + 1):
         call = {"type": "tool_use", "id": f"toolu_{i:02d}", "name": "read_file", "input": {"path": f"src/h{i}.py"}}
@@ -92,13 +93,15 @@ def history(rounds: int, compacted: tuple = (), before: int | None = None) -> li
                   "content": COMPACTED if i in compacted else TOOL_OUT}
         msgs += [{"role": "assistant", "content": [mark(call) if i == before else call]},
                  {"role": "user", "content": [result]}]
+        if nudge:
+            msgs.append({"role": "user", "content": [{"type": "text", "text": "continue"}]})
     msgs[-1] = {**msgs[-1], "content": [mark(msgs[-1]["content"][-1])]}
     return msgs
 
 
-def body(rounds: int, compacted: tuple = (), before: int | None = None) -> dict:
+def body(rounds: int, compacted: tuple = (), before: int | None = None, nudge: bool = False) -> dict:
     return {"model": HAIKU, "max_tokens": 64, "system": [mark({"type": "text", "text": SYS})],
-            "messages": history(rounds, compacted, before)}
+            "messages": history(rounds, compacted, before, nudge)}
 
 
 def session(before: int | None = None, later: int = 0, compacted: tuple = (3,)):
@@ -165,12 +168,47 @@ def test_a_breakpoint_just_before_the_compacted_part_leaves_almost_no_overhang()
 def test_the_report_shows_the_overhang_and_the_fix():
     proxy, upstream, (_, _, edit) = session()
     found = findings(proxy.ledger)
-    (c,) = found["compactions"]
+    (c,) = found["history_edits"]
     assert (c["session"], c["cause"], c["overhang_tokens"], c["basis"]) == (
         "s", "tool_result_mutation", edit.rebuild_overhang_tokens, "measured")
     text = render(found)
-    assert f"{edit.rebuild_overhang_tokens:,}" in text and "rebuild overhang" in text
+    assert f"{edit.rebuild_overhang_tokens:,}" in text and "Rebuild overhang" in text
     assert "breakpoint just before the part" in text and "after the cache has expired" in text
+    assert "cache_control_injection_points" not in text  # (no sign that LiteLLM placed the markers)
+
+
+def test_on_a_wasteful_edit_the_overhang_is_part_of_the_avoidable_tokens_never_added_to_them():
+    """A `tool_result_mutation` is waste: its avoidable tokens are what the previous turn held that this
+    turn did not read, and the overhang is a part of them. The report says so and adds nothing."""
+    proxy, _, (_, _, edit) = session()
+    assert 0 < edit.rebuild_overhang_tokens <= edit.avoidable_tokens
+    (c,) = findings(proxy.ledger)["history_edits"]
+    assert c["within_avoidable"] is True
+    text = render(findings(proxy.ledger))
+    assert (f"of the avoidable tokens above, about {edit.rebuild_overhang_tokens:,} were rewritten before the edit "
+            "because of breakpoint placement") in text and "not added to them" in text
+    assert findings(proxy.ledger)["summary"]["avoidable_tokens"] == edit.avoidable_tokens
+
+
+def test_the_overhang_never_exceeds_what_the_previous_turn_had_cached():
+    """The previous turn's last breakpoint was on tool call 2, so the cache held the history only up to
+    there; this turn's breakpoints (system prompt, last message) read the system prompt alone. From the
+    read to the change at tool result 3 is about 2,100 tokens, but only what was cached could be rewritten:
+    the overhang stays within the avoidable tokens, what was cached and not read."""
+    upstream = AnthropicCache()
+    proxy = PrefixwiseProxy(upstream_url="http://unused.invalid", api_key="k")
+    proxy._forward = upstream
+    proxy.handle("anthropic", body(15), S)
+    early = body(16, before=2)
+    early["messages"][-1] = {**early["messages"][-1],
+                             "content": [{k: v for k, v in early["messages"][-1]["content"][-1].items()
+                                          if k != "cache_control"}]}
+    proxy.handle("anthropic", early, S)
+    edit = proxy.handle("anthropic", body(17, compacted=(3,)), S)[1]
+    tokens = upstream.tokens(body(17, compacted=(3,)))
+    assert edit.cause == "tool_result_mutation" and edit.cached_tokens == tokens[0]
+    assert edit.avoidable_tokens == sum(tokens[1:5])  # what was cached after the read: up to tool call 2
+    assert edit.rebuild_overhang_tokens <= edit.avoidable_tokens < sum(tokens[1:7])
 
 
 MANY = tuple(range(3, 16))  # tool results 3 to 15 cleared, the newest kept
@@ -183,7 +221,7 @@ def test_a_compaction_that_frees_more_than_it_rewrites_pays_back_and_a_breakpoin
     3,900 tokens) and pays back after 4 later turns; with a breakpoint kept before the compacted part it
     rewrites about 1,800, and pays back after 2."""
     proxy, upstream, rows = session(before=before, later=8, compacted=MANY)
-    (c,) = findings(proxy.ledger)["compactions"]
+    (c,) = findings(proxy.ledger)["history_edits"]
     expected = payback_turns(upstream, rows[2], before, MANY)
     assert expected == (4 if before is None else 2)
     assert (c["status"], c["paid_back_after"]) == ("paid back", expected)
@@ -203,12 +241,12 @@ def test_a_compaction_that_frees_little_is_pending_until_the_cache_expires_and_t
     about 15,500 tokens to read about 970 fewer a turn: break-even after about 185 later turns. Two later
     turns read from the cache, and the account stays open; once the session's cache expires it is settled."""
     proxy, upstream, rows = session(later=2)
-    (c,) = findings(proxy.ledger)["compactions"]
+    (c,) = findings(proxy.ledger)["history_edits"]
     assert (c["status"], c["later_turns"], c["paid_back_after"]) == ("pending", 2, None)
     assert c["break_even_turns"] == pytest.approx(payback_turns(upstream, rows[2]), abs=2)
     expire(proxy, upstream)
     assert proxy.handle("anthropic", body(20, compacted=(3,)), S)[1].cause == "ttl_expired"
-    (c,) = findings(proxy.ledger)["compactions"]
+    (c,) = findings(proxy.ledger)["history_edits"]
     assert (c["status"], c["later_turns"]) == ("not paid back", 2)
     assert "not paid back: 2 later turns read from the cache" in render(findings(proxy.ledger))
 
@@ -226,14 +264,15 @@ def test_a_compaction_made_after_the_cache_expired_is_free():
     assert (edit.cause, edit.secondary_causes) == ("ttl_expired", "tool_result_mutation")
     assert (edit.rebuild_overhang_tokens, edit.rebuild_tokens, edit.rebuild_cost) == (None, 0, 0.0)
     proxy.handle("anthropic", body(18, compacted=MANY), S)
-    (c,) = findings(proxy.ledger)["compactions"]
+    (c,) = findings(proxy.ledger)["history_edits"]
     assert (c["status"], c["later_turns"], c["break_even_turns"]) == ("free", 1, 0)
     assert c["shrink_tokens"] == pytest.approx(12_584, rel=0.05)
     assert "free: made after the cache had expired" in render(findings(proxy.ledger))
 
 
 def row(cause, cached=1000, **kw):
-    return LedgerEntry(session_id="s", agent_id="a", provider="anthropic", model=kw.pop("model", HAIKU),
+    return LedgerEntry(session_id=kw.pop("session_id", "s"), agent_id="a", provider="anthropic",
+                       model=kw.pop("model", HAIKU),
                        cause=cause, prompt_tokens=5000, cached_tokens=cached, avoidable_tokens=0,
                        avoidable_cost=None, cache_ttl_seconds=300.0, **kw)
 
@@ -249,12 +288,12 @@ def test_the_next_edit_settles_the_account_and_only_reads_of_the_cache_on_the_sa
                             row("none", model="claude-opus-5-5"), row("unknown", cached=0), row("none"),
                             row("compaction_rewrite", **edit)], start=1):
         led.record(r, at=at)
-    first, second = findings(led, until=100)["compactions"]
+    first, second = findings(led, until=100)["history_edits"]
     assert (first["turn"], first["status"], first["later_turns"], first["break_even_turns"]) == (
         2, "not paid back", 2, 3)
     assert first["saved_usd"] == pytest.approx(0.001)
     assert (second["turn"], second["status"], second["later_turns"]) == (7, "pending", 0)
-    assert findings(led, until=1000)["compactions"][1]["status"] == "not paid back"  # its cache has expired since
+    assert findings(led, until=1000)["history_edits"][1]["status"] == "not paid back"  # its cache has expired since
 
 
 class OpenAICache:
@@ -288,10 +327,11 @@ def openai_body(rounds: int, compacted: tuple = ()) -> dict:
     return {"model": "gpt-5.6-terra", "messages": msgs}
 
 
-def test_without_a_cache_write_count_the_figures_are_labelled_an_estimate():
-    """OpenAI caches automatically up to the change, in 128-token blocks: the overhang is under a block (give
-    or take the estimate of where the change starts), and with no cache-write count in the usage what the
-    previous turn held is taken as its whole prompt, so the row says `estimate`."""
+def test_where_no_breakpoints_are_visible_the_overhang_is_unknown_and_the_rest_an_estimate():
+    """OpenAI caches automatically, with no cache_control: where its cache stops is not Prefixwise's to see,
+    so the overhang is unknown and no breakpoint fix is printed. The rebuild and the shrink stand, from the
+    read count and block sizes; with no cache-write count, what the previous turn held is taken as its whole
+    prompt, so the row says `estimate`."""
     upstream = OpenAICache()
     proxy = PrefixwiseProxy(upstream_url="http://unused.invalid", api_key="k")
     proxy._forward = upstream
@@ -299,6 +339,123 @@ def test_without_a_cache_write_count_the_figures_are_labelled_an_estimate():
         proxy.handle("openai", openai_body(n), S)
     edit = proxy.handle("openai", openai_body(17, compacted=(3,)), S)[1]
     assert edit.cause == "tool_result_mutation" and edit.rebuild_basis == "estimate"
-    assert edit.rebuild_overhang_tokens < 128 + 0.02 * edit.prompt_tokens
-    (c,) = findings(proxy.ledger)["compactions"]
-    assert c["basis"] == "estimate"
+    assert edit.rebuild_overhang_tokens is None and edit.rebuild_tokens > 0 and edit.compaction_shrink_tokens > 0
+    assert "rebuild overhang" not in edit.evidence
+    (c,) = findings(proxy.ledger)["history_edits"]
+    assert (c["basis"], c["overhang_tokens"], c["fix"]) == ("estimate", None, None)
+    assert c["labels"]["shrink_tokens"] == "estimate" and c["labels"]["cached_tokens"] == "measured"
+    text = render(findings(proxy.ledger))
+    assert "overhang unknown" in text and "cache_control breakpoint" not in text
+
+
+def test_without_a_read_count_nothing_is_figured():
+    """A server that reports no cached-token count: where the rebuild started is not known, so every figure
+    is unknown (`rebuild_basis` unknown), and the report says so rather than guess."""
+    upstream = OpenAICache()
+
+    def unreported(*a, **k):
+        status, payload = upstream(*a, **k)
+        payload["usage"].pop("prompt_tokens_details")
+        return status, payload
+
+    proxy = PrefixwiseProxy(upstream_url="http://unused.invalid", api_key="k")
+    proxy._forward = unreported
+    for n in (15, 16):
+        proxy.handle("openai", openai_body(n), S)
+    edit = proxy.handle("openai", openai_body(17, compacted=(3,)), S)[1]
+    assert edit.rebuild_basis == "unknown"
+    assert (edit.rebuild_overhang_tokens, edit.rebuild_tokens, edit.rebuild_cost) == (None, None, None)
+    (c,) = findings(proxy.ledger)["history_edits"]
+    assert c["status"] == "unknown"
+
+
+def test_the_shrink_ends_where_the_previous_prompt_ended_when_its_last_message_comes_again():
+    """The harness ends every round with the same "continue" message, so the previous prompt's last block
+    is also this request's last. The compacted part ends at the previous prompt's end, not at the new
+    round's "continue": the shrink is the provider's count of what clearing 13 results removed."""
+    upstream = AnthropicCache()
+    proxy = PrefixwiseProxy(upstream_url="http://unused.invalid", api_key="k")
+    proxy._forward = upstream
+    for n in (15, 16):
+        proxy.handle("anthropic", body(n, nudge=True), S)
+    edit = proxy.handle("anthropic", body(17, compacted=MANY, nudge=True), S)[1]
+    was = upstream.tokens(body(16, nudge=True))
+    now = upstream.tokens(body(17, compacted=MANY, nudge=True))[:len(was)]
+    assert edit.cause == "tool_result_mutation"
+    assert edit.compaction_shrink_tokens == pytest.approx(sum(was) - sum(now), rel=0.05)
+
+
+EDIT = dict(rebuild_overhang_tokens=2000, rebuild_tokens=10_000, compaction_shrink_tokens=50_000,
+            rebuild_basis="measured")
+
+
+def ledger_of(*rows_at) -> Ledger:
+    led = Ledger(":memory:")
+    for at, r in rows_at:
+        led.record(r, at=at)
+    return led
+
+
+def test_break_even_and_turn_counts_read_as_numbers_and_agree():
+    """Worked examples. $0.0005 once against $0.0005 a turn: break-even after 1 later turn, paid back after
+    1 later turn. No premium at all (not an expiry: the read reached the change): paid back at once, before
+    any later turn. A saving too small to price ($0 a turn) never breaks even: no number is made up."""
+    led = ledger_of((1, row("tool_result_mutation", **EDIT, rebuild_cost=0.0005, compaction_saving_cost=0.0005)),
+                    (2, row("none")),
+                    (3, row("tool_result_mutation", session_id="t", **EDIT, rebuild_cost=0.0,
+                            compaction_saving_cost=0.0005)),
+                    (4, row("tool_result_mutation", session_id="u", **EDIT, rebuild_cost=0.0005,
+                            compaction_saving_cost=0.0)),
+                    (5, row("none", session_id="u")))
+    one, none, never = findings(led, until=100)["history_edits"]
+    assert (one["status"], one["paid_back_after"], one["break_even_turns"]) == ("paid back", 1, 1)
+    assert (none["status"], none["paid_back_after"], none["break_even_turns"]) == ("paid back", 0, 0)
+    assert (never["status"], never["paid_back_after"], never["break_even_turns"]) == ("pending", None, None)
+    text = render(findings(led, until=100))
+    assert "break-even after 1 later turn)" in text and "paid back after 1 later turn" in text
+    assert "paid back at once" in text and "None" not in text and "1 later turns" not in text
+
+
+GPT = "gpt-5.6-terra"
+
+
+def openai_row(cause, session="s", cached=1024, **kw):
+    return LedgerEntry(session_id=session, agent_id="a", provider="openai", model=GPT, cause=cause,
+                       prompt_tokens=5000, cached_tokens=cached, avoidable_tokens=0, avoidable_cost=None, **kw)
+
+
+@pytest.mark.parametrize("evidence, idle, status", [
+    (False, 100_000, "unknown"),  # no stated lifetime and none learned: whether the cache expired is not known
+    (True, 300, "pending"),  # within the lifetime this ledger has seen the cache hold
+    (True, 1200, "unknown"),  # between the longest hold seen and the shortest expiry seen
+    (True, 2000, "not paid back"),  # past the gap after which this ledger has seen it expire
+])
+def test_without_a_stated_lifetime_the_account_settles_by_the_learned_one(evidence, idle, status):
+    """OpenAI states no cache lifetime. Here the cache was seen to hold after 600 s idle five times and to
+    have gone after 1,800 s five times (prefixwise.lifetime)."""
+    learned = [(i, openai_row("none", session="l", gap_seconds=600.0, lifetime_evidence=1)) for i in range(5)]
+    learned += [(5 + i, openai_row("routing_miss", session="l", cached=0, gap_seconds=1800.0, lifetime_evidence=0))
+                for i in range(5)]
+    rows = (learned if evidence else []) + [
+        (20, openai_row("tool_result_mutation", rebuild_cost=0.01, compaction_saving_cost=0.0001,
+                        **{**EDIT, "rebuild_basis": "estimate"})),
+        (30, openai_row("none"))]
+    (c,) = findings(ledger_of(*rows), until=30 + idle)["history_edits"]
+    assert (c["status"], c["later_turns"]) == (status, 1)
+
+
+def test_an_edit_with_no_session_is_listed_but_not_settled():
+    """A row with no session id has no later turns that are known to be its own."""
+    led = ledger_of((1, row("tool_result_mutation", **EDIT, rebuild_cost=0.0005, compaction_saving_cost=0.0005,
+                            session_id=None)),
+                    (2, row("none", session_id=None)))
+    (c,) = findings(led, until=1000)["history_edits"]
+    assert (c["session"], c["status"], c["later_turns"]) == (None, "unknown", 0)
+
+
+def test_when_litellm_placed_the_markers_the_fix_names_its_injection_points():
+    led = ledger_of((1, row("tool_result_mutation", **EDIT, rebuild_cost=0.0005, compaction_saving_cost=0.0005,
+                            cache_markers_from="litellm")))
+    (c,) = findings(led, until=100)["history_edits"]
+    assert c["markers_from"] == "litellm" and "cache_control_injection_points" in c["fix"]
+    assert "cache_control_injection_points" in render(findings(led, until=100))
