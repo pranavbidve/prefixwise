@@ -151,6 +151,7 @@ def test_closed_pipe_exits_quietly(tmp_path):
     for i in range(400):
         led.record(LedgerEntry(session_id=f"s{i}", agent_id="a", provider="openai", model="m", cause="none",
                                prompt_tokens=10, cached_tokens=0, avoidable_tokens=0, avoidable_cost=None))
+    led.flush()  # another process reads it: it sees committed rows only (the writer thread commits them)
     cmd = f"{sys.executable} -m prefixwise report --by session_id --limit 400 --ledger {db} | head -1"
     out = subprocess.run(cmd, shell=True, capture_output=True, text=True,
                          env={"PYTHONPATH": str(__import__("pathlib").Path(__file__).resolve().parents[1] / "src"),
