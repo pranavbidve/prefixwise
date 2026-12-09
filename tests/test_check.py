@@ -453,6 +453,7 @@ def test_export_baseline_writes_the_file_and_check_picks_it_up_from_the_working_
     for i in range(3):
         led.record(entry(f"s{i}", "first_write"), at=1_700_000_000 + i * 3600)
         led.record(entry(f"s{i}", "none", cached=5000), at=1_700_000_000 + i * 3600 + 60)
+    led.flush()  # another process reads it: it sees committed rows only (the writer thread commits them)
     env = {**os.environ, "PYTHONPATH": SRC}
     r = subprocess.run([sys.executable, "-m", "prefixwise", "export", "--baseline", "--ledger", str(tmp_path / "prod.db")],
                        capture_output=True, text=True, env=env, timeout=60, cwd=tmp_path)
