@@ -1299,6 +1299,12 @@ def test_claude_codes_metadata_names_the_conversation_and_its_device_and_account
 # token fetch is replaced); nothing reaches Google.
 
 GEMINI = "gemini-4-neon"  # implicit caching; minimum 4,096 tokens; 1.1x off Vertex AI's global endpoint
+# For the explicit caches LiteLLM makes from cache_control (cachedContents): from 1.113.0 LiteLLM makes them only for
+# models its catalog says take them (supports_explicit_context_caching), and not for Gemini 4, which "caches
+# implicitly and rejects cachedContents" (litellm/llms/vertex_ai/context_caching); it then sends the request as
+# it is. A model that takes them, priced today and with a minimum of 1,024 tokens (GSYSTEM is under the 4,096 of
+# Gemini 3.6 and 3.8 Flash), keeps these tests about the explicit cache on any LiteLLM.
+GEMINI_EXPLICIT = "gemini-3.5-flash-lite"
 GSYSTEM = "You are a careful coding agent working in a large repository. " * 120
 GKEY = "dummy-gemini-key-not-a-secret"
 COUNTS = ("promptTokenCount", "cachedContentTokenCount", "candidatesTokenCount", "thoughtsTokenCount",
@@ -1630,7 +1636,7 @@ def test_a_stream_through_an_explicit_cache_with_a_tools_prompt_is_not_recorded(
     google.script = [gmeta(9_000, cached=6_000, out=55, tool_use=tool_use)]
     msgs = [{"role": "system", "content": [{"type": "text", "text": GSYSTEM, "cache_control": {"type": "ephemeral"}}]},
             {"role": "user", "content": "What is the weather in Paris?"}]
-    gcall(google, f"gemini/{GEMINI}", msgs, stream=True, tools=SEARCH_TOOL, litellm_session_id=f"g-cached{tool_use}")
+    gcall(google, f"gemini/{GEMINI_EXPLICIT}", msgs, stream=True, tools=SEARCH_TOOL, litellm_session_id=f"g-cached{tool_use}")
     [sent] = google.sent()
     assert sent.get("cachedContent") and not ({"tools"} & set(sent))  # the tools went into the cache
     if tool_use:
@@ -1728,7 +1734,7 @@ def test_an_explicit_cache_litellm_creates_is_judged_from_the_request_that_reads
     google.script = [meta]
     msgs = [{"role": "system", "content": [{"type": "text", "text": GSYSTEM, "cache_control": {"type": "ephemeral"}}]},
             {"role": "user", "content": "What changed in the parser?"}]
-    gcall(google, f"gemini/{GEMINI}", msgs, stream=stream, litellm_session_id=f"g-explicit{stream}")
+    gcall(google, f"gemini/{GEMINI_EXPLICIT}", msgs, stream=stream, litellm_session_id=f"g-explicit{stream}")
     creates = [b for m, p, b in google.requests if m == "POST" and p.split("?")[0].endswith("cachedContents")]
     assert len(creates) == 1  # LiteLLM created the cache
     [sent] = google.sent()
@@ -1738,9 +1744,9 @@ def test_an_explicit_cache_litellm_creates_is_judged_from_the_request_that_reads
     [row] = grows(cb, 1)  # the cache's creation is no row of its own
     assert row[4:7] == ("none", 8_000, 6_000)  # (a first request that read 6,000 of 8,000 is a hit)
     _, body, response, _ = recorded[0]
-    assert body == {**sent, "model": GEMINI}
+    assert body == {**sent, "model": GEMINI_EXPLICIT}
     assert {k: response["usageMetadata"].get(k) for k in COUNTS} == {k: meta.get(k) for k in COUNTS}
-    assert row[8] == pytest.approx(PRICES.request_cost(GEMINI, "gemini", meta))
+    assert row[8] == pytest.approx(PRICES.request_cost(GEMINI_EXPLICIT, "gemini", meta))
 
 
 def test_gemma_sent_natively_is_judged_by_geminis_rules(google, cb):
