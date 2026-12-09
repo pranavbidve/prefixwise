@@ -1,6 +1,8 @@
 # Changelog
 
-## Unreleased
+## 0.15.0: 2026-12-09
+
+From running Prefixwise on our own agents: what a conversation was waiting on before each request, and so why its cache expired (a tool by name, a message, a background job), grouped in the report; a first request that read the cache is a hit; avoidable tokens on providers that report no cache writes are said to be an upper bound; and a turn that read nothing after a prompt too short for the provider to cache is no longer called a routing miss. Validated with our coding agent through a Prefixwise sidecar and collector in containers: every one of 28 calls matched the provider's usage and an independent check.
 
 **Before you upgrade** (from 0.14.0):
 - **Ledger schema 13 -> 14:** one column, `waited_on`, added in place when a ledger is opened. Older rows leave it empty. **A ClickHouse table** needs it before the first row with a value arrives (docs/DATA.md has the `ALTER TABLE`); the JSONL and ClickHouse sinks send it only with a value.
