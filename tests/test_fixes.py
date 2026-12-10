@@ -63,6 +63,44 @@ def test_fixes_command_ranks_by_predicted_savings(tmp_path, capsys):
     assert "prefixwise serve --fix canonical_tools" in capsys.readouterr().out
 
 
+def test_the_advice_says_where_a_fix_flag_works(tmp_path, capsys):
+    """#184: wrap and LiteLLM users were told to pass a proxy flag they cannot use. Wherever a --fix is
+    named, one note says where it works and that elsewhere the change is the user's own."""
+    from prefixwise.fixes import FIX_WHERE
+
+    path = str(tmp_path / "l.db")
+    proxy = PrefixwiseProxy(ledger_path=path, mock=True)
+    msgs = [{"role": "user", "content": "q"}]
+    proxy.handle("openai", {"model": "m", "session_id": "s", "tools": [A, B], "messages": msgs})
+    proxy.handle("openai", {"model": "m", "session_id": "s", "tools": [B, A], "messages": msgs})
+    for command in (["fixes"], ["report"]):
+        main([*command, "--ledger", path])
+        out = capsys.readouterr().out
+        assert "--fix canonical_tools" in out and out.count(FIX_WHERE) == 1
+        assert "prefixwise.wrap" in FIX_WHERE and "LiteLLM" in FIX_WHERE and "your own code" in FIX_WHERE
+    # The report `prefixwise run` prints after a run: that user was behind the proxy, so no note.
+    from prefixwise.findings import findings, render
+    from prefixwise.ledger import Ledger
+    after_run = render(findings(Ledger(path)), command="run")
+    assert "prefixwise run --fix canonical_tools" in after_run and FIX_WHERE not in after_run
+    # Avoidable waste with no fix to name (history_edit has none): no note.
+    other = str(tmp_path / "o.db")
+    proxy = PrefixwiseProxy(ledger_path=other, mock=True)
+    system = [{"role": "system", "content": "You are careful. " * 300}]
+    first = [{"role": "user", "content": "q1 " * 200}, {"role": "assistant", "content": "a1 " * 200},
+             {"role": "user", "content": "q2"}]
+    proxy.handle("openai", {"model": "gpt-5", "session_id": "s", "messages": system + first})
+    edited = [{**first[0], "content": "Q1 " * 200}, *first[1:], {"role": "assistant", "content": "a2"},
+              {"role": "user", "content": "q3"}]
+    assert proxy.handle("openai", {"model": "gpt-5", "session_id": "s",
+                                   "messages": system + edited})[0]["cause"] == "history_edit"
+    for command in (["fixes"], ["report"]):
+        main([*command, "--ledger", other])
+        out = capsys.readouterr().out
+        assert "rewritten" in out.lower() or "history_edit" in out  # the waste is reported ...
+        assert FIX_WHERE not in out  # ... with no --fix, so no note
+
+
 def test_canonical_tools_is_proven_with_evidence(tmp_path, capsys):
     """E4 live 2026-11-06 passed; the status must cite the committed run."""
     from pathlib import Path

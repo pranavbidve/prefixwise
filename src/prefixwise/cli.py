@@ -208,6 +208,9 @@ def cmd_fixes(args) -> int:
             print(toggle)
         if r["evidence"]:
             print(f"   {r['status']}: {r['evidence']}")
+    if any(r["proxy_toggle"] for r in recs):
+        from .fixes import FIX_WHERE
+        print(f"\n{FIX_WHERE}")
     if fixed_requests:
         print("\nAlready active: " + ", ".join(f"{k} rewrote {v} requests" for k, v in fixed_requests.items()))
     if paid:
