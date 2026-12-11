@@ -115,7 +115,7 @@ flowchart LR
   conversation waited on (a label, or a tool's name). Never text.
   It is versioned, and a collector refuses a version it does not read; a field added later rides
   inside one an older collector already reads (`UNSPACED_TAG`, `SEGMENTS_TAG`, `INSTRUCTIONS_TAG`,
-  `WAITED_TAG` in a block's volatile kinds), so an edge can be upgraded before its collector.
+  `WAITED_TAG`, `WAIT_TOOL_TAG` in a block's volatile kinds), so an edge can be upgraded before its collector.
 - **The collector** (`collector.py`) owns the conversation state (lanes per session and model,
   Responses snapshots, per-session facts), compares each record with its conversation's previous
   turn, names the cause, scores it against the provider's reason, prices it and writes the ledger;
@@ -201,7 +201,7 @@ sequenceDiagram
 | `threads.py` | Anthropic message threads: each thread's conversation by response id, held in memory on the edge as compact JSON (an hour after its last use at most, LRU: `PREFIXWISE_THREAD_SECONDS`, `PREFIXWISE_THREADS`, `PREFIXWISE_THREAD_BYTES`), so a continue request is judged as the conversation it stands for; reads a server-side fallback's `fallback_message` entry |
 | `fingerprint.py` | splits a request into blocks in the provider's prefix order; `raw` (the content as sent), `canonical` (sorted keys, NFC, fixed separators), `masked` (dates, ids, numbers masked) and `unspaced` (whitespace inside strings removed) hashes; HMAC for all of them when a key is set |
 | `classifier.py` | `RequestSnapshot` → one `MissCause`, `legit` (waste or expected), evidence text, secondary causes |
-| `details.py` | sub-reasons (`ttl_shortened`, `lookback_exceeded`, `markers_ignored`, `sent_before_cache_written`, `shared_prefix_not_reused`, `thinking_stripped`, `cache_key_changed`, `host_restored`, `output_rerendered`, `session_header_dropped`, `volatile_prefix_at_start`), each with strict preconditions (`whitespace_only` and `read_step_inferred` come from `classifier.py`, `provider_switched` from `collector.py`) |
+| `details.py` | sub-reasons (`ttl_shortened`, `lookback_exceeded`, `markers_ignored`, `sent_before_cache_written`, `shared_prefix_not_reused`, `thinking_stripped`, `cache_key_changed`, `host_restored`, `output_rerendered`, `session_header_dropped`, `volatile_prefix_at_start`, `wait_tool_added`, `wait_outlasted_cache`), each with strict preconditions (`whitespace_only` and `read_step_inferred` come from `classifier.py`, `provider_switched` from `collector.py`) |
 | `diagnostics.py` | maps Anthropic's 6 and OpenAI's 9 native miss reasons onto the taxonomy; scores agreement (provider "no verdict" answers are not scored) |
 | `engines.py` | the engine join: `EngineEvents` (one vLLM cache), `SGLangEvents` (SGLang), `EngineFleet` (several caches: vLLM ranks or replicas, SGLang ranks) |
 | `fixes.py` | the opt-in fixes (`canonical_tools`, `auto_breakpoints`, `cache_key`), their evidence, and the fix advice per cause |

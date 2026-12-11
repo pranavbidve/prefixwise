@@ -64,6 +64,8 @@ DETAIL_PLAIN = {
     "whitespace_only": "only whitespace changed (a formatter or serializer re-formatting it?)",
     "provider_switched": "the same model id was answered by another model: the provider or a gateway switched it, "
                          "not the request",
+    "wait_tool_added": "the async tools wait tool was added to tools partway through the conversation",
+    "wait_outlasted_cache": "the cache expired before Claude's wait call (async tools) was answered",
 }
 
 

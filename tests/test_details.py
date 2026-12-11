@@ -474,3 +474,116 @@ def test_restart_detail_on_anthropic_needs_a_write_inside_the_prefix_and_yields_
     assert areq("a1", "2026-11-09T07:15:00Z") is None
     assert areq("a2", "2026-11-09T07:15:30Z") == "volatile_prefix_at_start"
     assert areq("a3", "2026-11-09T07:15:00Z") == "shared_prefix_not_reused"
+
+
+# -- async tools: wait_tool_added, wait_outlasted_cache -------------------------------
+# The wait tool's entry and a wait call as Anthropic's async tools docs show them (make-tool-calls-async,
+# read 2026-12-11): {"type": "wait_20261101", "name": "wait"}; a custom tool named `wait` is not it.
+
+WAIT_TOOL = {"type": "wait_20261101", "name": "wait", "max_wait_seconds": 600}
+
+
+def with_tools(b, extra):
+    return {**b, "tools": TOOLS + extra}
+
+
+def test_adding_the_wait_tool_partway_says_to_declare_it_on_the_first_request():
+    from prefixwise.findings import findings, render
+    p = proxy([a_usage(write5=6000), a_usage(write5=6100)])
+    turn(p, body([USER]))
+    e = turn(p, with_tools(body(MORE), [WAIT_TOOL]))
+    assert e.cause == "tool_catalog_change" and e.detail == "wait_tool_added" and e.legit
+    text = render(findings(p.ledger))
+    assert "the async tools wait tool was added to tools partway through the conversation" in text
+    assert "Fix: Declare the wait tool on the first request of the conversation" in text
+
+
+def test_wait_tool_added_false_positives():
+    # A custom tool named `wait` is not the wait tool.
+    p = proxy([a_usage(write5=6000), a_usage(write5=6100)])
+    turn(p, body([USER]))
+    custom = {"name": "wait", "description": "d", "input_schema": {"type": "object"}}
+    e = turn(p, with_tools(body(MORE), [custom]))
+    assert e.cause == "tool_catalog_change" and e.detail is None
+    # The wait tool was there from the first request; another tool was added.
+    p = proxy([a_usage(write5=6000), a_usage(write5=6100)])
+    turn(p, with_tools(body([USER]), [WAIT_TOOL]))
+    extra = {"name": "t9", "description": "d", "input_schema": {"type": "object"}}
+    e = turn(p, with_tools(body(MORE), [WAIT_TOOL, extra]))
+    assert e.cause == "tool_catalog_change" and e.detail is None
+
+
+RUN = {"role": "assistant", "content": [{"type": "tool_use", "id": "toolu_01", "name": "run_tests", "input": {}}]}
+RUNNING = {"role": "user", "content": [{"type": "tool_result", "tool_use_id": "toolu_01", "status": "running",
+                                        "content": "Started job 12. The tests are still running."}]}
+WAIT_CALL = {"role": "assistant", "content": [{"type": "tool_use", "id": "toolu_02", "name": "wait", "input": {}}]}
+ARRIVED = {"role": "user", "content": [
+    {"type": "tool_result", "tool_use_id": "toolu_02", "content": "A result arrived."},
+    {"type": "tool_result", "tool_use_id": "toolu_01", "content": "227 passed, 1 failed: test_login"}]}
+
+
+def async_session(tools, last):
+    p = proxy([a_usage(write5=6000), a_usage(write5=6100), a_usage(write5=6200)])
+    turn(p, with_tools(body([USER]), tools))
+    turn(p, with_tools(body([USER, RUN, RUNNING]), tools))
+    idle(p, 600)  # the application held the wait call past the 5-minute cache
+    return p, turn(p, with_tools(body([USER, RUN, RUNNING] + last), tools))
+
+
+def test_a_wait_that_outlasted_the_cache_says_to_keep_it_warm_with_max_tokens_0():
+    from prefixwise.findings import findings, render
+    p, e = async_session([WAIT_TOOL], [WAIT_CALL, ARRIVED])
+    assert e.cause == "ttl_expired" and e.detail == "wait_outlasted_cache" and e.legit
+    text = render(findings(p.ledger))
+    assert "the cache expired before Claude's wait call (async tools) was answered" in text
+    assert ("Fix: To keep the cache during a long wait, send the request that Claude answered with the wait call "
+            "again with max_tokens: 0 before the cache expires") in text
+    # A pre-warm must use the same thinking setting as the next request, and max_tokens: 0 refuses thinking type
+    # "enabled", so that conversation cannot keep its cache this way; the prompt-caching docs' alternative.
+    assert 'with thinking type "enabled" cannot keep its cache this way' in text
+    assert "use the 1-hour cache" in text
+
+
+def test_wait_outlasted_cache_false_positives():
+    # A custom tool named `wait`: no wait tool declared.
+    custom = {"name": "wait", "description": "d", "input_schema": {"type": "object"}}
+    _, e = async_session([custom], [WAIT_CALL, ARRIVED])
+    assert e.cause == "ttl_expired" and e.detail is None
+    # The wait tool is declared, but Claude ended its turn and the late result came on its own: no wait call.
+    late = {"role": "user", "content": [ARRIVED["content"][1]]}
+    _, e = async_session([WAIT_TOOL], [{"role": "assistant", "content": "The tests are running."}, late])
+    assert e.cause == "ttl_expired" and e.detail is None
+
+
+def test_the_wait_tool_facts_travel_where_an_older_collector_ignores_them():
+    import json
+
+    import pytest
+
+    from prefixwise.fingerprint import fingerprint_blocks
+    from prefixwise.records import RecordError, TurnRecord
+
+    def record(wait_tool=None):
+        rec = TurnRecord(provider="anthropic", api="messages", model=MODEL, session_id="s", agent_id="a",
+                         request_id="r", blocks=fingerprint_blocks([("tools", "t"), ("system", "s"), ("user", "u")]))
+        rec.facts.wait_tool = wait_tool
+        return rec
+
+    for value in ("declared", "answered"):
+        d = record(value).to_dict()
+        assert "wait_tool" not in d["facts"]  # a collector up to 0.15 refuses a facts key it does not know
+        assert d["blocks"][0]["volatile"][-1] == "wait-tool:" + value
+        back = TurnRecord.from_dict(json.loads(json.dumps(d)))
+        assert back.facts.wait_tool == value
+        assert not any(k.startswith("wait-tool:") for b in back.blocks for k in b.volatile)
+    assert not any(k.startswith("wait-tool:") for b in record().to_dict()["blocks"] for k in b["volatile"])
+    assert TurnRecord.from_dict(record().to_dict()).facts.wait_tool is None
+    refused = (
+        (record("declared"), lambda d: d["blocks"][0]["volatile"].append("wait-tool:declared")),  # twice
+        (record(), lambda d: d["blocks"][1]["volatile"].append("wait-tool:declared")),  # not on the first block
+        (record(), lambda d: d["blocks"][0]["volatile"].append("wait-tool:held")))  # not a value it can have
+    for rec, spoil in refused:
+        d = rec.to_dict()
+        spoil(d)
+        with pytest.raises(RecordError):
+            TurnRecord.from_dict(d)
