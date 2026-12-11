@@ -120,25 +120,29 @@ def _anthropic_text_blocks(role: str, value: object) -> object:
     [{"type": "text", "text": "x"}] render the same prompt. Clients switch
     between the two (a message gets list form while it carries the moving
     cache breakpoint, then reverts to a string), so fingerprint one form.
-    A plain text block is written in that form too, key order included: a
-    gateway that writes sorted keys sends {"text", "type"} (after its marker
-    is stripped), and the string it sends the next turn must hash the same."""
-    if role == "system" and isinstance(value, str):
-        return [{"type": "text", "text": value}]
-    if role == "system" and isinstance(value, list):
-        return [_plain_text_block(b) for b in value]
-    if isinstance(value, dict) and isinstance(value.get("content"), str):
-        return {**value, "content": [{"type": "text", "text": value["content"]}]}
-    if isinstance(value, dict) and isinstance(value.get("content"), list):
-        return {**value, "content": [_plain_text_block(b) for b in value["content"]]}
+    A block holding only its type and text is written in that form too, key
+    order included: a gateway that writes sorted keys sends {"text", "type"}
+    once its marker is stripped, and the string it sends the next turn must
+    hash the same (raw hashes see key order)."""
+    if role == "system":
+        return _text_content(value)
+    if isinstance(value, dict) and "content" in value:
+        return {**value, "content": _text_content(value["content"])}
     return value
 
 
-def _plain_text_block(block: object) -> object:
-    """A text block holding only its type and text, in the one key order a string is given."""
-    if isinstance(block, dict) and block.keys() == {"type", "text"} and block.get("type") == "text":
-        return {"type": "text", "text": block["text"]}
-    return block
+def _text_content(content: object) -> object:
+    """A string, or a list of blocks, in the one form Prefixwise fingerprints."""
+    if isinstance(content, str):
+        return [_text_block(content)]
+    if isinstance(content, list):
+        return [_text_block(b["text"]) if isinstance(b, dict) and b.keys() == {"type", "text"}
+                and b.get("type") == "text" else b for b in content]
+    return content
+
+
+def _text_block(text: object) -> dict:
+    return {"type": "text", "text": text}
 
 
 def _strip_cache_markers(value: object) -> object:

@@ -573,9 +573,10 @@ def test_moving_anthropic_breakpoint_is_not_a_history_edit():
 
 
 def _sorted_key_turns():
-    """A gateway that writes JSON with sorted keys (Nasiko's router, observed 2026-12-11) sends the
-    moving marker's block as {"cache_control", "text", "type"}, then the same message as a plain
-    string once the marker has moved on. Anthropic reads both as one text block."""
+    """Built by hand in the shape a gateway that writes JSON with sorted keys sends (Nasiko's LLM
+    Router, seen on 2026-12-11; these bodies are not the captured ones): the moving marker's block
+    as {"cache_control", "text", "type"}, then the same message as a plain string once the marker
+    has moved on. Anthropic reads both as one text block."""
     cc = {"type": "ephemeral"}
     system = [{"cache_control": cc, "text": "You are helpful. " * 200, "type": "text"}]
     t1 = {"max_tokens": 8, "messages": [{"content": [{"cache_control": cc, "text": "q1", "type": "text"}],
@@ -588,6 +589,7 @@ def _sorted_key_turns():
 
 
 def test_sorted_key_marker_block_then_a_string_is_not_a_change():
+    # A guard: it passed before the fix too (a cache read decides the verdict).
     payloads = [{"id": "m1", "usage": {"input_tokens": 10, "cache_read_input_tokens": 0,
                                        "cache_creation_input_tokens": 2000}},
                 {"id": "m2", "usage": {"input_tokens": 60, "cache_read_input_tokens": 2000,
@@ -605,6 +607,7 @@ def test_sorted_key_marker_block_then_a_string_is_not_a_change():
 
 
 def test_a_real_miss_after_a_sorted_key_marker_block_becomes_a_string_is_not_a_history_edit():
+    # A guard: it passed before the fix too.
     payloads = [{"id": "m1", "usage": {"input_tokens": 10, "cache_read_input_tokens": 0,
                                        "cache_creation_input_tokens": 2000}},
                 {"id": "m2", "usage": {"input_tokens": 10, "cache_read_input_tokens": 0,
@@ -625,6 +628,28 @@ def test_mock_reads_the_cache_after_a_sorted_key_marker_block_becomes_a_string()
     proxy, server, port = run_proxy()
     try:
         t1, t2 = _sorted_key_turns()
+        post(port, "/v1/messages", t1)
+        _, body, h = post(port, "/v1/messages", t2)
+        assert body["usage"]["cache_read_input_tokens"] > 0
+        assert h["X-Prefixwise-Cause"] == "none"
+    finally:
+        server.shutdown()
+
+
+def test_mock_reads_the_cache_after_a_string_becomes_a_sorted_key_marker_block():
+    # The other direction: a plain string, then the same message carrying the marker.
+    cc = {"type": "ephemeral"}
+    t1, _ = _sorted_key_turns()
+    t1 = {**t1, "messages": [{"content": "q1", "role": "user"},
+                             {"content": [{"text": "a1", "type": "text"}], "role": "assistant"},
+                             {"content": "q2", "role": "user"}]}
+    t2 = {**t1, "messages": [{"content": "q1", "role": "user"},
+                             {"content": [{"text": "a1", "type": "text"}], "role": "assistant"},
+                             {"content": [{"cache_control": cc, "text": "q2", "type": "text"}], "role": "user"},
+                             {"content": [{"text": "a2", "type": "text"}], "role": "assistant"},
+                             {"content": [{"cache_control": cc, "text": "q3", "type": "text"}], "role": "user"}]}
+    proxy, server, port = run_proxy()
+    try:
         post(port, "/v1/messages", t1)
         _, body, h = post(port, "/v1/messages", t2)
         assert body["usage"]["cache_read_input_tokens"] > 0

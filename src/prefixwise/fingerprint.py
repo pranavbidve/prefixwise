@@ -5,7 +5,11 @@ hashes per block:
 
 - ``raw``: SHA-256 (or HMAC) over the exact bytes as sent. This is the
   only hash that can see TOOL_RESERIALIZE, which is defined as
-  canonical-equal, raw-different.
+  canonical-equal, raw-different. One exception, for Anthropic messages
+  and system prompts: a string and a block holding only its type and text
+  are first written as one form (proxy._anthropic_text_blocks), since
+  Anthropic renders them as the same prompt, so their raw hash sees neither
+  that difference nor the order of those two keys.
 - ``canonical``: SHA-256 (or HMAC) over canonicalised bytes (sorted keys,
   fixed separators, NFC unicode). Whitespace between JSON tokens never
   counts (blocks are hashed from the parsed request), but whitespace
