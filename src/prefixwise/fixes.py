@@ -337,6 +337,15 @@ DETAIL_ADVICE: dict[str, str] = {
         "session from the body only, and a body field passes through sgl-router, which per sglang#47763 forwards "
         "only an allowlist of headers (should_forward_request_header), without x-session-id. SGLang PR #45620 would "
         "read the header when the body has no session_id; it is not merged."),
+    # Anthropic's async tools docs (async-tools-with-other-features, Prompt caching; read 2026-12-11).
+    "wait_tool_added": (
+        "Declare the wait tool on the first request of the conversation, and keep it on every later request "
+        "that sends tools. Adding it later changes tools, which invalidates the cache."),
+    "wait_outlasted_cache": (
+        "To keep the cache during a long wait, send the request that Claude answered with the wait call again "
+        "with max_tokens: 0 before the cache expires. A max_tokens: 0 request cannot set stream: true, thinking "
+        "type \"enabled\", output_config.format, or a tool_choice of tool or any (Anthropic's prompt-caching "
+        "docs, Pre-warming the cache)."),
 }
 
 

@@ -58,6 +58,11 @@ INSTRUCTIONS_TAG = "instructions:top-level"
 # refuses. Such a collector accepts the record and ignores the entry; a later one takes it back out. A label
 # from a fixed set or a tool's name (details.valid_waited_on), never text.
 WAITED_TAG = "waited:"
+# Anthropic's async wait tool (Facts.wait_tool and wait_answered, after 0.15.0) travels the same way: WAIT_TOOL_TAG +
+# "declared" (the request declares it) or "answered" (and its last message answers a wait call), in the `volatile`
+# list of the record's first block, never as facts keys, which a collector up to 0.15.0 refuses. A marker, never text.
+WAIT_TOOL_TAG = "wait-tool:"
+WAIT_TOOL_VALUES = ("declared", "answered")
 
 # Prompt-affecting request parameters the classifier compares (RequestSnapshot.params). A change
 # in one of these re-renders the prompt without changing any block.
@@ -215,6 +220,10 @@ class TurnRecord:
         waited = d["facts"].pop("waited_on", None)  # (after 0.14.0) in `volatile`: see WAITED_TAG
         if waited and valid_waited_on(waited) and d["blocks"]:
             d["blocks"][-1]["volatile"] = [*d["blocks"][-1]["volatile"], WAITED_TAG + waited]
+        wait_tool, answered = d["facts"].pop("wait_tool", False), d["facts"].pop("wait_answered", False)
+        if wait_tool and d["blocks"]:  # (after 0.15.0) in `volatile`: see WAIT_TOOL_TAG
+            d["blocks"][0]["volatile"] = [*d["blocks"][0]["volatile"],
+                                          WAIT_TOOL_TAG + ("answered" if answered else "declared")]
         return d
 
     @classmethod
@@ -237,6 +246,9 @@ class TurnRecord:
             raise RecordError("unknown facts field: instructions")  # sent in `volatile` only (INSTRUCTIONS_TAG)
         if isinstance(d.get("facts"), dict) and "waited_on" in d["facts"]:
             raise RecordError("unknown facts field: waited_on")  # sent in `volatile` only (WAITED_TAG)
+        for name in ("wait_tool", "wait_answered"):
+            if isinstance(d.get("facts"), dict) and name in d["facts"]:
+                raise RecordError(f"unknown facts field: {name}")  # sent in `volatile` only (WAIT_TOOL_TAG)
         try:
             blocks = [BlockFingerprint(**b) for b in d.get("blocks") or []]
             facts = Facts(**(d.get("facts") or {}))
@@ -282,6 +294,13 @@ class TurnRecord:
                 raise RecordError("the waited-on label is malformed, repeated, or not on the last block")
             facts.waited_on = tag[len(WAITED_TAG):]
             blocks[i].volatile = [k for k in blocks[i].volatile if k != tag]
+        marks = [(i, k) for i, b in enumerate(blocks) for k in b.volatile if k.startswith(WAIT_TOOL_TAG)]
+        if marks:  # the async wait tool, as an edge after 0.15.0 sends it (WAIT_TOOL_TAG)
+            (i, tag), = marks if len(marks) == 1 else [(None, None)]
+            if i != 0 or tag[len(WAIT_TOOL_TAG):] not in WAIT_TOOL_VALUES:
+                raise RecordError("the wait tool's marker is malformed, repeated, or not on the first block")
+            facts.wait_tool, facts.wait_answered = True, tag == WAIT_TOOL_TAG + "answered"
+            blocks[0].volatile = [k for k in blocks[0].volatile if k != tag]
         if d.get("vertex_location") is not None and not isinstance(d["vertex_location"], str):
             raise RecordError("record field 'vertex_location' must be a string")
         for name in ("azure_zone", "azure_model", "azure_deployment", "cache_markers_from"):

@@ -86,6 +86,15 @@ extended-thinking docs (Nov 2026), Claude Code / Codex / opencode / LiteLLM issu
                      so it might have been evicted anyway. Live (SGLang 0.5.23, Qwen2.5-1.5B, a
                      16,384-token pool flooded between turns): turn 2 read 4,000 of 4,012 tokens with
                      a body session_id and 3 of 4,012 without; with the flag off, 3 of 4,012 either way.
+  wait_tool_added    tool_catalog_change where this request declares Anthropic's async wait tool (a `tools`
+                     entry of type wait_20261101) and the previous turn did not. Anthropic's async tools docs
+                     (async-tools-with-other-features, Prompt caching, read 2026-12-11): adding it "changes
+                     `tools`, which invalidates the cache. Declare it on the first request."
+  wait_outlasted_cache
+                     ttl_expired where this request declares the wait tool and its last message answers a
+                     call named `wait` (with the wait tool declared, `tools` cannot also hold a custom tool of
+                     that name). The same docs: to keep the cache during a long wait, send the request that
+                     Claude answered with the wait call again with `max_tokens: 0` before the cache expires.
 """
 
 from __future__ import annotations
@@ -169,6 +178,15 @@ class Facts:
     # What the conversation was waiting on before this request (LedgerEntry.waited_on): read from its end
     # (`waited_on`). A label or a tool's name, never text.
     waited_on: str | None = None
+    # Anthropic async tools: the request declares the wait tool (a `tools` entry of type WAIT_TOOL_TYPE; a custom
+    # tool named `wait` is not it), and its last message answers a call to it (a tool_result for a `wait` call:
+    # with the wait tool declared, `tools` cannot also hold a custom tool of that name).
+    wait_tool: bool = False
+    wait_answered: bool = False
+
+
+# The wait tool's type, as Anthropic's async tools docs give it ("Always `wait_20261101`", read 2026-12-11).
+WAIT_TOOL_TYPE = "wait_20261101"
 
 
 # A tool's name as a waited_on label carries it: an identifier from the tool's definition. Anything else
@@ -273,6 +291,18 @@ def waited_on(provider: str, body: dict) -> str | None:
     return answered_tool(content, names) or ("message" if content else None)
 
 
+def _answers_wait(messages) -> bool:
+    """The last message is a user message with a tool_result for a call named `wait` (Anthropic Messages)."""
+    if not isinstance(messages, list) or not messages or not isinstance(messages[-1], dict) \
+            or messages[-1].get("role") != "user" or not isinstance(messages[-1].get("content"), list):
+        return False
+    waits = {b.get("id") for m in messages if isinstance(m, dict) and m.get("role") == "assistant"
+             and isinstance(m.get("content"), list)
+             for b in m["content"] if isinstance(b, dict) and b.get("type") == "tool_use" and b.get("name") == "wait"}
+    return any(isinstance(b, dict) and b.get("type") == "tool_result" and b.get("tool_use_id") in waits
+               for b in messages[-1]["content"])
+
+
 def _digest(data: bytes, key: bytes | None, length: int) -> str:
     """A digest for comparing only: keyed with the per-install key when there is one, so that what
     it was made from (a short message, a cache key, a salt) cannot be guessed from it."""
@@ -357,6 +387,9 @@ def body_facts(provider: str, body: dict, model: str = "", credential: str = "",
             f.nothink.append(_h(m, hmac_key))
         return f
     tools = body.get("tools") or []
+    f.wait_tool = any(isinstance(t, dict) and t.get("type") == WAIT_TOOL_TYPE for t in tools)
+    if f.wait_tool:
+        f.wait_answered = _answers_wait(body.get("messages"))
     f.server_tools = any(isinstance(t, dict) and t.get("type") and t.get("type") != "custom"
                          and "input_schema" not in t for t in tools)
     items = body.get("messages")
@@ -599,6 +632,16 @@ def detail_for(cause: str, prev: Facts | None, curr: Facts, *, prompt_tokens: in
         return None, "markers_ignored", (
             "cache_control was on the last block and the prompt far above any minimum, yet nothing was written "
             "or read: the markers did not reach a caching endpoint (a gateway stripping them?)")
+
+    if cause == "tool_catalog_change" and prev is not None and curr.wait_tool and not prev.wait_tool:
+        return None, "wait_tool_added", (
+            f"the async tools wait tool ({WAIT_TOOL_TYPE}) was added to tools partway through the conversation: "
+            "adding it changes tools, which invalidates the cache")
+
+    if cause == "ttl_expired" and curr.wait_tool and curr.wait_answered:
+        return None, "wait_outlasted_cache", (
+            "this request answers Claude's call to the async tools wait tool, and the cache expired before it was "
+            f"sent; this request {read}")
 
     if cold and cause in ("first_write", "fork_boundary") and curr.fanout_age is not None \
             and curr.fanout_age <= FANOUT_SECONDS:
