@@ -537,7 +537,11 @@ def test_a_wait_that_outlasted_the_cache_says_to_keep_it_warm_with_max_tokens_0(
     text = render(findings(p.ledger))
     assert "the cache expired before Claude's wait call (async tools) was answered" in text
     assert ("Fix: To keep the cache during a long wait, send the request that Claude answered with the wait call "
-            "again with max_tokens: 0 before the cache expires.") in text
+            "again with max_tokens: 0 before the cache expires") in text
+    # A pre-warm must use the same thinking setting as the next request, and max_tokens: 0 refuses thinking type
+    # "enabled", so that conversation cannot keep its cache this way; the prompt-caching docs' alternative.
+    assert 'with thinking type "enabled" cannot keep its cache this way' in text
+    assert "use the 1-hour cache" in text
 
 
 def test_wait_outlasted_cache_false_positives():
@@ -559,22 +563,23 @@ def test_the_wait_tool_facts_travel_where_an_older_collector_ignores_them():
     from prefixwise.fingerprint import fingerprint_blocks
     from prefixwise.records import RecordError, TurnRecord
 
-    def record(**facts):
+    def record(wait_tool=None):
         rec = TurnRecord(provider="anthropic", api="messages", model=MODEL, session_id="s", agent_id="a",
                          request_id="r", blocks=fingerprint_blocks([("tools", "t"), ("system", "s"), ("user", "u")]))
-        for k, v in facts.items():
-            setattr(rec.facts, k, v)
+        rec.facts.wait_tool = wait_tool
         return rec
 
-    for facts in ({"wait_tool": True}, {"wait_tool": True, "wait_answered": True}):
-        d = record(**facts).to_dict()
-        assert not {"wait_tool", "wait_answered"} & set(d["facts"])  # a collector up to 0.15 refuses a facts key it does not know
+    for value in ("declared", "answered"):
+        d = record(value).to_dict()
+        assert "wait_tool" not in d["facts"]  # a collector up to 0.15 refuses a facts key it does not know
+        assert d["blocks"][0]["volatile"][-1] == "wait-tool:" + value
         back = TurnRecord.from_dict(json.loads(json.dumps(d)))
-        assert (back.facts.wait_tool, back.facts.wait_answered) == (True, facts.get("wait_answered", False))
+        assert back.facts.wait_tool == value
         assert not any(k.startswith("wait-tool:") for b in back.blocks for k in b.volatile)
     assert not any(k.startswith("wait-tool:") for b in record().to_dict()["blocks"] for k in b["volatile"])
+    assert TurnRecord.from_dict(record().to_dict()).facts.wait_tool is None
     refused = (
-        (record(wait_tool=True), lambda d: d["blocks"][0]["volatile"].append("wait-tool:declared")),  # twice
+        (record("declared"), lambda d: d["blocks"][0]["volatile"].append("wait-tool:declared")),  # twice
         (record(), lambda d: d["blocks"][1]["volatile"].append("wait-tool:declared")),  # not on the first block
         (record(), lambda d: d["blocks"][0]["volatile"].append("wait-tool:held")))  # not a value it can have
     for rec, spoil in refused:
