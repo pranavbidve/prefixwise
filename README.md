@@ -151,7 +151,7 @@ The command is whatever runs your agent; it gets the mock's address in `ANTHROPI
 The costly regressions pass every functional test: a tool list built from a set, a timestamp added to the system prompt, a marker moved. `prefixwise check` runs your agent's scenarios against a local mock provider, with no API calls, and fails on four: tools in a changed order, a volatile system prompt, a misplaced marker, a mutated tool result. As a GitHub Action:
 
 ```yaml
-- uses: tejachavali/prefixwise@v0.15
+- uses: tejachavali/prefixwise@v0.16
   with:
     command: pytest tests/agent_scenarios
 ```
