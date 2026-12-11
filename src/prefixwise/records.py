@@ -96,8 +96,11 @@ def valid_edge(value) -> bool:
 
 
 # What each of ROW_TAGS must be to travel, or to be accepted.
-_VALID_TAG = {"team": lambda v: owner_label(v) is not None, "org": lambda v: owner_label(v) is not None,
-              "project": lambda v: owner_label(v) is not None, "edge": valid_edge}
+def _is_label(value) -> bool:
+    return owner_label(value) is not None
+
+
+_VALID_TAG = {"team": _is_label, "org": _is_label, "project": _is_label, "edge": valid_edge}
 
 
 def _take_marker(blocks: list, tag: str, at: int | None, valid, what: str) -> str | None:
@@ -359,11 +362,9 @@ class TurnRecord:
                                        "the wait tool's marker (first block)")
         owner = {name: _take_marker(blocks, tag, 0, _VALID_TAG[name], f"the {name} label (first block)")
                  for name, tag in ROW_TAGS.items()}
-        if any(b.role == CARRIER_ROLE for b in blocks):  # a failure's tags, carried (CARRIER_ROLE): not a prompt block
-            failed = (isinstance(d.get("status"), int) and d["status"] >= 400) or d.get("error") is not None
-            if not failed or len(blocks) != 1 or blocks[0].volatile or blocks[0].byte_length:
-                raise RecordError("a carrier block is only the one block of a failure record, carrying its tags alone")
-            blocks = []
+        carried = any(b.role == CARRIER_ROLE for b in blocks)  # a failure's tags (CARRIER_ROLE): not a prompt block
+        if carried and (len(blocks) != 1 or blocks[0].volatile or blocks[0].byte_length):
+            raise RecordError("a carrier block is only the one block of a failure record, carrying its tags alone")
         if d.get("vertex_location") is not None and not isinstance(d["vertex_location"], str):
             raise RecordError("record field 'vertex_location' must be a string")
         for name in ("azure_zone", "azure_model", "azure_deployment", "cache_markers_from"):
@@ -372,7 +373,9 @@ class TurnRecord:
         rest = {k: v for k, v in d.items() if k not in ("blocks", "facts")}
         if not isinstance(rest.get("usage", {}), dict) or not isinstance(rest.get("params", {}), dict):
             raise RecordError("usage and params must be objects")
-        rec = cls(blocks=blocks, facts=facts, **rest, **owner)
+        rec = cls(blocks=[] if carried else blocks, facts=facts, **rest, **owner)
+        if carried and not rec.failed:  # (the edge adds one only to a failure: TurnRecord.failed, the same rule)
+            raise RecordError("a carrier block is only the one block of a failure record, carrying its tags alone")
         if rec.engine_verdict is not None:
             rec.engine_verdict = list(rec.engine_verdict)
         return rec
