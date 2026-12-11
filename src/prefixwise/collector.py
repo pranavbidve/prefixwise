@@ -827,6 +827,11 @@ class Collector:
                                         f"{why}, so every turn recomputes its prompt; no cause applies (classifier: "
                                         f"{result.cause.value})", [], native_reason)
 
+        if rec.gateway_note and unchanged_prompt and parts.writes and result.cause is not MissCause.NONE:
+            # The edge knows why an unchanged prompt may have been written again (a gateway's own bug): said
+            # beside the verdict, which stands.
+            result.evidence = f"{result.evidence}; {rec.gateway_note}"
+
         # (No "first changed" block on a row judged by its own read: nothing was compared.)
         div = (first_divergence(prev.blocks, curr.blocks, engine=curr.engine)
                if prev is not None and not result.own_read else None)

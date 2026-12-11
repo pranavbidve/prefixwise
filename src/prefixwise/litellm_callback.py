@@ -141,6 +141,31 @@ _GEMINI_PROVIDERS = ("gemini", "vertex_ai", "vertex_ai_beta")
 # added later) is taken to be able to.
 _UNGROUNDED_TOOLS = frozenset(("functionDeclarations", "function_declarations", "codeExecution", "code_execution",
                                "urlContext", "url_context"))
+# LiteLLM before 1.114 sent Claude on Vertex AI, through its Messages API, a body with `messages` ahead of
+# `system` and `tools`, and every follow-up turn wrote the cache again (why the key order matters to Vertex AI is
+# not verified here). The fix, BerriAI/litellm#56544, reorders the body. It was first released in 1.114.0rc1, a
+# release candidate of 2026-12-10, whose notes say "Fixed Vertex Claude `/v1/messages` follow-up turns re-billing
+# prompt cache writes". Prefixwise sees an unchanged prompt written again and names a cause from the timing
+# (routing_miss, ttl_expired or unknown: the classifier's cold_unchanged verdicts); that cause stands, and the
+# collector adds this note to its evidence (TurnRecord.gateway_note).
+_VERTEX_MESSAGES_NOTE = ("LiteLLM before 1.114 wrote the cache again on every turn for Claude on Vertex AI through "
+                         "/v1/messages (BerriAI/litellm#56544), so a prompt written again on the next turn may be "
+                         "LiteLLM's doing rather than the cause named; upgrade LiteLLM (1.114.0rc1 or later)")
+
+
+def _litellm_before_vertex_messages_fix() -> bool:
+    """The installed LiteLLM is older than 1.114.0rc1 (1.114.0's dev, alpha and beta releases included: they come
+    before rc1). False when its version cannot be read."""
+    try:
+        from importlib import metadata
+        found = re.match(r"(\d+)\.(\d+)(?:\.(\d+))?(.*)$", metadata.version("litellm"))
+    except Exception:  # noqa: BLE001 - not installed, or no metadata
+        return False
+    if found is None:
+        return False
+    release = (int(found.group(1)), int(found.group(2)), int(found.group(3) or 0))
+    return release < (1, 114, 0) or (release == (1, 114, 0)
+                                     and re.match(r"[.\-_]?(dev|a|b|alpha|beta)\d*", found.group(4)) is not None)
 
 
 def _dump(obj) -> dict:
@@ -646,6 +671,8 @@ class PrefixwiseCallback(_Base):
         self._warned = False
         self._warned_redacted = False
         self._warned_stream_usage = False
+        self._warned_vertex_messages = False
+        self._litellm_unfixed: bool | None = None  # _litellm_before_vertex_messages_fix(), read once
         self._warned_gemini: set = set()  # the reasons a Gemini call went unrecorded, each warned of once
         self._warned_other: set = set()  # the same, for other calls left unrecorded (_not_recorded)
         # call id -> (the body logged before a stream, when it was sent, its size in bytes of JSON)
@@ -913,7 +940,11 @@ class PrefixwiseCallback(_Base):
                 if isinstance(response.get("content"), list):  # a message thread's reply joins its conversation
                     payload["content"] = response["content"]
                 extra = {"cache_markers_from": "litellm"} if _markers_injected(kwargs, sent) else {}
-                self.recorder.record("anthropic", body, payload, **common, **extra)
+                if messages_api and provider == "vertex_ai" and self._litellm_before_fix():
+                    extra["gateway_note"] = _VERTEX_MESSAGES_NOTE
+                entry = self.recorder.record("anthropic", body, payload, **common, **extra)
+                if "gateway_note" in extra:
+                    self._vertex_messages_note(entry)
             elif responses:  # OpenAI's Responses API, as LiteLLM sent it
                 body = dict(sent)
                 body.setdefault("model", model)
@@ -1004,6 +1035,19 @@ class PrefixwiseCallback(_Base):
         location = location if provider != "gemini" else None  # the Gemini API has no location
         self.recorder.record("gemini", {**sent, "model": model}, payload, api="generate_content", stream=streamed,
                              vertex_location=location, **common)
+
+    def _litellm_before_fix(self) -> bool:
+        if self._litellm_unfixed is None:
+            self._litellm_unfixed = _litellm_before_vertex_messages_fix()
+        return self._litellm_unfixed
+
+    def _vertex_messages_note(self, entry) -> None:
+        """Claude on Vertex AI through LiteLLM's Messages API, before LiteLLM 1.114: when the collector put
+        `_VERTEX_MESSAGES_NOTE` on the row (an unchanged prompt written again), say it once on stderr too. The
+        verdict is left as it is. Not when the verdict is made by a remote collector: the row is not known here."""
+        if not self._warned_vertex_messages and entry is not None and _VERTEX_MESSAGES_NOTE in (entry.evidence or ""):
+            self._warned_vertex_messages = True
+            print(f"prefixwise: {_VERTEX_MESSAGES_NOTE}", file=sys.stderr)
 
     def _not_recorded(self, reason: str, why: str) -> None:
         """Warn once per reason that such calls go unrecorded."""

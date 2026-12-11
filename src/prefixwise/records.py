@@ -154,6 +154,10 @@ class TurnRecord:
     # the LiteLLM callback saw markers in the body LiteLLM sent and none in the caller's messages (its
     # cache_control_injection_points). None otherwise. Named in the rebuild overhang's fix.
     cache_markers_from: str | None = None
+    # A note the edge adds to the evidence of a verdict on an unchanged prompt that was written to the cache again
+    # (the LiteLLM callback: LiteLLM before 1.114 did that on Vertex AI's Claude by /v1/messages). Never on the wire:
+    # only a collector in the same process (prefixwise.sdk.Recorder) sees it, and a remote one adds no note.
+    gateway_note: str | None = None
     sent_at: float = 0.0  # unix time the request was sent (the gap is measured to it)
     # -- the engine join, when the edge subscribes to KV events ------------------------------
     engine: str | None = None  # vllm | sglang | None
@@ -211,6 +215,7 @@ class TurnRecord:
             d.pop("fallback_from", None)
         if d.get("cache_markers_from") is None:  # likewise (after 0.13.2): only the LiteLLM callback sets it
             d.pop("cache_markers_from", None)
+        d.pop("gateway_note", None)  # never sent: for a collector in the same process only
         if d.get("vertex_location") is None:  # likewise (after 0.12.8): only Google Cloud requests carry it
             d.pop("vertex_location", None)
         for name in ("azure_zone", "azure_model", "azure_deployment"):  # likewise: only declared Azure deployments
@@ -246,7 +251,7 @@ class TurnRecord:
         version = d.get("version")
         if version != RECORD_VERSION:
             raise RecordError(f"record version {version!r}; this collector reads version {RECORD_VERSION}")
-        known = {f.name for f in fields(cls)}
+        known = {f.name for f in fields(cls)} - {"gateway_note"}  # (never on the wire)
         unknown = sorted(set(d) - known)
         if unknown:
             raise RecordError(f"unknown record fields: {unknown}")

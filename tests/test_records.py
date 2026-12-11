@@ -225,3 +225,15 @@ def test_who_placed_the_cache_markers_travels_only_when_known():
     assert TurnRecord.from_dict(json.loads(json.dumps(rec.to_dict()))).cache_markers_from == "litellm"
     with pytest.raises(RecordError):
         TurnRecord.from_dict({**rec.to_dict(), "cache_markers_from": 1})
+
+
+def test_an_edges_gateway_note_never_travels():
+    """`gateway_note` (the LiteLLM callback's upgrade note) is for a collector in the same process: a record
+    carrying one is sent without it, so any collector reads it, and a record that names it is refused."""
+    rec = _long_record()
+    rec.gateway_note = "upgrade LiteLLM"
+    assert "gateway_note" not in rec.to_dict()
+    _records_0_13_2().TurnRecord.from_dict(json.loads(json.dumps(rec.to_dict())))
+    assert TurnRecord.from_dict(json.loads(json.dumps(rec.to_dict()))).gateway_note is None
+    with pytest.raises(RecordError):
+        TurnRecord.from_dict({**rec.to_dict(), "gateway_note": "upgrade LiteLLM"})
