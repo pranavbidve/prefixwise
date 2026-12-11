@@ -1664,7 +1664,7 @@ class PrefixwiseProxy:
             blocks=fps, params=params, has_breakpoint=has_breakpoint,
             ttl_seconds=ctx.get("ttl_seconds"), facts=facts,
             fixes_applied=list(ctx.get("fixes_applied") or []),
-            cache_markers_from=ctx.get("cache_markers_from"),
+            cache_markers_from=ctx.get("cache_markers_from"), gateway_note=ctx.get("gateway_note"),
             sent_at=ctx.get("span_start") or ctx.get("sent_at") or facts.done_at,
             engine=self.engine_for(provider), engine_caches=self.engine_caches, engine_verdict=verdict,
             engine_block=getattr(self.engine_events, "block_size", None) if self.engine_for(provider) else None,

@@ -87,7 +87,8 @@ class Recorder:
                latency_ms: float | None = None, session_is_user: bool = False,
                genai_provider: str | None = None, ended_at: float | None = None,
                vertex_location: str | None = None, azure_deployment: str | None = None,
-               stream: bool | None = None, cache_markers_from: str | None = None) -> LedgerEntry | None:
+               stream: bool | None = None, cache_markers_from: str | None = None,
+               gateway_note: str | None = None) -> LedgerEntry | None:
         """provider: "anthropic", "openai" (any OpenAI-compatible server) or "gemini" (Gemini's
         generateContent, with the model in the body's `model` and the response as Google sends it):
         whose caching rules apply; api: "chat", "responses" (OpenAI Responses), "chat" for Anthropic
@@ -102,7 +103,9 @@ class Recorder:
         PREFIXWISE_AZURE_DEPLOYMENTS declares for it. stream: whether the call was streamed, where
         the request body does not say so (Gemini streams by its URL, not by a body field); by default
         the body's `stream`. cache_markers_from: who placed the request's cache markers, when not the caller
-        ("litellm": LiteLLM's cache_control_injection_points). Returns the row, or None if recording failed
+        ("litellm": LiteLLM's cache_control_injection_points). gateway_note: added to the evidence when the verdict
+        is on an unchanged prompt that was written to the cache again, and only when the verdict is made in this
+        process (not by a remote collector, PREFIXWISE_COLLECTOR). Returns the row, or None if recording failed
         (it never raises)."""
         ctx = None
         try:
@@ -118,6 +121,8 @@ class Recorder:
                 ctx["stream"] = bool(stream)
             if cache_markers_from:
                 ctx["cache_markers_from"] = str(cache_markers_from)
+            if gateway_note:
+                ctx["gateway_note"] = str(gateway_note)
             if genai_provider:
                 ctx["genai_provider"] = genai_provider
             if ended_at is not None:

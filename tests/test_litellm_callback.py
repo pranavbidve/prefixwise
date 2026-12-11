@@ -2192,7 +2192,9 @@ _VERTEX_SYSTEM = [{"type": "text", "text": "SYSTEM PROMPT", "cache_control": {"t
 
 
 def _vertex_turns(provider="vertex_ai", call_type="anthropic_messages"):
-    """Two turns of one conversation, the second repeating the first's prompt: the bodies LiteLLM 1.113 sent."""
+    """Two turns of one conversation, the second repeating the first's prompt. Made up, not captured: shaped
+    like the body LiteLLM 1.113 builds for Vertex AI's Claude (`messages` first, `anthropic_version`, no model;
+    VertexAIPartnerModelsAnthropicMessagesConfig before BerriAI/litellm#56544)."""
     first = [{"role": "user", "content": [{"type": "text", "text": "q1"}]}]
     second = first + [{"role": "assistant", "content": [{"type": "text", "text": "a1"}]},
                       {"role": "user", "content": [{"type": "text", "text": "q2"}]}]
@@ -2226,28 +2228,38 @@ def _two_turns(c, turns, second_read=0):
 
 def test_old_litellm_on_vertex_claude_messages_says_to_upgrade_litellm(monkeypatch, capsys):
     """An unchanged prompt written again on the next turn, through LiteLLM 1.113 on Vertex AI's Claude by the
-    Messages API: the verdict stands, and one note says LiteLLM before 1.114 did this and to upgrade it."""
+    Messages API: the verdict stands, its row's evidence says LiteLLM before 1.114 may have done this and to
+    upgrade it, and so does one line on stderr. A turn the classifier did not judge as an unchanged prompt (the
+    opening sent again: judged by its own read) gets no note."""
     _litellm_is(monkeypatch, "1.113.2")
     c = PrefixwiseCallback(recorder=Recorder(":memory:"))
     _two_turns(c, _vertex_turns())
-    _two_turns(c, _vertex_turns())  # (once per callback)
+    _two_turns(c, _vertex_turns())  # (once per callback on stderr; on every such row)
     with c.recorder.ledger.reader() as conn:
-        causes = [r[0] for r in conn.execute("SELECT cause FROM entries ORDER BY id").fetchall()]
-    assert causes[1] == "routing_miss"  # not changed: Prefixwise does not know the write was LiteLLM's
+        got = conn.execute("SELECT cause, evidence FROM entries ORDER BY id").fetchall()
+    assert [cause for cause, _ in got] == ["first_write", "routing_miss", "unknown", "routing_miss"]
+    noted = ["upgrade LiteLLM (1.114.0rc1 or later)" in evidence for _, evidence in got]
+    assert noted == [False, True, False, True]
+    assert got[1][1].startswith("inferred: blocks and params equal")  # the classifier's own evidence comes first
     err = capsys.readouterr().err
     assert err.count("LiteLLM before 1.114 wrote the cache again on every turn") == 1
     assert "upgrade LiteLLM" in err
 
 
 @pytest.mark.parametrize("version, noted", [("1.112.0", True), ("1.113.2", True), ("1.114.0.dev2", True),
-                                            ("1.114.0rc1", False), ("1.114.0", False), ("1.115.0.dev1", False),
+                                            ("1.114.0a1", True), ("1.114.0b2", True), ("1.114.0rc1", False),
+                                            ("1.114.0rc2", False), ("1.114.0", False), ("1.115.0.dev1", False),
                                             ("2.0.0", False), ("not a version", False)])
 def test_the_upgrade_note_names_only_litellm_releases_without_the_fix(monkeypatch, capsys, version, noted):
-    """The fix is first in 1.114.0rc1; 1.114.0's dev releases came before it. A version that cannot be read
-    claims nothing."""
+    """The fix is first in 1.114.0rc1; 1.114.0's dev, alpha and beta releases come before it. A version that
+    cannot be read claims nothing."""
     _litellm_is(monkeypatch, version)
-    _two_turns(PrefixwiseCallback(recorder=Recorder(":memory:")), _vertex_turns())
+    c = PrefixwiseCallback(recorder=Recorder(":memory:"))
+    _two_turns(c, _vertex_turns())
+    with c.recorder.ledger.reader() as conn:
+        evidence = conn.execute("SELECT evidence FROM entries ORDER BY id").fetchall()[-1][0]
     assert ("upgrade LiteLLM" in capsys.readouterr().err) is noted
+    assert ("upgrade LiteLLM" in evidence) is noted
 
 
 @pytest.mark.parametrize("provider, call_type, read", [("anthropic", "anthropic_messages", 0),
@@ -2261,5 +2273,6 @@ def test_no_upgrade_note_off_that_route_or_on_a_turn_that_read_its_prompt(monkey
     c = PrefixwiseCallback(recorder=Recorder(":memory:"))
     _two_turns(c, _vertex_turns(provider, call_type), second_read=read)
     with c.recorder.ledger.reader() as conn:
-        assert len(conn.execute("SELECT id FROM entries").fetchall()) == 2
+        evidence = [r[0] for r in conn.execute("SELECT evidence FROM entries ORDER BY id").fetchall()]
+    assert len(evidence) == 2 and not any("upgrade LiteLLM" in e for e in evidence)
     assert "upgrade LiteLLM" not in capsys.readouterr().err
