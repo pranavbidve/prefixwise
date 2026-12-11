@@ -572,6 +572,67 @@ def test_moving_anthropic_breakpoint_is_not_a_history_edit():
         up.server.shutdown()
 
 
+def _sorted_key_turns():
+    """A gateway that writes JSON with sorted keys (Nasiko's router, observed 2026-12-11) sends the
+    moving marker's block as {"cache_control", "text", "type"}, then the same message as a plain
+    string once the marker has moved on. Anthropic reads both as one text block."""
+    cc = {"type": "ephemeral"}
+    system = [{"cache_control": cc, "text": "You are helpful. " * 200, "type": "text"}]
+    t1 = {"max_tokens": 8, "messages": [{"content": [{"cache_control": cc, "text": "q1", "type": "text"}],
+                                         "role": "user"}],
+          "model": "claude-haiku-5-5", "session_id": "sk", "system": system}
+    t2 = {**t1, "messages": [{"content": "q1", "role": "user"},
+                             {"content": [{"text": "a1", "type": "text"}], "role": "assistant"},
+                             {"content": [{"cache_control": cc, "text": "q2", "type": "text"}], "role": "user"}]}
+    return t1, t2
+
+
+def test_sorted_key_marker_block_then_a_string_is_not_a_change():
+    payloads = [{"id": "m1", "usage": {"input_tokens": 10, "cache_read_input_tokens": 0,
+                                       "cache_creation_input_tokens": 2000}},
+                {"id": "m2", "usage": {"input_tokens": 60, "cache_read_input_tokens": 2000,
+                                       "cache_creation_input_tokens": 40}}]
+    up = ScriptedUpstream(payloads)
+    proxy, server, port = run_proxy(upstream_url=up.url)
+    try:
+        t1, t2 = _sorted_key_turns()
+        post(port, "/v1/messages", t1)
+        _, _, h = post(port, "/v1/messages", t2)
+        assert h["X-Prefixwise-Cause"] == "none"
+    finally:
+        server.shutdown()
+        up.server.shutdown()
+
+
+def test_a_real_miss_after_a_sorted_key_marker_block_becomes_a_string_is_not_a_history_edit():
+    payloads = [{"id": "m1", "usage": {"input_tokens": 10, "cache_read_input_tokens": 0,
+                                       "cache_creation_input_tokens": 2000}},
+                {"id": "m2", "usage": {"input_tokens": 10, "cache_read_input_tokens": 0,
+                                       "cache_creation_input_tokens": 2090}}]
+    up = ScriptedUpstream(payloads)
+    proxy, server, port = run_proxy(upstream_url=up.url)
+    try:
+        t1, t2 = _sorted_key_turns()
+        post(port, "/v1/messages", t1)
+        _, _, h = post(port, "/v1/messages", t2)
+        assert h["X-Prefixwise-Cause"] == "routing_miss"  # nothing changed: the cache was not there
+    finally:
+        server.shutdown()
+        up.server.shutdown()
+
+
+def test_mock_reads_the_cache_after_a_sorted_key_marker_block_becomes_a_string():
+    proxy, server, port = run_proxy()
+    try:
+        t1, t2 = _sorted_key_turns()
+        post(port, "/v1/messages", t1)
+        _, body, h = post(port, "/v1/messages", t2)
+        assert body["usage"]["cache_read_input_tokens"] > 0
+        assert h["X-Prefixwise-Cause"] == "none"
+    finally:
+        server.shutdown()
+
+
 def test_comparison_id_merged_into_client_cache_options():
     up = ScriptedUpstream([responses_payload("resp_1", 2000, 0), responses_payload("resp_2", 2000, 1900)])
     proxy, server, port = run_proxy(upstream_url=up.url)
