@@ -41,7 +41,10 @@ import os
 import sys
 import time
 
+from . import __version__
 from .ledger import LedgerEntry
+from .proxy import OWNER_HEADERS
+from .records import valid_edge
 
 _session: contextvars.ContextVar[str | None] = contextvars.ContextVar("prefixwise_session", default=None)
 _task: contextvars.ContextVar[str | None] = contextvars.ContextVar("prefixwise_task", default=None)
@@ -68,6 +71,7 @@ class Recorder:
         # No fixes: the request recorded must be the request that was sent. No engine join
         # (PREFIXWISE_ENGINE / KV_EVENTS describe a proxy's upstream, not this process's calls).
         self.proxy = PrefixwiseProxy(ledger_path=path, mock=True, fixes=(), engine="", kv_events="")
+        self.proxy.edge = f"prefixwise-wrap/{__version__}"  # wrap, or this Recorder used directly (GLOSSARY.md: Edge)
         self.agent_id = agent_id
         self._warned = False
         if getattr(self.proxy.collector, "remote", False):
@@ -88,7 +92,8 @@ class Recorder:
                genai_provider: str | None = None, ended_at: float | None = None,
                vertex_location: str | None = None, azure_deployment: str | None = None,
                stream: bool | None = None, cache_markers_from: str | None = None,
-               gateway_note: str | None = None) -> LedgerEntry | None:
+               gateway_note: str | None = None, owner: dict | None = None,
+               edge: str | None = None) -> LedgerEntry | None:
         """provider: "anthropic", "openai" (any OpenAI-compatible server) or "gemini" (Gemini's
         generateContent, with the model in the body's `model` and the response as Google sends it):
         whose caching rules apply; api: "chat", "responses" (OpenAI Responses), "chat" for Anthropic
@@ -105,11 +110,16 @@ class Recorder:
         the body's `stream`. cache_markers_from: who placed the request's cache markers, when not the caller
         ("litellm": LiteLLM's cache_control_injection_points). gateway_note: added to the evidence when the verdict
         is on an unchanged prompt that was written to the cache again, and only when the verdict is made in this
-        process (not by a remote collector, PREFIXWISE_COLLECTOR). Returns the row, or None if recording failed
+        process (not by a remote collector, PREFIXWISE_COLLECTOR). owner: the request's {"team", "org", "project"}
+        (GLOSSARY.md: Owner), each kept only when it is a plain label. edge: the edge to record the row as, when it is
+        not this Recorder's own (the LiteLLM callback: litellm/<version>). Returns the row, or None if recording failed
         (it never raises)."""
         ctx = None
         try:
-            ctx = self.proxy.prepare(provider, _plain(request), self._headers(session_id, agent_id, task_id), api=api)
+            ctx = self.proxy.prepare(provider, _plain(request), self._headers(session_id, agent_id, task_id, owner),
+                                     api=api)
+            if valid_edge(edge):  # (a name that is not one is not recorded: the Recorder's own stands)
+                ctx["edge"] = edge
             if vertex_location:
                 from .pricing import vertex_location as _location
                 ctx["vertex_location"] = _location(vertex_location)
@@ -151,8 +161,11 @@ class Recorder:
                     pass
             return None
 
-    def _headers(self, session_id, agent_id, task_id) -> dict:
+    def _headers(self, session_id, agent_id, task_id, owner: dict | None = None) -> dict:
         headers = {"x-prefixwise-agent-id": agent_id or self.agent_id}
+        for name, header in OWNER_HEADERS.items():  # read and checked where every edge's are: proxy.owner_of
+            if (owner or {}).get(name) is not None:
+                headers[header] = owner[name]
         sid = session_id or _session.get()
         tid = task_id or _task.get()
         if sid:
@@ -163,12 +176,16 @@ class Recorder:
 
     def record_failure(self, provider: str, request: dict, *, status: int, error: str, api: str = "chat",
                        session_id: str | None = None, agent_id: str | None = None,
-                       task_id: str | None = None, latency_ms: float | None = None) -> None:
+                       task_id: str | None = None, latency_ms: float | None = None,
+                       owner: dict | None = None, edge: str | None = None) -> None:
         """A call that gave no verdict (a stream closed or broken before its end) is a row too,
         as in the proxy, so error rates exist and every other rate has an honest denominator.
         Never raises."""
         try:
-            ctx = self.proxy.prepare(provider, _plain(request), self._headers(session_id, agent_id, task_id), api=api)
+            ctx = self.proxy.prepare(provider, _plain(request), self._headers(session_id, agent_id, task_id, owner),
+                                     api=api)
+            if valid_edge(edge):  # (a name that is not one is not recorded: the Recorder's own stands)
+                ctx["edge"] = edge
             if latency_ms is not None:
                 ctx["span_start"] = time.time() - latency_ms / 1000
                 ctx["upstream_ms"] = latency_ms
@@ -305,8 +322,9 @@ class _Call:
     then, wherever its stream is consumed)."""
 
     def __init__(self, recorder: Recorder, provider: str, api: str, request: dict, agent_id: str | None,
-                 location: str | None = None, azure: dict | None = None):
+                 location: str | None = None, azure: dict | None = None, owner: dict | None = None):
         self.recorder, self.provider, self.api, self.agent_id = recorder, provider, api, agent_id
+        self.owner = owner  # the X-Prefixwise-Team, -Org and -Project headers of the call (_take_owner)
         self.request = request
         self.location = location  # Google Cloud: the client's region
         self.azure = azure  # Azure: the client's deployment, if it is fixed
@@ -319,12 +337,12 @@ class _Call:
     def record(self, payload: dict) -> None:
         self.recorder.record(self.provider, self.request, payload, api=self.api, agent_id=self.agent_id,
                              session_id=self.session_id, task_id=self.task_id, latency_ms=self._ms(),
-                             vertex_location=self.location, **_azure_kw(self.azure, self.request))
+                             vertex_location=self.location, owner=self.owner, **_azure_kw(self.azure, self.request))
 
     def fail(self, status: int, error: str) -> None:
         self.recorder.record_failure(self.provider, self.request, status=status, error=error, api=self.api,
                                      agent_id=self.agent_id, session_id=self.session_id,
-                                     task_id=self.task_id, latency_ms=self._ms())
+                                     task_id=self.task_id, latency_ms=self._ms(), owner=self.owner)
 
 
 class _Proxy:
@@ -457,6 +475,21 @@ def _refused_usage(exc: Exception, kwargs: dict) -> bool:
             and not isinstance(kwargs.get("stream_options"), dict))
 
 
+def _take_owner(kwargs: dict) -> tuple[dict, dict | None]:
+    """The call's arguments without the X-Prefixwise-Team, -Org and -Project headers in its extra_headers, and the
+    owner they name (None when they name none). Those headers are Prefixwise's, so the provider is not sent them."""
+    headers = kwargs.get("extra_headers")
+    if not isinstance(headers, dict):
+        return kwargs, None
+    owner_headers = set(OWNER_HEADERS.values())
+    found = {str(k).lower(): v for k, v in headers.items() if str(k).lower() in owner_headers}
+    if not found:
+        return kwargs, None
+    rest = {k: v for k, v in headers.items() if str(k).lower() not in owner_headers}
+    owner = {name: found.get(header) for name, header in OWNER_HEADERS.items()}
+    return {**kwargs, "extra_headers": rest}, owner
+
+
 def _raw(kwargs: dict) -> bool:
     """with_raw_response / with_streaming_response: the caller reads the HTTP response itself."""
     headers = kwargs.get("extra_headers")
@@ -480,7 +513,7 @@ def _patch(resource, name: str, provider: str, api: str, recorder: Recorder, age
         return
     refused = []  # this server rejected stream_options once: never ask it again
 
-    def note(kwargs, result, started):
+    def note(kwargs, result, started, owner=None):
         try:
             payload = _as_dict(result)
             if payload is None and type(result).__name__ == "LegacyAPIResponse":
@@ -491,7 +524,7 @@ def _patch(resource, name: str, provider: str, api: str, recorder: Recorder, age
             request = _request_body(kwargs)
             recorder.record(provider, request, payload, api=api, agent_id=agent_id,
                             latency_ms=(time.perf_counter() - started) * 1000, vertex_location=location,
-                            **_azure_kw(azure, request))
+                            owner=owner, **_azure_kw(azure, request))
 
     def tapped(result, call, injected):
         try:
@@ -512,9 +545,9 @@ def _patch(resource, name: str, provider: str, api: str, recorder: Recorder, age
             return _ask_for_usage(kwargs)
         return kwargs, False
 
-    async def finish(awaitable, kwargs, started):
+    async def finish(awaitable, kwargs, started, owner):
         result = await awaitable
-        note(kwargs, result, started)
+        note(kwargs, result, started, owner)
         return result
 
     # Async SDK methods are often plain functions that return a coroutine (both SDKs
@@ -522,10 +555,11 @@ def _patch(resource, name: str, provider: str, api: str, recorder: Recorder, age
     @functools.wraps(original)
     def wrapper(*args, **kwargs):
         started = time.perf_counter()
+        kwargs, owner = _take_owner(kwargs)
         if kwargs.get("stream") is True and _raw(kwargs):
             return original(*args, **kwargs)  # the caller reads the raw stream: untouched, unrecorded
         if kwargs.get("stream") is True:
-            call = _Call(recorder, provider, api, _request_body(kwargs), agent_id, location, azure)
+            call = _Call(recorder, provider, api, _request_body(kwargs), agent_id, location, azure, owner)
             out, injected = sent(kwargs)
             try:
                 result = original(*args, **out)
@@ -540,8 +574,8 @@ def _patch(resource, name: str, provider: str, api: str, recorder: Recorder, age
             return tapped(result, call, injected)
         result = original(*args, **kwargs)
         if inspect.isawaitable(result):
-            return finish(result, kwargs, started)
-        note(kwargs, result, started)
+            return finish(result, kwargs, started, owner)
+        note(kwargs, result, started, owner)
         return result
     wrapper._prefixwise = True
     setattr(resource, name, wrapper)
@@ -686,10 +720,11 @@ def _patch_stream_helper(resource, provider: str, recorder: Recorder, agent_id: 
 
     @functools.wraps(original)
     def wrapper(*args, **kwargs):
+        kwargs, owner = _take_owner(kwargs)
         manager = original(*args, **kwargs)
         try:
             return _ManagerTap(manager, _Call(recorder, provider, "chat", _request_body({**kwargs, "stream": True}),
-                                              agent_id, location, azure))
+                                              agent_id, location, azure, owner))
         except Exception:  # noqa: BLE001 - not wrapped: the caller gets the SDK's own manager
             return manager
     wrapper._prefixwise = True

@@ -374,7 +374,8 @@ def cmd_report(args) -> int:
     if not rows:
         return 0
     print()
-    print(_table([[r[args.by] if r[args.by] is not None else "(none)", _fmt_int(r["requests"]),
+    empty = _NO_OWNER.get(args.by, "(none)")
+    print(_table([[r[args.by] if r[args.by] is not None else empty, _fmt_int(r["requests"]),
                    _fmt_int(r["prompt_tokens"]), _fmt_pct(r["cached_tokens"] / r["prompt_tokens"])
                    if r["prompt_tokens"] else "-", _fmt_int(r["avoidable_tokens"]),
                    _fmt_int(r["waste_requests"]), _fmt_int(r["tokens_per_successful_task"]),
@@ -384,6 +385,10 @@ def cmd_report(args) -> int:
                  [args.by, "requests", "prompt", "cached", "avoidable", "waste reqs",
                   "tokens/success", "cost", "avoidable $"]))
     return 0
+
+
+# A row no team (org, project) was named for still counts, under this label (GLOSSARY.md: Owner).
+_NO_OWNER = {"team": "(no team)", "org": "(no org)", "project": "(no project)", "edge": "(no edge)"}
 
 
 def _task_count(led, since) -> int:
@@ -1222,7 +1227,7 @@ def build_parser() -> argparse.ArgumentParser:
 
     p = sub.add_parser("report", help="summarise the ledger")
     p.add_argument("--by", default=None, choices=["cause", "session_id", "agent_id", "model",
-                                                  "provider", "task_id"],
+                                                  "provider", "task_id", "team", "org", "project", "edge"],
                    help="print the per-group table, grouped by this (implies --detail)")
     p.add_argument("--limit", type=int, default=20, help="rows in the --by breakdown (default 20)")
     p.add_argument("--json", action="store_true", help="the report as JSON on stdout")

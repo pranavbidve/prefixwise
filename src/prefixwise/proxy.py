@@ -82,7 +82,8 @@ from .engines import azure_host, gemini_host, host_in
 from .ledger import Ledger, LedgerEntry
 from .collector import (Collector, LANE_THREADS, MAX_SESSIONS, _CONVERSATION, _Lane,  # noqa: F401 (re-exported)
                         _SessionMap, _best_parent, _identity)
-from .records import PARAM_KEYS, TurnRecord, param_fingerprint
+from . import __version__
+from .records import OWNER_TAGS, PARAM_KEYS, TurnRecord, owner_label, param_fingerprint
 from .threads import ThreadStore, fallback_entry, fallback_of, reply_of, thread_of
 
 
@@ -795,7 +796,21 @@ def checked_upstream(url: str, name: str = "the upstream") -> str:
     return url.rstrip("/")
 
 
+# The headers that name a request's owner (GLOSSARY.md: Owner): never forwarded upstream (no x-prefixwise- header is).
+OWNER_HEADERS = {"team": "x-prefixwise-team", "org": "x-prefixwise-org", "project": "x-prefixwise-project"}
+
+
+def owner_of(headers: dict) -> dict:
+    """team, org and project from a request's (lower-cased) headers: each a plain label (records.owner_label), or None:
+    a value that is not one is dropped, and the request is recorded all the same."""
+    return {name: owner_label(headers.get(header)) for name, header in OWNER_HEADERS.items()}
+
+
 class PrefixwiseProxy:
+    # The edge this proxy records its rows as (records.valid_edge): set by whoever builds the proxy for another edge
+    # (prefixwise.wrap's Recorder, the vLLM middleware, a log import).
+    edge = f"prefixwise-proxy/{__version__}"
+
     def __init__(self, ledger_path: str = ":memory:", hmac_key: bytes | None = None,
                  upstream_url: str | None = None, api_key: str | None = None,
                  mock: bool | None = None, fixes: str | list[str] | tuple[str, ...] | None = None,
@@ -1452,6 +1467,7 @@ class PrefixwiseProxy:
             # no conversation id at all, on an edge whose default session holds many conversations
             "session_shared": not given and self.default_session_shared and not self.check_mode,
             "ttl_seconds": cache_ttl_seconds(provider, judge_body if judge_body is not None else body, headers),
+            **owner_of(headers), "edge": self.edge,
         }
 
     def _thread_conversation(self, key: tuple, is_thread: bool) -> bool:
@@ -1532,6 +1548,7 @@ class PrefixwiseProxy:
                 "model": _storable(str(body.get("model", "unknown"))), "compaction_event": False,
                 "stream": bool(body.get("stream")), "t0": t0, "fixes_applied": [],
                 "fork_of": None, "thread_key": None, "session_is_user": False, "ttl_seconds": None,
+                **owner_of(low), "edge": self.edge,
             }
 
     def finalize(self, ctx: dict, status: int, payload: dict) -> tuple[dict, LedgerEntry]:
@@ -1665,6 +1682,7 @@ class PrefixwiseProxy:
             ttl_seconds=ctx.get("ttl_seconds"), facts=facts,
             fixes_applied=list(ctx.get("fixes_applied") or []),
             cache_markers_from=ctx.get("cache_markers_from"), gateway_note=ctx.get("gateway_note"),
+            **{name: ctx.get(name) for name in OWNER_TAGS},
             sent_at=ctx.get("span_start") or ctx.get("sent_at") or facts.done_at,
             engine=self.engine_for(provider), engine_caches=self.engine_caches, engine_verdict=verdict,
             engine_block=getattr(self.engine_events, "block_size", None) if self.engine_for(provider) else None,

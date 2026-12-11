@@ -359,8 +359,9 @@ design and limits: [ENGINES.md](ENGINES.md).
   removes them if an upstream refuses them; rewrites happen only with an explicit opt-in fix.
   It sends no session-affinity header. (The opt-in `cache_key` fix sends OpenAI a `prompt_cache_key`, which
   OpenAI also routes by.)
-- **No prompt text.** Hashes (HMAC when a key is set), counts, Prefixwise's own words and the names of
-  the tools a conversation called (`waited_on`, unkeyed; never their input or output). One
+- **No prompt text.** Hashes (HMAC when a key is set), counts, Prefixwise's own words, the names of
+  the tools a conversation called (`waited_on`, unkeyed; never their input or output), the owner
+  labels the customer chose (`team`, `org`, `project`, as given) and the edge's name and version. One
   exception, in memory on the edge only: an Anthropic message thread's conversation (system prompt,
   tools, messages, replies; not `mcp_servers` or `container`), held as compact JSON so a continue
   request can be judged as the conversation it stands for, and for two minutes the turn of a continue

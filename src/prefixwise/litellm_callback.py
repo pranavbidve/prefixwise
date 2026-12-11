@@ -90,6 +90,7 @@ from .converse import _anthropic_from_converse, _converse_blocks, _is_anthropic_
 from .fingerprint import cache_markers
 from .gemini import base_model as gemini_base_model, field as gemini_field, is_gemini_body
 from .otel import provider_name
+from .records import owner_label, valid_edge
 from .sdk import Recorder
 
 try:  # subclass LiteLLM's base when it is installed; plain object otherwise (tests, import checks)
@@ -338,6 +339,45 @@ def _eval_labels(kwargs) -> dict:
             if isinstance(labels, dict) and labels.get("agent_eval_run"):
                 return labels
     return {}
+
+
+# A LiteLLM proxy's virtual key names who the call belongs to (GLOSSARY.md: Owner) in the call's metadata (LiteLLM
+# 1.113's proxy/litellm_pre_call_utils.py, get_sanitized_user_information_from_key; the proxy removes any such key a
+# caller sent itself). Each label: its alias, else its id, when it is a plain label (records.owner_label). Never the
+# key, its hash (user_api_key_hash) or the key's alias (user_api_key_alias, often a person's name).
+_OWNER_KEYS = {"team": ("user_api_key_team_alias", "user_api_key_team_id"),
+               "org": ("user_api_key_org_alias", "user_api_key_org_id"),
+               "project": ("user_api_key_project_alias", "user_api_key_project_id")}
+
+
+_EDGE: list = []  # litellm/<its installed version>, read once (_edge)
+
+
+def _edge() -> str:
+    """The edge LiteLLM's rows are recorded as: litellm/<version>, as importlib.metadata reads it (once per process);
+    `litellm` alone when that cannot be read."""
+    if not _EDGE:
+        try:
+            from importlib.metadata import version
+            name = f"litellm/{version('litellm')}"
+        except Exception:  # noqa: BLE001 - no distribution metadata (a vendored copy): the name alone
+            name = "litellm"
+        _EDGE.append(name if valid_edge(name) else "litellm")
+    return _EDGE[0]
+
+
+def _owner_of(kwargs) -> dict:
+    """The call's team, org and project, from the first of LiteLLM's metadata dicts that names any of them (where
+    _eval_labels looks): {name: label or None}."""
+    params = kwargs.get("litellm_params") or {}
+    for meta in (params.get("metadata"), params.get("litellm_metadata"), kwargs.get("metadata")):
+        if not isinstance(meta, dict):
+            continue
+        owner = {name: next((owner_label(meta.get(k)) for k in keys if owner_label(meta.get(k))), None)
+                 for name, keys in _OWNER_KEYS.items()}
+        if any(owner.values()):
+            return owner
+    return dict.fromkeys(_OWNER_KEYS)
 
 
 def _eval_session(labels: dict) -> str | None:
@@ -828,7 +868,8 @@ class PrefixwiseCallback(_Base):
             common = dict(session_id=session or _user_of(kwargs), session_is_user=not session,
                           task_id=meta.get("task_id") or labels.get("agent_eval_task"),
                           agent_id=meta.get("agent_id") or _eval_agent(labels), latency_ms=latency,
-                          ended_at=ended, genai_provider=provider_name(provider) if provider else None)
+                          ended_at=ended, genai_provider=provider_name(provider) if provider else None,
+                          owner=_owner_of(kwargs), edge=_edge())
             if is_gemini_body(sent):
                 # Gemini's own generateContent, as LiteLLM sent it (Google AI Studio's gemini/ and Vertex AI's
                 # vertex_ai/ Gemini models, through either API): recorded as the proxy records it, by Gemini's

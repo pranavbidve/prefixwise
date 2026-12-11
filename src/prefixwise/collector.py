@@ -464,7 +464,7 @@ class Collector:
             model=rec.model, cause=None, prompt_tokens=0, cached_tokens=0, avoidable_tokens=0,
             avoidable_cost=None, task_id=rec.task_id, request_id=rec.request_id,
             status=rec.status, error=str(rec.error or f"http_{rec.status}")[:80], api=rec.api,
-            stream=rec.stream, latency_ms=rec.latency_ms, overhead_ms=rec.overhead_ms)
+            stream=rec.stream, latency_ms=rec.latency_ms, overhead_ms=rec.overhead_ms, **rec.owner_and_edge())
         with self._lock:
             self.ledger.record(entry, throttle=False)  # queued in order, as for verdicts: a redelivery is then counted once
             self.stats["failures"] += 1
@@ -871,7 +871,7 @@ class Collector:
             task_id=rec.task_id, request_id=rec.request_id,
             completion_tokens=completion_tokens_of(provider, usage),
             fixes=",".join(rec.fixes_applied) or None,
-            cache_markers_from=rec.cache_markers_from, waited_on=rec.facts.waited_on,
+            cache_markers_from=rec.cache_markers_from, waited_on=rec.facts.waited_on, **rec.owner_and_edge(),
             status=rec.status, api=rec.api, stream=rec.stream,
             uncached_tokens=parts.uncached_input,
             cache_write_tokens=parts.writes,

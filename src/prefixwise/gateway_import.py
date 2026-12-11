@@ -22,7 +22,9 @@ a response with usage.
   response       response, response_body, resp, output
   start time     start_time, startTime, started_at, timestamp, ts, created_at, time   (unix s/ms or ISO 8601)
   end time       end_time, endTime, completed_at, finished_at   (or start + latency_ms / duration_ms / duration)
-  headers        request_headers, headers   (session ids: X-Prefixwise-Session-Id, x-session-id, ...)
+  headers        request_headers, headers   (session ids: X-Prefixwise-Session-Id, x-session-id, ...; the owner:
+                 X-Prefixwise-Team, X-Prefixwise-Org, X-Prefixwise-Project)
+  owner          team, org, project   (used where the logged headers name none)
   first byte     ttft_ms, time_to_first_token_ms, completion_start_time   (optional; otherwise the end)
   status         status, status_code   (a number; "success"/"ok" is 200, any other text a failure; default 200)
   provider       provider   (otherwise inferred: Anthropic's message shape, else OpenAI's)
@@ -51,6 +53,20 @@ HEADER_KEYS = ("request_headers", "headers")
 TTFT_MS_KEYS = ("ttft_ms", "time_to_first_token_ms")
 FIRST_BYTE_KEYS = ("completion_start_time", "completionstarttime", "first_token_time")
 STATUS_KEYS = ("status", "status_code")
+EDGE = "import-gateway"  # the edge an imported row is recorded as (GLOSSARY.md: Edge)
+
+
+def _headers(raw: dict) -> dict:
+    """The logged request headers, lower-cased, with the owner's (team, org, project) taken from the entry's own
+    fields where the headers name none: replayed through the proxy, which reads and checks them (proxy.owner_of)."""
+    from .proxy import OWNER_HEADERS
+    logged = _get(raw, HEADER_KEYS)
+    headers = {str(k).lower(): str(v) for k, v in logged.items()} if isinstance(logged, dict) else {}
+    for name, header in OWNER_HEADERS.items():
+        value = _get(raw, (name,))
+        if header not in headers and isinstance(value, str):
+            headers[header] = value
+    return headers
 
 
 class _Clock:
@@ -200,7 +216,6 @@ def read_log_counts(path: str | os.PathLike) -> tuple[list[dict], int, list[int]
                     s = _get(raw, LATENCY_S_KEYS)
                     end = start + (float(ms) / 1000.0 if isinstance(ms, (int, float)) else
                                    float(s) if isinstance(s, (int, float)) else 0.0)
-                headers = _get(raw, HEADER_KEYS)
                 status = _status(_get(raw, STATUS_KEYS))
                 ttft = _get(raw, TTFT_MS_KEYS)
                 first = parse_time(_get(raw, FIRST_BYTE_KEYS))
@@ -209,8 +224,7 @@ def read_log_counts(path: str | os.PathLike) -> tuple[list[dict], int, list[int]
                 timed = _get(raw, END_KEYS + LATENCY_MS_KEYS + LATENCY_S_KEYS) is not None
                 entry = {"start": start, "end": max(start, end), "body": body, "response": response,
                          "provider": _provider(raw, body, response),
-                         "headers": {str(k).lower(): str(v) for k, v in headers.items()}
-                         if isinstance(headers, dict) else {},
+                         "headers": _headers(raw),
                          "status": status,
                          # When the answer began: the cache entry existed from then on.
                          "first": min(max(first, start), max(start, end)) if first is not None else max(start, end),
@@ -256,6 +270,7 @@ def replay(entries: list[dict], ledger_path: str, *, engine: str | None = None, 
         proxy = PrefixwiseProxy(ledger_path=ledger_path, mock=False, upstream_url="http://gateway-log.invalid",
                                 hmac_key=hmac_key or b"", engine=engine or "", kv_events="", fixes=(), otel="",
                                 collector_url="", prices=prices, azure_deployments="")
+        proxy.edge = EDGE
         ctxs: dict[int, dict] = {}
         try:
             _run(events, entries, proxy, clock, ctxs, stats, is_responses_body, count_since)
