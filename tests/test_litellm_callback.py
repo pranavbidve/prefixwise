@@ -2184,3 +2184,82 @@ def test_an_inference_profile_whose_base_model_is_claude_is_recorded_on_converse
                       litellm_params={"custom_llm_provider": "bedrock", "metadata": {}, "base_model": "amazon.nova-pro-v1:0"}),
               _response(usage, arn), None, None)
     assert [p for p, *_ in spy.calls] == ["anthropic"]  # the Nova profile stays unrecorded
+
+
+# LiteLLM before 1.114 (fixed by BerriAI/litellm#56544, first in 1.114.0rc1): on Vertex AI's Claude through the
+# Messages API it sent `messages` ahead of `system` and `tools`, and each follow-up turn wrote the cache again.
+_VERTEX_SYSTEM = [{"type": "text", "text": "SYSTEM PROMPT", "cache_control": {"type": "ephemeral"}}]
+
+
+def _vertex_turns(provider="vertex_ai", call_type="anthropic_messages"):
+    """Two turns of one conversation, the second repeating the first's prompt: the bodies LiteLLM 1.113 sent."""
+    first = [{"role": "user", "content": [{"type": "text", "text": "q1"}]}]
+    second = first + [{"role": "assistant", "content": [{"type": "text", "text": "a1"}]},
+                      {"role": "user", "content": [{"type": "text", "text": "q2"}]}]
+    out = []
+    for n, messages in enumerate((first, second), 1):
+        sent = {"messages": messages, "max_tokens": 50, "system": _VERTEX_SYSTEM,
+                "anthropic_version": "vertex-2023-10-16"}
+        kw = _messages_kw(call=f"v{n}", sent=sent, call_type=call_type, model="claude-haiku-5-5",
+                          messages=messages, system=_VERTEX_SYSTEM,
+                          litellm_params={"custom_llm_provider": provider, "metadata": {},
+                                          "litellm_session_id": "vertex"})
+        out.append(kw)
+    return out
+
+
+def _litellm_is(monkeypatch, version):
+    import importlib.metadata
+    real = importlib.metadata.version
+    monkeypatch.setattr(importlib.metadata, "version", lambda name: version if name == "litellm" else real(name))
+
+
+def _two_turns(c, turns, second_read=0):
+    usages = ({"prompt_tokens": 5010, "completion_tokens": 5, "cache_creation_input_tokens": 5000,
+               "cache_read_input_tokens": 0},
+              {"prompt_tokens": 5030, "completion_tokens": 5, "cache_creation_input_tokens": 5020 - second_read,
+               "cache_read_input_tokens": second_read})
+    for kw, usage in zip(turns, usages):
+        c.log_pre_api_call(kw["model"], kw["messages"], kw)
+        c.log_success_event({**kw, "additional_args": {}}, _response(usage), None, None)
+
+
+def test_old_litellm_on_vertex_claude_messages_says_to_upgrade_litellm(monkeypatch, capsys):
+    """An unchanged prompt written again on the next turn, through LiteLLM 1.113 on Vertex AI's Claude by the
+    Messages API: the verdict stands, and one note says LiteLLM before 1.114 did this and to upgrade it."""
+    _litellm_is(monkeypatch, "1.113.2")
+    c = PrefixwiseCallback(recorder=Recorder(":memory:"))
+    _two_turns(c, _vertex_turns())
+    _two_turns(c, _vertex_turns())  # (once per callback)
+    with c.recorder.ledger.reader() as conn:
+        causes = [r[0] for r in conn.execute("SELECT cause FROM entries ORDER BY id").fetchall()]
+    assert causes[1] == "routing_miss"  # not changed: Prefixwise does not know the write was LiteLLM's
+    err = capsys.readouterr().err
+    assert err.count("LiteLLM before 1.114 wrote the cache again on every turn") == 1
+    assert "upgrade LiteLLM" in err
+
+
+@pytest.mark.parametrize("version, noted", [("1.112.0", True), ("1.113.2", True), ("1.114.0.dev2", True),
+                                            ("1.114.0rc1", False), ("1.114.0", False), ("1.115.0.dev1", False),
+                                            ("2.0.0", False), ("not a version", False)])
+def test_the_upgrade_note_names_only_litellm_releases_without_the_fix(monkeypatch, capsys, version, noted):
+    """The fix is first in 1.114.0rc1; 1.114.0's dev releases came before it. A version that cannot be read
+    claims nothing."""
+    _litellm_is(monkeypatch, version)
+    _two_turns(PrefixwiseCallback(recorder=Recorder(":memory:")), _vertex_turns())
+    assert ("upgrade LiteLLM" in capsys.readouterr().err) is noted
+
+
+@pytest.mark.parametrize("provider, call_type, read", [("anthropic", "anthropic_messages", 0),
+                                                        ("vertex_ai", "completion", 0),
+                                                        ("vertex_ai", "anthropic_messages", 5000)])
+def test_no_upgrade_note_off_that_route_or_on_a_turn_that_read_its_prompt(monkeypatch, capsys, provider, call_type,
+                                                                          read):
+    """Anthropic's own API, and Vertex AI by chat completions, were not affected; a turn that read the
+    previous prompt was not written again."""
+    _litellm_is(monkeypatch, "1.113.2")
+    c = PrefixwiseCallback(recorder=Recorder(":memory:"))
+    _two_turns(c, _vertex_turns(provider, call_type), second_read=read)
+    with c.recorder.ledger.reader() as conn:
+        assert len(conn.execute("SELECT id FROM entries").fetchall()) == 2
+    assert "upgrade LiteLLM" not in capsys.readouterr().err
