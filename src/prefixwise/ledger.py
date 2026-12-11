@@ -34,7 +34,7 @@ import weakref
 from collections import deque
 from dataclasses import astuple, dataclass, fields
 
-SCHEMA_VERSION = 14
+SCHEMA_VERSION = 15
 # Seconds the ledger's writer thread waits for another row before it ends (the next row starts it
 # again); the most rows one commit takes; and the most rows queued: past it, `record` commits the
 # queue itself (a disk that stalls slows the caller down, as before the writer, rather than fill memory).
@@ -163,6 +163,15 @@ class LedgerEntry:
     # or a tool's name, never text. Says why a cache had time to expire (findings.expiry_waits). None where
     # nothing says, and on older rows.
     waited_on: str | None = None
+    # Schema 15: who the request belongs to (GLOSSARY.md: Owner), as the edge knew it: its team, organization and
+    # project, labels the gateway or the caller chose, stored as given (plain labels only: records.owner_label). None when
+    # nothing named one (the report says "(no team)"), and on older rows.
+    team: str | None = None
+    org: str | None = None
+    project: str | None = None
+    # Schema 15: the edge that recorded the request, with its version (litellm/1.113.2, prefixwise-proxy/0.15.0,
+    # import-gateway), so a change in caching can be laid beside a change of the edge. None on older rows.
+    edge: str | None = None
     schema_version: int = SCHEMA_VERSION
 
 
@@ -334,7 +343,8 @@ _MIGRATIONS = {"task_id": "TEXT", "request_id": "TEXT", "completion_tokens": "IN
                "rebuild_overhang_tokens": "INTEGER", "rebuild_tokens": "INTEGER", "rebuild_cost": "REAL",
                "compaction_shrink_tokens": "INTEGER", "compaction_saving_cost": "REAL",
                "rebuild_basis": "TEXT", "cache_markers_from": "TEXT",  # schema 13
-               "waited_on": "TEXT"}  # schema 14
+               "waited_on": "TEXT",  # schema 14
+               "team": "TEXT", "org": "TEXT", "project": "TEXT", "edge": "TEXT"}  # schema 15
 
 _COLUMNS = [f.name for f in fields(LedgerEntry)]
 
@@ -930,7 +940,7 @@ class Ledger:
                 "avoidable_cost": (m["avoidable_cost_usd"] or 0) if priced else None,
                 "cost_per_successful_task": m["cost_per_successful_task_usd"]}
 
-    ROLLUP_KEYS = ("cause", "session_id", "agent_id", "model", "provider", "task_id")
+    ROLLUP_KEYS = ("cause", "session_id", "agent_id", "model", "provider", "task_id", "team", "org", "project", "edge")
 
     def rollup(self, by: str = "cause", since: float | None = None) -> list[dict]:
         """Requests and tokens grouped by one column, most avoidable first.

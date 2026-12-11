@@ -516,7 +516,7 @@ def import_claude_code(root: str | os.PathLike | None = None, ledger: Ledger | N
                     cache_ttl_seconds=own_ttl,
                     # (a subagent's own prompt is its parent's message, not a person's)
                     waited_on="parent_agent" if subagent and r.waited == "person" else r.waited,
-                    classifier_version=CLASSIFIER_VERSION)
+                    classifier_version=CLASSIFIER_VERSION, edge="import-claude-code")
                 entry.avoidable_cost = prices.avoidable_cost(r.model, avoidable, prompt, "anthropic", u)
                 entry.missed_tokens = missed
                 if missed is not None:
@@ -724,7 +724,7 @@ def import_codex(root: str | os.PathLike | None = None, ledger: Ledger | None = 
                 **prices.cost_fields(r.model, "openai", r.usage), api="responses",
                 uncached_tokens=parts.uncached_input, cache_write_tokens=parts.writes,
                 gap_seconds=gap, evidence=f"from the log: {why}", detail=detail,
-                classifier_version="codex-log-2")
+                classifier_version="codex-log-2", edge="import-codex")
             entry.avoidable_cost = prices.avoidable_cost(r.model, avoidable, r.prompt, "openai", r.usage)
             if entry.cost is None:  # no rates, or no usage: no dollar figure of any kind
                 entry.avoidable_cost = None

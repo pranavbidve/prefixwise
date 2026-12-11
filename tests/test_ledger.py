@@ -72,7 +72,7 @@ def test_a_schema_10_ledger_gains_the_divergence_range_columns(tmp_path):
 
     from prefixwise.ledger import _MIGRATIONS, SCHEMA_VERSION
 
-    assert SCHEMA_VERSION == 14
+    assert SCHEMA_VERSION == 15
     path = tmp_path / "v10.db"
     conn = sqlite3.connect(path)
     conn.execute("""CREATE TABLE entries (id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -93,7 +93,7 @@ def test_a_schema_10_ledger_gains_the_divergence_range_columns(tmp_path):
                      divergence_offset=28_410, divergence_span=60), at=2)
     old, new = led.turns("s")
     assert old["divergence_offset"] is None and old["first_changed"] == "system[0]"
-    assert new["schema_version"] == 14 and new["first_changed"] == "system[0] @ 28,410–28,470 B"
+    assert new["schema_version"] == 15 and new["first_changed"] == "system[0] @ 28,410–28,470 B"
 
 
 def test_a_schema_11_ledger_gains_the_instructions_uncached_columns(tmp_path):
@@ -156,6 +156,37 @@ def test_a_schema_12_ledger_gains_the_rebuild_columns(tmp_path):
         rows = c.execute(f"SELECT schema_version, {', '.join(REBUILD_COLUMNS)} FROM entries ORDER BY id").fetchall()
     assert [tuple(r) for r in rows] == [(12, None, None, None, None, None, None, None),
                                         (SCHEMA_VERSION, 2115, 15545, 0.0018, 966, 0.00001, "measured", "litellm")]
+
+
+OWNER_COLUMNS = ("team", "org", "project", "edge")
+
+
+def test_a_schema_14_ledger_gains_the_owner_and_edge_columns(tmp_path):
+    import sqlite3
+
+    from prefixwise.ledger import _MIGRATIONS, SCHEMA_VERSION
+
+    path = tmp_path / "v14.db"
+    conn = sqlite3.connect(path)
+    conn.execute("""CREATE TABLE entries (id INTEGER PRIMARY KEY AUTOINCREMENT,
+        session_id TEXT, agent_id TEXT, provider TEXT, model TEXT, cause TEXT, legit INTEGER,
+        prompt_tokens INTEGER, cached_tokens INTEGER, avoidable_tokens INTEGER,
+        avoidable_cost REAL, task_success INTEGER, native_reason TEXT, classifier_version TEXT)""")
+    for col, typ in _MIGRATIONS.items():
+        if col not in OWNER_COLUMNS:  # schema 14's columns
+            conn.execute(f"ALTER TABLE entries ADD COLUMN {col} {typ}")
+    conn.execute("INSERT INTO entries (session_id, cause, prompt_tokens, schema_version, recorded_at) "
+                 "VALUES ('s', 'none', 10, 14, 1)")
+    conn.commit()
+    conn.close()
+    led = Ledger(str(path))
+    led.record(entry(session_id="s", team="ml-platform", org="acme", project="rag", edge="litellm/1.113.2"), at=2)
+    led.flush()
+    with led.reader() as c:
+        rows = c.execute(f"SELECT schema_version, {', '.join(OWNER_COLUMNS)} FROM entries ORDER BY id").fetchall()
+    assert SCHEMA_VERSION == 15
+    assert [tuple(r) for r in rows] == [(14, None, None, None, None),
+                                        (15, "ml-platform", "acme", "rag", "litellm/1.113.2")]
 
 
 def test_rollup_by_cause():

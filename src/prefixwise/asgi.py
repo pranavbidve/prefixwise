@@ -59,6 +59,7 @@ import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
 
+from . import __version__
 from .proxy import CLASSIFIED_PATHS, MAX_BODY_BYTES, PrefixwiseProxy, StreamAccumulator, _reachable, route
 
 _MISSING = object()
@@ -166,6 +167,7 @@ class PrefixwiseMiddleware:
                                      kv_events=None if self._lazy_kv else self._pending_kv,
                                      full_attention=full_attention, collector_url=collector_url or None)
         self.proxy.versioned = set()  # paths are the engine's own: no /v1 juggling
+        self.proxy.edge = f"prefixwise-asgi/{__version__}"  # the edge its rows are recorded as (GLOSSARY.md: Edge)
         self._pool = ThreadPoolExecutor(max_workers=WORKERS, thread_name_prefix="prefixwise")
         self._kv_lock = threading.Lock()
         self._kv_done = not self._lazy_kv
