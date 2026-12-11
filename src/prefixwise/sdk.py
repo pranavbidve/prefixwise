@@ -555,9 +555,9 @@ def _patch(resource, name: str, provider: str, api: str, recorder: Recorder, age
     @functools.wraps(original)
     def wrapper(*args, **kwargs):
         started = time.perf_counter()
-        kwargs, owner = _take_owner(kwargs)
         if kwargs.get("stream") is True and _raw(kwargs):
             return original(*args, **kwargs)  # the caller reads the raw stream: untouched, unrecorded
+        kwargs, owner = _take_owner(kwargs)
         if kwargs.get("stream") is True:
             call = _Call(recorder, provider, api, _request_body(kwargs), agent_id, location, azure, owner)
             out, injected = sent(kwargs)

@@ -83,7 +83,7 @@ from .ledger import Ledger, LedgerEntry
 from .collector import (Collector, LANE_THREADS, MAX_SESSIONS, _CONVERSATION, _Lane,  # noqa: F401 (re-exported)
                         _SessionMap, _best_parent, _identity)
 from . import __version__
-from .records import OWNER_TAGS, PARAM_KEYS, TurnRecord, owner_label, param_fingerprint
+from .records import PARAM_KEYS, ROW_TAGS, TurnRecord, owner_label, param_fingerprint
 from .threads import ThreadStore, fallback_entry, fallback_of, reply_of, thread_of
 
 
@@ -1682,7 +1682,7 @@ class PrefixwiseProxy:
             ttl_seconds=ctx.get("ttl_seconds"), facts=facts,
             fixes_applied=list(ctx.get("fixes_applied") or []),
             cache_markers_from=ctx.get("cache_markers_from"), gateway_note=ctx.get("gateway_note"),
-            **{name: ctx.get(name) for name in OWNER_TAGS},
+            **{name: ctx.get(name) for name in ROW_TAGS},
             sent_at=ctx.get("span_start") or ctx.get("sent_at") or facts.done_at,
             engine=self.engine_for(provider), engine_caches=self.engine_caches, engine_verdict=verdict,
             engine_block=getattr(self.engine_events, "block_size", None) if self.engine_for(provider) else None,

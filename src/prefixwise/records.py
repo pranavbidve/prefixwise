@@ -19,7 +19,7 @@ reads the record), and a block's unspaced hash, which every block carries, trave
 older collector already reads (UNSPACED_TAG), as do a large block's segment digests (SEGMENTS_TAG),
 the marker on a Responses request's top-level instructions (INSTRUCTIONS_TAG), what the conversation
 waited on (WAITED_TAG), the marker of Anthropic's async wait tool (WAIT_TOOL_TAG), and the request's owner
-and the edge that saw it (OWNER_TAGS: the customer's own labels, and a name and version, never prompt text).
+and the edge that saw it (ROW_TAGS: labels the gateway or the caller chose, and a name and version, never prompt text).
 """
 
 from __future__ import annotations
@@ -65,12 +65,16 @@ WAITED_TAG = "waited:"
 # the record's first block, never as a facts key, which a collector up to 0.15.0 refuses. A marker, never text.
 WAIT_TOOL_TAG = "wait-tool:"
 # The request's owner (team, org, project) and the edge that saw it (after 0.15.0) travel the same way: one tag each,
-# OWNER_TAGS[name] + the value, in the `volatile` list of the record's first block, never as record fields: the edge is
+# ROW_TAGS[name] + the value, in the `volatile` list of the record's first block, never as record fields: the edge is
 # set on every record, and a collector up to 0.15.0 refuses a field it does not know, so it would refuse them all. Such
-# a collector accepts the record and ignores the tags; a later one takes them back out. A record with no blocks (a
-# failure) carries none, so a remote collector records such a row with no owner and no edge. Owner names are the
-# customer's own labels (owner_label), an edge is its name and version (valid_edge): never text from a prompt.
-OWNER_TAGS = {"team": "team:", "org": "org:", "project": "project:", "edge": "edge:"}
+# a collector accepts the record and ignores the tags; a later one takes them back out. A failure record has no blocks
+# of its own, so its tags ride on one block made to carry them (CARRIER_ROLE, all-zero hashes, no bytes): a collector up
+# to 0.15.0 sends a failure record only to its failure path, which never reads blocks, and a later one takes the block
+# back out. Owner names are the labels the gateway or the caller chose (owner_label), an edge is its name and version
+# (valid_edge): never text from a prompt.
+ROW_TAGS = {"team": "team:", "org": "org:", "project": "project:", "edge": "edge:"}
+CARRIER_ROLE = "carrier"
+_ZERO = "0" * 64
 # The facts that travel only in `volatile`, by their tag: a record that sends one as a facts key is refused.
 VOLATILE_FACTS = {"instructions": INSTRUCTIONS_TAG, "waited_on": WAITED_TAG, "wait_tool": WAIT_TOOL_TAG}
 
@@ -91,8 +95,9 @@ def valid_edge(value) -> bool:
     return isinstance(value, str) and EDGE.fullmatch(value) is not None
 
 
-def _valid_owner(name: str):
-    return valid_edge if name == "edge" else (lambda v: owner_label(v) is not None)
+# What each of ROW_TAGS must be to travel, or to be accepted.
+_VALID_TAG = {"team": lambda v: owner_label(v) is not None, "org": lambda v: owner_label(v) is not None,
+              "project": lambda v: owner_label(v) is not None, "edge": valid_edge}
 
 
 def _take_marker(blocks: list, tag: str, at: int | None, valid, what: str) -> str | None:
@@ -279,15 +284,20 @@ class TurnRecord:
         wait_tool = d["facts"].pop("wait_tool", None)  # (after 0.15.0) in `volatile`: see WAIT_TOOL_TAG
         if wait_tool in WAIT_TOOL_VALUES and d["blocks"]:
             d["blocks"][0]["volatile"] = [*d["blocks"][0]["volatile"], WAIT_TOOL_TAG + wait_tool]
-        for name, tag in OWNER_TAGS.items():  # (after 0.15.0) in `volatile`: see OWNER_TAGS
-            value = d.pop(name, None)
-            if value is not None and _valid_owner(name)(value) and d["blocks"]:
-                d["blocks"][0]["volatile"] = [*d["blocks"][0]["volatile"], tag + value]
+        tags = [tag + d[name] for name, tag in ROW_TAGS.items()  # (after 0.15.0) in `volatile`: see ROW_TAGS
+                if d.get(name) is not None and _VALID_TAG[name](d[name])]
+        for name in ROW_TAGS:
+            d.pop(name, None)
+        if tags and not d["blocks"] and self.failed:  # a failure: one block to carry them (CARRIER_ROLE)
+            d["blocks"] = [{"role": CARRIER_ROLE, "index": 0, "raw": _ZERO, "canonical": _ZERO, "masked": _ZERO,
+                            "byte_length": 0, "volatile": []}]
+        if tags and d["blocks"]:
+            d["blocks"][0]["volatile"] = [*d["blocks"][0]["volatile"], *tags]
         return d
 
     def owner_and_edge(self) -> dict:
         """The row's team, org, project and edge."""
-        return {name: getattr(self, name) for name in OWNER_TAGS}
+        return {name: getattr(self, name) for name in ROW_TAGS}
 
     @classmethod
     def from_dict(cls, d: dict) -> "TurnRecord":
@@ -296,7 +306,7 @@ class TurnRecord:
         version = d.get("version")
         if version != RECORD_VERSION:
             raise RecordError(f"record version {version!r}; this collector reads version {RECORD_VERSION}")
-        known = {f.name for f in fields(cls)} - {"gateway_note"} - set(OWNER_TAGS)  # (never as fields on the wire)
+        known = {f.name for f in fields(cls)} - {"gateway_note"} - set(ROW_TAGS)  # (never as fields on the wire)
         unknown = sorted(set(d) - known)
         if unknown:
             raise RecordError(f"unknown record fields: {unknown}")
@@ -347,8 +357,13 @@ class TurnRecord:
                                        "the waited-on label (last block)")
         facts.wait_tool = _take_marker(blocks, WAIT_TOOL_TAG, 0, lambda v: v in WAIT_TOOL_VALUES,
                                        "the wait tool's marker (first block)")
-        owner = {name: _take_marker(blocks, tag, 0, _valid_owner(name), f"the {name} label (first block)")
-                 for name, tag in OWNER_TAGS.items()}
+        owner = {name: _take_marker(blocks, tag, 0, _VALID_TAG[name], f"the {name} label (first block)")
+                 for name, tag in ROW_TAGS.items()}
+        if any(b.role == CARRIER_ROLE for b in blocks):  # a failure's tags, carried (CARRIER_ROLE): not a prompt block
+            failed = (isinstance(d.get("status"), int) and d["status"] >= 400) or d.get("error") is not None
+            if not failed or len(blocks) != 1 or blocks[0].volatile or blocks[0].byte_length:
+                raise RecordError("a carrier block is only the one block of a failure record, carrying its tags alone")
+            blocks = []
         if d.get("vertex_location") is not None and not isinstance(d["vertex_location"], str):
             raise RecordError("record field 'vertex_location' must be a string")
         for name in ("azure_zone", "azure_model", "azure_deployment", "cache_markers_from"):

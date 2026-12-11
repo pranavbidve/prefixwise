@@ -76,6 +76,7 @@ OpenAI-compatible endpoint send other bodies, and are recorded by them as before
 from __future__ import annotations
 
 import asyncio
+import functools
 import hashlib
 import json
 import os
@@ -350,20 +351,16 @@ _OWNER_KEYS = {"team": ("user_api_key_team_alias", "user_api_key_team_id"),
                "project": ("user_api_key_project_alias", "user_api_key_project_id")}
 
 
-_EDGE: list = []  # litellm/<its installed version>, read once (_edge)
-
-
+@functools.cache
 def _edge() -> str:
     """The edge LiteLLM's rows are recorded as: litellm/<version>, as importlib.metadata reads it (once per process);
     `litellm` alone when that cannot be read."""
-    if not _EDGE:
-        try:
-            from importlib.metadata import version
-            name = f"litellm/{version('litellm')}"
-        except Exception:  # noqa: BLE001 - no distribution metadata (a vendored copy): the name alone
-            name = "litellm"
-        _EDGE.append(name if valid_edge(name) else "litellm")
-    return _EDGE[0]
+    try:
+        from importlib.metadata import version
+        name = f"litellm/{version('litellm')}"
+    except Exception:  # noqa: BLE001 - no distribution metadata (a vendored copy): the name alone
+        name = "litellm"
+    return name if valid_edge(name) else "litellm"
 
 
 def _owner_of(kwargs) -> dict:

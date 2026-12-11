@@ -374,7 +374,7 @@ def cmd_report(args) -> int:
     if not rows:
         return 0
     print()
-    empty = _NO_OWNER.get(args.by, "(none)")
+    empty = _EMPTY_GROUP.get(args.by, "(none)")
     print(_table([[r[args.by] if r[args.by] is not None else empty, _fmt_int(r["requests"]),
                    _fmt_int(r["prompt_tokens"]), _fmt_pct(r["cached_tokens"] / r["prompt_tokens"])
                    if r["prompt_tokens"] else "-", _fmt_int(r["avoidable_tokens"]),
@@ -387,8 +387,9 @@ def cmd_report(args) -> int:
     return 0
 
 
-# A row no team (org, project) was named for still counts, under this label (GLOSSARY.md: Owner).
-_NO_OWNER = {"team": "(no team)", "org": "(no org)", "project": "(no project)", "edge": "(no edge)"}
+# A row no team (org, project) was named for still counts, under this label (GLOSSARY.md: Owner); and a row from
+# before the edge was recorded.
+_EMPTY_GROUP = {"team": "(no team)", "org": "(no org)", "project": "(no project)", "edge": "(no edge)"}
 
 
 def _task_count(led, since) -> int:

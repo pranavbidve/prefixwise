@@ -164,7 +164,7 @@ class LedgerEntry:
     # nothing says, and on older rows.
     waited_on: str | None = None
     # Schema 15: who the request belongs to (GLOSSARY.md: Owner), as the edge knew it: its team, organization and
-    # project, the customer's own labels, stored as given (plain labels only: records.owner_label). None when
+    # project, labels the gateway or the caller chose, stored as given (plain labels only: records.owner_label). None when
     # nothing named one (the report says "(no team)"), and on older rows.
     team: str | None = None
     org: str | None = None

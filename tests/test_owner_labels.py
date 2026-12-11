@@ -212,3 +212,38 @@ def test_report_by_an_owner_shows_rows_with_none_and_says_so(tmp_path, capsys, b
     assert empty in out and "(none)" not in out
     if by == "team":
         assert "ml-platform" in out and "payments" in out
+
+
+def test_a_failure_keeps_its_owner_and_edge_across_the_wire_and_a_0_15_0_collector_still_accepts_it():
+    """A failure record has no prompt blocks; its owner and edge ride on one block made to carry them, so a team's
+    errors are counted as that team's at a collector elsewhere too."""
+    from prefixwise.collector import Collector
+    from prefixwise.ledger import Ledger
+    from prefixwise.pricing import PriceTable
+    from prefixwise.records import TurnRecord
+    p = PrefixwiseProxy(mock=True, ledger_path=":memory:")
+    seen, real = [], p.collector.ingest_failure
+    p.collector.ingest_failure = lambda rec: (seen.append(json.loads(json.dumps(rec.to_dict()))), real(rec))[1]
+    ctx = p.prepare("openai", {"model": "m", "messages": [{"role": "user", "content": "hi"}]},
+                    {"X-Prefixwise-Team": "ml-platform", "X-Prefixwise-Org": "acme"})
+    p.record_failure(ctx, 502, error="upstream_unreachable")
+    [wire] = seen
+    old = _records_0_15_0().TurnRecord.from_dict(json.loads(json.dumps(wire)))
+    assert old.failed  # a 0.15.0 collector sends it to its failure path, which never reads blocks
+    rec = TurnRecord.from_dict(wire)
+    assert rec.blocks == [] and (rec.team, rec.org, rec.project) == ("ml-platform", "acme", None)
+    led = Ledger(":memory:")
+    Collector(led, PriceTable.load()).ingest_many([wire])
+    led.flush()
+    with led.reader() as c:
+        row = c.execute("SELECT team, org, edge, status FROM entries").fetchone()
+    assert tuple(row)[:2] == ("ml-platform", "acme") and row[2].startswith("prefixwise-proxy/") and row[3] == 502
+
+
+def test_a_carrier_block_on_a_record_that_did_not_fail_is_refused():
+    from prefixwise.records import RecordError, TurnRecord
+    [wire] = _wire_records({})
+    wire["blocks"] = [{"role": "carrier", "index": 0, "raw": "0" * 64, "canonical": "0" * 64, "masked": "0" * 64,
+                       "byte_length": 0, "volatile": ["team:x"]}]
+    with pytest.raises(RecordError):
+        TurnRecord.from_dict(wire)

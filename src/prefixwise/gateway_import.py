@@ -24,7 +24,8 @@ a response with usage.
   end time       end_time, endTime, completed_at, finished_at   (or start + latency_ms / duration_ms / duration)
   headers        request_headers, headers   (session ids: X-Prefixwise-Session-Id, x-session-id, ...; the owner:
                  X-Prefixwise-Team, X-Prefixwise-Org, X-Prefixwise-Project)
-  owner          team, org, project   (used where the logged headers name none)
+  owner          team, org, project   (used where the logged headers name none; a log whose org or project field
+                 means something else, a provider's organization or a cloud project, is read as the owner too)
   first byte     ttft_ms, time_to_first_token_ms, completion_start_time   (optional; otherwise the end)
   status         status, status_code   (a number; "success"/"ok" is 200, any other text a failure; default 200)
   provider       provider   (otherwise inferred: Anthropic's message shape, else OpenAI's)
