@@ -1,6 +1,8 @@
 # Changelog
 
-## Unreleased
+## 0.16.0: 2026-12-11
+
+For gateways run for many teams, and from running behind a real one: every request now records its owner (team, org, project) and the edge that saw it (ledger schema 15); fix advice for Anthropic's async tools; a note when LiteLLM before 1.114 re-writes the cache for Claude on Vertex AI; and a false miss fixed that a gateway writing sorted JSON keys caused (found running Nasiko's LLM Router in front of Prefixwise, on the real Anthropic API).
 
 **Before you upgrade** (from 0.15.0):
 
