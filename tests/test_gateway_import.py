@@ -249,3 +249,25 @@ def test_since_windows_by_when_a_request_ended_and_counts_only_the_window(tmp_pa
     assert out["imported"] == out["in_window"] == 2 and out["failed"] == 0
     assert out["first"] >= since  # a request that started before the window does not stretch it
     assert len(_rows(str(tmp_path / "prefixwise-gateway.db"))) == 2
+
+
+def test_a_logged_requests_owner_comes_from_its_headers_or_its_own_fields(tmp_path):
+    """A platform team's gateway log names each request's team: in the logged X-Prefixwise-* headers, or in fields of
+    the entry itself. Headers win; a row with neither has no owner."""
+    rng = random.Random(7)
+    lines = []
+    for i, extra in enumerate([{"headers": {"X-Prefixwise-Team": "ml-platform", "X-Prefixwise-Org": "acme"}},
+                               {"team": "payments", "project": "checkout", "org": "Acme Inc."},
+                               {"headers": {"x-prefixwise-team": "search"}, "team": "ignored"},
+                               {}]):
+        lines.append(json.dumps({"start_time": T0 + 60 * i, "latency_ms": 500, "request": _body(rng, "openai", 1, 1, None),
+                                 "response": _response("openai", i, 2_000, 0), **extra}))
+    log = tmp_path / "g.jsonl"
+    log.write_text("\n".join(lines))
+    entries, _ = read_log(log)
+    replay(entries, str(tmp_path / "l.db"))
+    led = Ledger(str(tmp_path / "l.db"))
+    with led.reader() as c:
+        got = [tuple(r) for r in c.execute("SELECT team, org, project FROM entries ORDER BY recorded_at")]
+    assert got == [("ml-platform", "acme", None), ("payments", None, "checkout"), ("search", None, None),
+                   (None, None, None)]  # "Acme Inc." is not a plain label: dropped

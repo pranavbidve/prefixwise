@@ -18,7 +18,8 @@ does not know, so a new field is left out when it holds its default (an older co
 reads the record), and a block's unspaced hash, which every block carries, travels inside a field an
 older collector already reads (UNSPACED_TAG), as do a large block's segment digests (SEGMENTS_TAG),
 the marker on a Responses request's top-level instructions (INSTRUCTIONS_TAG), what the conversation
-waited on (WAITED_TAG) and the marker of Anthropic's async wait tool (WAIT_TOOL_TAG).
+waited on (WAITED_TAG), the marker of Anthropic's async wait tool (WAIT_TOOL_TAG), and the request's owner
+and the edge that saw it (ROW_TAGS: labels the gateway or the caller chose, and a name and version, never prompt text).
 """
 
 from __future__ import annotations
@@ -26,9 +27,10 @@ from __future__ import annotations
 import hashlib
 import hmac
 import json
+import re
 from dataclasses import asdict, dataclass, field, fields
 
-from .details import WAIT_TOOL_VALUES, Facts, valid_waited_on
+from .details import TOOL_NAME, WAIT_TOOL_VALUES, Facts, valid_waited_on
 from .fingerprint import BlockFingerprint, segments_well_formed
 
 RECORD_VERSION = 1
@@ -62,8 +64,43 @@ WAITED_TAG = "waited:"
 # details.WAIT_TOOL_VALUES: the request declares the wait tool, or also answers a wait call) in the `volatile` list of
 # the record's first block, never as a facts key, which a collector up to 0.15.0 refuses. A marker, never text.
 WAIT_TOOL_TAG = "wait-tool:"
+# The request's owner (team, org, project) and the edge that saw it (after 0.15.0) travel the same way: one tag each,
+# ROW_TAGS[name] + the value, in the `volatile` list of the record's first block, never as record fields: the edge is
+# set on every record, and a collector up to 0.15.0 refuses a field it does not know, so it would refuse them all. Such
+# a collector accepts the record and ignores the tags; a later one takes them back out. A failure record has no blocks
+# of its own, so its tags ride on one block made to carry them (CARRIER_ROLE, all-zero hashes, no bytes): a collector up
+# to 0.15.0 sends a failure record only to its failure path, which never reads blocks, and a later one takes the block
+# back out. Owner names are the labels the gateway or the caller chose (owner_label), an edge is its name and version
+# (valid_edge): never text from a prompt.
+ROW_TAGS = {"team": "team:", "org": "org:", "project": "project:", "edge": "edge:"}
+CARRIER_ROLE = "carrier"
+_ZERO = "0" * 64
 # The facts that travel only in `volatile`, by their tag: a record that sends one as a facts key is refused.
 VOLATILE_FACTS = {"instructions": INSTRUCTIONS_TAG, "waited_on": WAITED_TAG, "wait_tool": WAIT_TOOL_TAG}
+
+
+# An owner label (team, org, project) is kept only when it is a plain label, by the rule for a tool's name in
+# waited_on: 64 characters at most of letters, digits, `_`, `.` and `-`. Anything else is dropped, never rewritten.
+LABEL = TOOL_NAME
+# An edge: its name, and its version after one `/` (litellm/1.113.2, prefixwise-proxy/0.15.0, import-gateway).
+EDGE = re.compile(r"[A-Za-z0-9_.\-]{1,64}(/[A-Za-z0-9_.+\-]{1,64})?")
+
+
+def owner_label(value) -> str | None:
+    """An owner label as the row stores it: the value itself when it is a plain label (LABEL), else None."""
+    return value if isinstance(value, str) and LABEL.fullmatch(value) else None
+
+
+def valid_edge(value) -> bool:
+    return isinstance(value, str) and EDGE.fullmatch(value) is not None
+
+
+# What each of ROW_TAGS must be to travel, or to be accepted.
+def _is_label(value) -> bool:
+    return owner_label(value) is not None
+
+
+_VALID_TAG = {"team": _is_label, "org": _is_label, "project": _is_label, "edge": valid_edge}
 
 
 def _take_marker(blocks: list, tag: str, at: int | None, valid, what: str) -> str | None:
@@ -158,6 +195,14 @@ class TurnRecord:
     # (the LiteLLM callback: LiteLLM before 1.114 did that on Vertex AI's Claude by /v1/messages). Never on the wire:
     # only a collector in the same process (prefixwise.sdk.Recorder) sees it, and a remote one adds no note.
     gateway_note: str | None = None
+    # Who the request belongs to (GLOSSARY.md: Owner), as the edge knows it: the X-Prefixwise-Team, -Org and -Project
+    # headers, or a gateway's own key metadata (LiteLLM's team, organization and project). Plain labels only
+    # (owner_label); None when nothing names one.
+    team: str | None = None
+    org: str | None = None
+    project: str | None = None
+    # The edge that saw the request, with its version (valid_edge): litellm/1.113.2, prefixwise-proxy/0.15.0.
+    edge: str | None = None
     sent_at: float = 0.0  # unix time the request was sent (the gap is measured to it)
     # -- the engine join, when the edge subscribes to KV events ------------------------------
     engine: str | None = None  # vllm | sglang | None
@@ -242,7 +287,20 @@ class TurnRecord:
         wait_tool = d["facts"].pop("wait_tool", None)  # (after 0.15.0) in `volatile`: see WAIT_TOOL_TAG
         if wait_tool in WAIT_TOOL_VALUES and d["blocks"]:
             d["blocks"][0]["volatile"] = [*d["blocks"][0]["volatile"], WAIT_TOOL_TAG + wait_tool]
+        tags = [tag + d[name] for name, tag in ROW_TAGS.items()  # (after 0.15.0) in `volatile`: see ROW_TAGS
+                if d.get(name) is not None and _VALID_TAG[name](d[name])]
+        for name in ROW_TAGS:
+            d.pop(name, None)
+        if tags and not d["blocks"] and self.failed:  # a failure: one block to carry them (CARRIER_ROLE)
+            d["blocks"] = [{"role": CARRIER_ROLE, "index": 0, "raw": _ZERO, "canonical": _ZERO, "masked": _ZERO,
+                            "byte_length": 0, "volatile": []}]
+        if tags and d["blocks"]:
+            d["blocks"][0]["volatile"] = [*d["blocks"][0]["volatile"], *tags]
         return d
+
+    def owner_and_edge(self) -> dict:
+        """The row's team, org, project and edge."""
+        return {name: getattr(self, name) for name in ROW_TAGS}
 
     @classmethod
     def from_dict(cls, d: dict) -> "TurnRecord":
@@ -251,7 +309,7 @@ class TurnRecord:
         version = d.get("version")
         if version != RECORD_VERSION:
             raise RecordError(f"record version {version!r}; this collector reads version {RECORD_VERSION}")
-        known = {f.name for f in fields(cls)} - {"gateway_note"}  # (never on the wire)
+        known = {f.name for f in fields(cls)} - {"gateway_note"} - set(ROW_TAGS)  # (never as fields on the wire)
         unknown = sorted(set(d) - known)
         if unknown:
             raise RecordError(f"unknown record fields: {unknown}")
@@ -302,6 +360,11 @@ class TurnRecord:
                                        "the waited-on label (last block)")
         facts.wait_tool = _take_marker(blocks, WAIT_TOOL_TAG, 0, lambda v: v in WAIT_TOOL_VALUES,
                                        "the wait tool's marker (first block)")
+        owner = {name: _take_marker(blocks, tag, 0, _VALID_TAG[name], f"the {name} label (first block)")
+                 for name, tag in ROW_TAGS.items()}
+        carried = any(b.role == CARRIER_ROLE for b in blocks)  # a failure's tags (CARRIER_ROLE): not a prompt block
+        if carried and (len(blocks) != 1 or blocks[0].volatile or blocks[0].byte_length):
+            raise RecordError("a carrier block is only the one block of a failure record, carrying its tags alone")
         if d.get("vertex_location") is not None and not isinstance(d["vertex_location"], str):
             raise RecordError("record field 'vertex_location' must be a string")
         for name in ("azure_zone", "azure_model", "azure_deployment", "cache_markers_from"):
@@ -310,7 +373,9 @@ class TurnRecord:
         rest = {k: v for k, v in d.items() if k not in ("blocks", "facts")}
         if not isinstance(rest.get("usage", {}), dict) or not isinstance(rest.get("params", {}), dict):
             raise RecordError("usage and params must be objects")
-        rec = cls(blocks=blocks, facts=facts, **rest)
+        rec = cls(blocks=[] if carried else blocks, facts=facts, **rest, **owner)
+        if carried and not rec.failed:  # (the edge adds one only to a failure: TurnRecord.failed, the same rule)
+            raise RecordError("a carrier block is only the one block of a failure record, carrying its tags alone")
         if rec.engine_verdict is not None:
             rec.engine_verdict = list(rec.engine_verdict)
         return rec

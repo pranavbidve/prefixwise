@@ -2276,3 +2276,77 @@ def test_no_upgrade_note_off_that_route_or_on_a_turn_that_read_its_prompt(monkey
         evidence = [r[0] for r in conn.execute("SELECT evidence FROM entries ORDER BY id").fetchall()]
     assert len(evidence) == 2 and not any("upgrade LiteLLM" in e for e in evidence)
     assert "upgrade LiteLLM" not in capsys.readouterr().err
+
+
+# -- the owner: a LiteLLM proxy's team, organization and project ---------------------------------------------------
+
+KEY_HASH = "88dc28d0f030c55ed4ab77ed8faf098196cb1c05df778539800c9f1243fe6b4b"  # stands in for the redacted hash
+
+
+def _proxy_metadata():
+    """What a real LiteLLM 1.113.2 proxy put in a call's metadata for a virtual key of a team, an organization and a
+    project (tests/fixtures/litellm/proxy_metadata.json, captured 2026-12-11), the redacted key and hash stood in for."""
+    import pathlib
+    meta = json.loads((pathlib.Path(__file__).parent / "fixtures" / "litellm" / "proxy_metadata.json").read_text())
+    return {**meta["metadata"], "user_api_key_hash": KEY_HASH, "user_api_key": "sk-virtual-key-of-alice"}
+
+
+def _owner_rows(cb, n):
+    rows(cb, n)
+    with cb.recorder.ledger.reader() as c:
+        return [tuple(r) for r in c.execute("SELECT team, org, project FROM entries ORDER BY id")]
+
+
+def test_a_litellm_proxy_keys_team_and_organization_are_the_rows_owner(base, cb):
+    """Through the LiteLLM proxy, a virtual key's team and organization arrive in the call's metadata (here as the
+    proxy passes them on: metadata=..., which LiteLLM keeps in litellm_params.metadata). The alias is the label."""
+    meta = _proxy_metadata()
+    call(base, "openai/gpt-5.6", [{"role": "user", "content": "hi"}], litellm_session_id="s1", metadata=meta)
+    assert _owner_rows(cb, 1) == [("ml-platform", "acme-research", "chatbot-v2")]
+
+
+def test_a_litellm_key_or_its_hash_or_its_alias_is_never_stored(base, cb):
+    meta = _proxy_metadata()
+    call(base, "openai/gpt-5.6", [{"role": "user", "content": "hi"}], litellm_session_id="s1", metadata=meta)
+    rows(cb, 1)
+    with cb.recorder.ledger.reader() as c:
+        stored = json.dumps([list(r) for r in c.execute("SELECT * FROM entries").fetchall()], default=str)
+    for secret in (KEY_HASH, "sk-virtual-key-of-alice", meta["user_api_key_alias"], "sk-test"):
+        assert secret not in stored
+
+
+@pytest.mark.parametrize("where", ["metadata", "litellm_metadata", "kwargs"])
+def test_the_owner_is_read_from_each_place_litellm_keeps_metadata(where):
+    meta = {"user_api_key_team_alias": "ml-platform", "user_api_key_team_id": "team-1",
+            "user_api_key_org_id": "org-1", "user_api_key_project_id": "proj-1"}
+    kw = _kwargs()
+    if where == "kwargs":
+        kw["metadata"] = meta
+    else:
+        kw["litellm_params"][where] = meta
+    spy = _Spy()
+    PrefixwiseCallback(recorder=spy)._record(kw, _response({"prompt_tokens": 10, "completion_tokens": 1}), None, None)
+    assert spy.calls[0][3]["owner"] == {"team": "ml-platform", "org": "org-1", "project": "proj-1"}
+
+
+def test_an_alias_that_is_not_a_plain_label_falls_back_to_the_id_and_no_owner_is_none():
+    got = []
+    for meta in ({"user_api_key_team_alias": "ML Platform", "user_api_key_team_id": "team-1",
+                  "user_api_key_org_alias": "Acme Inc.", "user_api_key_org_id": "org-1"},
+                 {"user_api_key_team_alias": None, "user_api_key_team_id": None}, {}):
+        spy = _Spy()
+        kw = _kwargs()
+        kw["litellm_params"]["metadata"] = meta
+        PrefixwiseCallback(recorder=spy)._record(kw, _response({"prompt_tokens": 10, "completion_tokens": 1}),
+                                                 None, None)
+        got.append(spy.calls[0][3]["owner"])
+    assert got == [{"team": "team-1", "org": "org-1", "project": None}, {"team": None, "org": None, "project": None},
+                   {"team": None, "org": None, "project": None}]
+
+
+def test_the_row_names_litellm_and_its_installed_version_as_its_edge(base, cb):
+    from importlib.metadata import version
+    call(base, "openai/gpt-5.6", [{"role": "user", "content": "hi"}], litellm_session_id="s1")
+    rows(cb, 1)
+    with cb.recorder.ledger.reader() as c:
+        assert [r[0] for r in c.execute("SELECT edge FROM entries")] == [f"litellm/{version('litellm')}"]

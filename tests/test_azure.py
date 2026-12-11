@@ -1445,7 +1445,8 @@ def test_priced_model_reaches_a_sink_only_on_the_rows_that_have_one(tmp_path):
 
 def test_new_rows_are_stamped_with_the_schema_and_carry_the_column(tmp_path):
     from prefixwise.ledger import SCHEMA_VERSION
-    assert SCHEMA_VERSION == 14  # (11: divergence_offset/_span; 12: instructions_uncached_tokens/_cost; 13: rebuild; 14: waited_on)
+    assert SCHEMA_VERSION == 15  # (11: divergence_offset/_span; 12: instructions_uncached_tokens/_cost; 13: rebuild; 14: waited_on;
+    # 15: team, org, project, edge)
     ledger = Ledger(str(tmp_path / "s.db"))
     _foundry(Collector(ledger, T), 0, "dep", CLAUDE, None)
     with ledger.reader() as conn:

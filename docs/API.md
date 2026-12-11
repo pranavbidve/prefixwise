@@ -19,7 +19,7 @@ cannot disagree. Why it is built this way: [DATA.md](DATA.md).
 |---|---|
 | `metrics=a,b` | which metrics (names from `/metrics`); default: a standard set |
 | `since`, `until` | unix seconds, or a duration back from now: `30m`, `24h`, `7d`, `2w` |
-| `cause`, `session`, `agent`, `model`, `provider`, `task`, `api`, `status`, `error`, `detail` | equality filters |
+| `cause`, `session`, `agent`, `model`, `provider`, `task`, `api`, `status`, `error`, `detail`, `team`, `org`, `project`, `edge` | equality filters |
 
 ## Endpoints
 
@@ -37,7 +37,8 @@ Every metric (or `metrics=`) over the whole ledger or a window.
 
 ### `GET /api/v1/breakdown?by=cause`
 Metrics per group. `by`: cause, session, agent, model, provider, task, api, status, error,
-divergence, detail, day, hour. `order=-avoidable_tokens` sorts (a leading `-` is descending);
+divergence, detail, waited_on, team, org, project, edge, day, hour. A row with no team (org, project, edge) is a
+group of its own, keyed null. `order=-avoidable_tokens` sorts (a leading `-` is descending);
 `limit=` caps the rows.
 ```json
 {"by": "cause", "rows": [{"cause": "volatile_system", "requests": 14, "avoidable_tokens": 31000, "...": "..."}]}

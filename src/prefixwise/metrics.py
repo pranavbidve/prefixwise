@@ -129,10 +129,13 @@ DIMENSIONS = {
     "cause": "cause", "session": "session_id", "agent": "agent_id", "model": "model",
     "provider": "provider", "task": "task_id", "api": "api", "status": "COALESCE(status, 200)", "error": "error",
     "divergence": "divergence_role", "detail": "detail", "waited_on": "waited_on",
+    # who a request belongs to (GLOSSARY.md: Owner), and the edge that recorded it: null where nothing named one
+    "team": "team", "org": "org", "project": "project", "edge": "edge",
     "day": "strftime('%Y-%m-%d', recorded_at, 'unixepoch')",
     "hour": "strftime('%Y-%m-%dT%H:00Z', recorded_at, 'unixepoch')",
 }
-FILTERS = {"cause", "session", "agent", "model", "provider", "task", "api", "error", "status", "detail"}
+FILTERS = {"cause", "session", "agent", "model", "provider", "task", "api", "error", "status", "detail",
+           "team", "org", "project", "edge"}
 
 
 def catalog() -> list[dict]:
