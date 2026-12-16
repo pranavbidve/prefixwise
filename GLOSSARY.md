@@ -36,3 +36,20 @@ _Avoid_: company, tenant
 The piece of work a request was for, where the caller or gateway names one. Independent of **Team**: one team can have
 many projects, and a project can span teams.
 _Avoid_: app, workload, product
+
+## Why a request missed
+
+**Cause**:
+The one named verdict on how a request used its conversation's cache, with its evidence and its cost: `none` for a
+hit, `first_write` when there is no previous turn to read, otherwise why it missed, such as `evicted` or `routing_miss`.
+_Avoid_: reason, root cause, miss type
+
+**Eviction**:
+A self-hosted engine removing a session's cached prefix from GPU memory between two of its turns, so the next turn
+recomputes it. Its **Cause** is `evicted`. A request paused mid-run for lack of memory (a preemption) is not an eviction.
+_Avoid_: session eviction, cache drop, expiry (expiry is a hosted provider's time limit)
+
+**Eviction reason**:
+Why the engine chose to remove that prefix: what took the room, or why this session was the one that lost it. A finer
+label under the **Cause** `evicted`, never a **Cause** of its own.
+_Avoid_: root cause, eviction cause
