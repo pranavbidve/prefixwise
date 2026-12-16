@@ -40,8 +40,8 @@ _Avoid_: app, workload, product
 ## Why a request missed
 
 **Cause**:
-The one named reason a request did not read its conversation's previous turn from the cache, such as `evicted` or
-`routing_miss`, with its evidence and its cost.
+The one named verdict on how a request used its conversation's cache, with its evidence and its cost: `none` for a
+hit, `first_write` when there is no previous turn to read, otherwise why it missed, such as `evicted` or `routing_miss`.
 _Avoid_: reason, root cause, miss type
 
 **Eviction**:
