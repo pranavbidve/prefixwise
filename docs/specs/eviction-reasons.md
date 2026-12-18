@@ -40,11 +40,15 @@ Eviction reasons. Each Eviction gets one **primary** reason, the first one in th
 | 1 | `self_growth` | all | most of the blocks that pushed the prefix out belonged to the same session |
 | 2 | `cache_duplication` | DP=2 | the rank's memory was taken by copies of sessions' *own* history that another rank also holds. Prefixes every session shares, such as a common system prompt, don't count |
 | 3 | `load_imbalance` | DP=2 | the other rank had enough free blocks to keep the prefix at the moment of the Eviction |
-| 4 | `burst` | all | in the 5 s before the Eviction, the number of requests running at once was more than 2x the run's median, or a preemption happened in that window |
-| 5 | `idle_gap` | all | the session's pause before its next turn was more than 3x its dataset's median pause |
+| 4 | `burst` | all | in the 5 s before the Eviction, the number of requests running at once was more than 2x the run's median |
+| 5 | `idle_gap` | all | the session was among the longest-idle sessions in its cache when it was evicted: its idle time was above the 75th percentile of idle times of the other sessions cached on that rank at that moment (equivalently, it sat near the back of the LRU order) |
 | 6 | `pressure` | all | none of the above: other sessions needed the room, and this one lost the least-recently-used race in the normal way |
 
-The 5 s window and the 2x and 3x thresholds are tuned after the calibration phase if needed.
+A preemption in the 5 s window is not part of `burst`. It is recorded as secondary evidence on the Eviction (a `preemption_nearby` flag), so a reader can see it without it deciding the label.
+
+`idle_gap` is defined relative to the other sessions in the cache, not to the dataset's median pause, so it measures "this session was the stale one" rather than "this session paused for a long time". Every Eviction records its raw idle time and its LRU rank (0 = least recently used) regardless of reason. After the replay, if `idle_gap` cannot be told apart from `pressure` (for example, nearly every `pressure` Eviction would also qualify), it is dropped and the idle time and LRU rank stay as evidence only.
+
+The 5 s window and the 2x and 75th-percentile thresholds are tuned after the calibration phase if needed.
 
 ## User Stories
 
@@ -53,7 +57,7 @@ The 5 s window and the 2x and 3x thresholds are tuned after the calibration phas
 3. As an engine operator, I want to know when an Eviction happened because a session outgrew the cache (`self_growth`), so that I can raise the cache size or shorten sessions instead of blaming other traffic.
 4. As an engine operator, I want to know when an Eviction happened because other sessions crowded this one out (`pressure`), so that I can size the cache for the number of sessions I serve.
 5. As an engine operator, I want to know when an Eviction happened during a spike of concurrent requests (`burst`), so that I can smooth admission instead of buying memory.
-6. As an engine operator, I want to know when an Eviction happened after an unusually long pause (`idle_gap`), so that I can decide whether those sessions are worth keeping warm at all.
+6. As an engine operator, I want to know when an Eviction happened to a session that had gone stale relative to the other cached sessions (`idle_gap`), so that I can decide whether those sessions are worth keeping warm at all.
 7. As an operator running data-parallel replicas, I want to know when an Eviction happened because one rank was full while the other had room (`load_imbalance`), so that I can fix the routing policy rather than the memory.
 8. As an operator running data-parallel replicas, I want to know when an Eviction happened because ranks were filled with duplicate copies of the same sessions' history (`cache_duplication`), so that I can see what non-sticky routing costs me.
 9. As an operator, I want prefixes that every session shares (a common system prompt) left out of `cache_duplication`, so that a copy every rank legitimately needs isn't counted as waste.
@@ -67,7 +71,7 @@ The 5 s window and the 2x and 3x thresholds are tuned after the calibration phas
 17. As a benchmark author, I want to replay real ShareGPT conversations, so that the results reflect short-to-medium chat traffic.
 18. As a benchmark author, I want to replay real SWE-agent trajectories, so that the results reflect long, fast-growing agent prompts like Prefixwise's real users.
 19. As a benchmark author, I want a few hundred sessions per dataset, so that the run stays small and fast.
-20. As a benchmark author, I want pauses between turns drawn around a ~20 s median for chat and ~2 s for agents, so that idle_gap means something realistic.
+20. As a benchmark author, I want pauses between turns drawn around a ~20 s median for chat and ~2 s for agents, so that idle times are realistic.
 21. As a benchmark author, I want each pause to start after the previous turn finishes (a closed loop), so that speeding up time never makes one session's turns overlap.
 22. As a benchmark author, I want pauses sped up (about 10x for chat, gentler for agents, about 1 s instead of 0.2 s), so that runs are short without saturating the GPU artificially.
 23. As a benchmark author, I want the first run's preemption rate checked, so that I know the speedup didn't create artificial bursts.
@@ -84,6 +88,13 @@ The 5 s window and the 2x and 3x thresholds are tuned after the calibration phas
 34. As a maintainer, I want the labeller to live in the experiment first, so that the product's classifier doesn't change until the results justify it.
 35. As a maintainer, I want the option to move eviction reasons into the product later, as details on `evicted`, so that this work can become a product feature without a redesign.
 36. As a user of the HPC cluster (TAMU ACES, H100s), I want the model and datasets downloaded before the job starts if compute nodes have no internet, so that a job never fails on a download.
+37. As a benchmark author, I want the token lengths of the SWE-agent sessions checked against the 32k cap before any replay, so that sessions too long to ever fit don't flood `self_growth` and hide the other reasons.
+38. As an analyst, I want the raw idle time and LRU rank recorded on every Eviction, so that `idle_gap` can be redefined or dropped after the fact without re-running.
+39. As an analyst, I want an initial warm-up window discarded from every run, so that the cold cache at the start isn't counted as Evictions or as steady state.
+40. As an analyst, I want at least 3 seeded runs per cell (engine x setup x routing x dataset), so that I can see whether a reason's share is stable or noise.
+41. As a reader, I want engine versions, launch flags and seeds recorded in every run record, so that a result can be reproduced.
+42. As a benchmark author, I want a check that SGLang reports a removal event for every block it frees, so that missing events aren't read as "no eviction".
+43. As the maintainer of a public repo, I want only counts and hashes published, never ShareGPT text, so that no user conversation content is redistributed.
 
 ## Implementation Decisions
 
@@ -94,14 +105,18 @@ The 5 s window and the 2x and 3x thresholds are tuned after the calibration phas
 - **Router.** The minimal router already used in the routing experiment, with two modes: round-robin and sticky by session. It is used for both engines.
 - **Load generator.** Loads ShareGPT (`anon8231489123/ShareGPT_Vicuna_unfiltered`) and SWE-agent trajectories (`nebius/SWE-agent-trajectories`), both open. It replays a few hundred sessions per dataset as closed-loop sessions with sampled pauses, sped up as described above.
 - **Engines and setup.** vLLM and SGLang, KV events on, no offload tier, Qwen3-4B. The KV cache is capped at about 32k tokens per GPU (vLLM: a fixed GPU block count; SGLang: its maximum total tokens). Setups: 1 GPU, TP=2, DP=2.
-- **Phases.** (1) Calibrate: trigger each reason on purpose, 5 repetitions, on each setup where it applies, and stop if any label is wrong. (2) Replay: both datasets across engine x setup x routing.
+- **Phases.** (0) Preflight: tokenize the SWE-agent sessions with the Qwen3-4B tokenizer and compare each session's final prompt length to the 32k cap. Sessions that can never fit are reported and excluded (or truncated at a stated turn), and the share removed is written in the run record. If most sessions are cut, raise the cap for that dataset and record it, rather than letting `self_growth` absorb everything. (1) Calibrate: trigger each reason on purpose, 5 repetitions, on each setup where it applies, and stop if any label is wrong. (2) Replay: both datasets across engine x setup x routing, at least 3 seeded runs per cell. The first part of every run (a fixed warm-up window, long enough to fill the cache once) is discarded: Evictions in it are neither counted nor labelled.
+- **Evidence recorded per Eviction.** Raw idle time of the session, its LRU rank on its rank's cache, and a `preemption_nearby` flag, in addition to the evidence already listed.
+- **Run record.** Engine name and version, full launch flags, KV cap, model, dataset revisions, router mode and the seed of each run.
+- **Event completeness.** Before trusting SGLang results, a check compares its KV removal events against its own cache accounting (tokens freed vs tokens reported removed) on a calibration run. If SGLang misses removals, that is reported and affected cells are marked, not silently labelled.
+- **Published data.** The per-eviction CSV and run records contain counts, token lengths and hashes only. ShareGPT text (prompts or responses) is never written to the repo; the replay downloads it from Hugging Face at run time.
 - **Hardware.** TAMU ACES H100s (PCIe). Whether compute nodes have internet access must be checked before the first job.
 
 ## Testing Decisions
 
 - **One seam:** the experiment script's mock mode, which simulates engines that report KV events in each engine's own format. This is how the eviction and routing experiments are already tested (their mock runs are part of the engine tests), so no new seam is added.
 - **What a good test checks:** only external behaviour. For a scenario set up in the mock, the test checks the label and evidence the run reports for each Eviction, never internal data structures.
-- **One test per eviction reason.** Each sets up that reason on purpose in the mock and asserts that it is the primary reason. Tests also cover: the priority order when two reasons match (the more specific one is primary and the other is secondary); shared prefixes not counted as duplication; a miss on a rank that never held the prefix staying `routing_miss`; and a preemption being recorded without becoming an Eviction.
+- **One test per eviction reason.** Each sets up that reason on purpose in the mock and asserts that it is the primary reason. Tests also cover: the priority order when two reasons match (the more specific one is primary and the other is secondary); shared prefixes not counted as duplication; a miss on a rank that never held the prefix staying `routing_miss`; a preemption being recorded without becoming an Eviction; a preemption near an Eviction setting only the `preemption_nearby` flag, never `burst`; and `idle_gap` judged against the other cached sessions, not the dataset median.
 - **Prior art:** the mock runs of the eviction experiment (GPU-only is `evicted`, an offload tier recovers) and of the routing experiment (round-robin gives `routing_miss`, sticky gives a hit), both run in CI as part of the engine tests.
 
 ## Out of Scope
