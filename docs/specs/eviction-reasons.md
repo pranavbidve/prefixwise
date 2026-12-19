@@ -41,14 +41,13 @@ Eviction reasons. Each Eviction gets one **primary** reason, the first one in th
 | 2 | `cache_duplication` | DP=2 | the rank's memory was taken by copies of sessions' *own* history that another rank also holds. Prefixes every session shares, such as a common system prompt, don't count |
 | 3 | `load_imbalance` | DP=2 | the other rank had enough free blocks to keep the prefix at the moment of the Eviction |
 | 4 | `burst` | all | in the 5 s before the Eviction, the number of requests running at once was more than 2x the run's median |
-| 5 | `idle_gap` | all | the session was among the longest-idle sessions in its cache when it was evicted: its idle time was above the 75th percentile of idle times of the other sessions cached on that rank at that moment (equivalently, it sat near the back of the LRU order) |
-| 6 | `pressure` | all | none of the above: other sessions needed the room, and this one lost the least-recently-used race in the normal way |
+| 5 | `pressure` | all | none of the above: other sessions needed the room, and this one lost the least-recently-used race in the normal way |
 
 A preemption in the 5 s window is not part of `burst`. It is recorded as secondary evidence on the Eviction (a `preemption_nearby` flag), so a reader can see it without it deciding the label.
 
-`idle_gap` is defined relative to the other sessions in the cache, not to the dataset's median pause, so it measures "this session was the stale one" rather than "this session paused for a long time". Every Eviction records its raw idle time and its LRU rank (0 = least recently used) regardless of reason. After the replay, if `idle_gap` cannot be told apart from `pressure` (for example, nearly every `pressure` Eviction would also qualify), it is dropped and the idle time and LRU rank stay as evidence only.
+There is no `idle_gap` reason. Evictions that would have qualified stay `pressure`, which is the baseline. Instead, every Eviction records its raw idle time and its LRU rank (#1 = the oldest session in that rank's cache) as evidence, whatever its reason, so staleness can be analysed after the replay without re-running. If the analysis shows a clear staleness pattern, `idle_gap` can be added back as a reason in a later round.
 
-The 5 s window and the 2x and 75th-percentile thresholds are tuned after the calibration phase if needed.
+The 5 s window and the 2x threshold are tuned after the calibration phase if needed.
 
 ## User Stories
 
@@ -57,7 +56,7 @@ The 5 s window and the 2x and 75th-percentile thresholds are tuned after the cal
 3. As an engine operator, I want to know when an Eviction happened because a session outgrew the cache (`self_growth`), so that I can raise the cache size or shorten sessions instead of blaming other traffic.
 4. As an engine operator, I want to know when an Eviction happened because other sessions crowded this one out (`pressure`), so that I can size the cache for the number of sessions I serve.
 5. As an engine operator, I want to know when an Eviction happened during a spike of concurrent requests (`burst`), so that I can smooth admission instead of buying memory.
-6. As an engine operator, I want to know when an Eviction happened to a session that had gone stale relative to the other cached sessions (`idle_gap`), so that I can decide whether those sessions are worth keeping warm at all.
+6. As an engine operator, I want the idle time and LRU rank of every evicted session recorded, so that I can see for myself whether stale sessions are the ones being dropped, without a separate reason for it.
 7. As an operator running data-parallel replicas, I want to know when an Eviction happened because one rank was full while the other had room (`load_imbalance`), so that I can fix the routing policy rather than the memory.
 8. As an operator running data-parallel replicas, I want to know when an Eviction happened because ranks were filled with duplicate copies of the same sessions' history (`cache_duplication`), so that I can see what non-sticky routing costs me.
 9. As an operator, I want prefixes that every session shares (a common system prompt) left out of `cache_duplication`, so that a copy every rank legitimately needs isn't counted as waste.
@@ -89,7 +88,7 @@ The 5 s window and the 2x and 75th-percentile thresholds are tuned after the cal
 35. As a maintainer, I want the option to move eviction reasons into the product later, as details on `evicted`, so that this work can become a product feature without a redesign.
 36. As a user of the HPC cluster (TAMU ACES, H100s), I want the model and datasets downloaded before the job starts if compute nodes have no internet, so that a job never fails on a download.
 37. As a benchmark author, I want the SWE-agent token-length distribution measured with the Qwen3-4B tokenizer before the replay, then oversized sessions dropped and the rest truncated at about half the cap, so that sessions too long to ever fit don't flood `self_growth` and hide the other reasons, and so that the run record says exactly what was cut.
-38. As an analyst, I want the raw idle time and LRU rank recorded on every Eviction, so that `idle_gap` can be redefined or dropped after the fact without re-running.
+38. As an analyst, I want the raw idle time and LRU rank (#1 = oldest in the cache) recorded on every Eviction, so that staleness can be analysed after the fact without re-running.
 39. As an analyst, I want an initial warm-up window discarded from every run, so that the cold cache at the start isn't counted as Evictions or as steady state.
 40. As an analyst, I want at least 3 seeded runs per cell (engine x setup x routing x dataset), so that I can see whether a reason's share is stable or noise.
 41. As a reader, I want engine versions, launch flags and seeds recorded in every run record, so that a result can be reproduced.
@@ -116,7 +115,7 @@ The 5 s window and the 2x and 75th-percentile thresholds are tuned after the cal
 
 - **One seam:** the experiment script's mock mode, which simulates engines that report KV events in each engine's own format. This is how the eviction and routing experiments are already tested (their mock runs are part of the engine tests), so no new seam is added.
 - **What a good test checks:** only external behaviour. For a scenario set up in the mock, the test checks the label and evidence the run reports for each Eviction, never internal data structures.
-- **One test per eviction reason.** Each sets up that reason on purpose in the mock and asserts that it is the primary reason. Tests also cover: the priority order when two reasons match (the more specific one is primary and the other is secondary); shared prefixes not counted as duplication; a miss on a rank that never held the prefix staying `routing_miss`; a preemption being recorded without becoming an Eviction; a preemption near an Eviction setting only the `preemption_nearby` flag, never `burst`; and `idle_gap` judged against the other cached sessions, not the dataset median.
+- **One test per eviction reason.** Each sets up that reason on purpose in the mock and asserts that it is the primary reason. Tests also cover: the priority order when two reasons match (the more specific one is primary and the other is secondary); shared prefixes not counted as duplication; a miss on a rank that never held the prefix staying `routing_miss`; a preemption being recorded without becoming an Eviction; a preemption near an Eviction setting only the `preemption_nearby` flag, never `burst`; and idle time and LRU rank being recorded on every Eviction.
 - **Prior art:** the mock runs of the eviction experiment (GPU-only is `evicted`, an offload tier recovers) and of the routing experiment (round-robin gives `routing_miss`, sticky gives a hit), both run in CI as part of the engine tests.
 
 ## Out of Scope
